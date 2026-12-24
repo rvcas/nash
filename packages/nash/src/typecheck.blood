@@ -1184,7 +1184,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     }
                     let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(sidx)
+                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(m.to_u32(), sidx)
                     return (fty, false)
                 }
                 .None => {}
@@ -1221,6 +1221,15 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                                         }
                                         .None => {}
                                     }
+                                    match c.lookup_script(tm, orig) {
+                                        .Some(sidx) => {
+                                            let fty = c.types.mk_fn(Vec.new<u32>(), TY_NASH_UNIT, true)
+                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(tm.to_u32(), sidx)
+                                            return (fty, false)
+                                        }
+                                        .None => {}
+                                    }
                                 }
                                 .None => {}
                             }
@@ -1235,6 +1244,15 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
         .Path { segs, span } => {
             let scopy = Vec.with_capacity<str>(segs.len())
             for i in 0..segs.len() { scopy.push(segs[i].clone()) }
+            if scopy.len() == 1u64 {
+                for ci in 0..c.modules[m].parsed.consts.len() {
+                    if c.modules[m].parsed.consts[ci].name == scopy[0] {
+                        let cty = c.modules[m].const_tys[ci]
+                        c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
+                        return (cty, false)
+                    }
+                }
+            }
             let (tgt, ftys, rty) = c.resolve_ctor(m, scopy, span)?
             let out_ty = if ftys.is_empty() {
                 rty
@@ -1293,7 +1311,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                                         .Some(sidx) => {
                                             let fty = c.types.mk_fn(Vec.new<u32>(), TY_NASH_UNIT, true)
                                             c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(sidx)
+                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(tm.to_u32(), sidx)
                                             return (fty, false)
                                         }
                                         .None => fail .Error(Diag.new(span, "unknown member `${fname}` in module `${full_path}`"))
@@ -1373,6 +1391,19 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     c.modules[m].expr_meta[expr_id.to_u64()].failable = true
                     c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(2u8)
                     return (tv, true)
+                }
+                .Prelude(4u8) => {
+                    if acopy.len() != 1u64 {
+                        fail .Error(Diag.new(span, "`script_bytes` expects 1 script argument"))
+                    }
+                    let _ = c.check_expr(acopy[0])?
+                    match c.modules[m].expr_meta[acopy[0].to_u64()].target {
+                        .Script(_, _) => {}
+                        _ => fail .Error(Diag.new(span, "`script_bytes` argument must refer to a `script` declaration"))
+                    }
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = TY_NASH_BYTES
+                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(4u8)
+                    return (TY_NASH_BYTES, false)
                 }
                 _ => {}
             }

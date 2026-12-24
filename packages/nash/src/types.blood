@@ -77,7 +77,7 @@ pub struct ResolvedFnSig {
 pub enum CallTarget {
     None,
     LocalFn(u32),
-    Script(u32),
+    Script(u32, u32),
     StdlibFn(u32),
     /// Prelude builtin: 0=holds, 1=opt, 2=fail, 3=validate, 4=script_bytes
     Prelude(u8),

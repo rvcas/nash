@@ -49,20 +49,62 @@ priv fn collect_nash_files(dir: str, mod_prefix: str, mut units: Vec<SourceUnit>
     }
 }
 
+priv fn open_project_store(dir: str, in_memory: bool) -> ContentStore needs { std.sys.Fs } fails { CompileError } {
+    if in_memory {
+        return ContentStore.open_memory()?
+    }
+    let cache_dir = std.path.join(dir, ".nash")
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to create ${cache_dir}"))
+    }
+    let db_path = std.path.join(cache_dir, "store.db")
+    ContentStore.open(db_path)?
+}
+
+priv fn print_build_artifacts(arts: [CompiledArtifact]) needs { std.sys.Stdio } {
+    for k in 0..arts.len() {
+        let st = arts[k].opt_stats
+        let tag = if arts[k].cache_hit { " [cached]" } else { "" }
+        let short_sem = if arts[k].semantic_hash.len() >= 12u64 { arts[k].semantic_hash[0..12].clone() } else { arts[k].semantic_hash.clone() }
+        println(
+            "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())}B (UPLC 1.2 Flat, sem=${short_sem}, terms=${std.text.show(st.terms_before)}->${std.text.show(st.terms_after)}, rewrites=${std.text.show(st.rewrites_applied)}, vm_folds=${std.text.show(st.vm_const_folds)}, cse=${std.text.show(st.cse_hoisted)}, fused=${std.text.show(arts[k].fused_query_count)})${tag}",
+        )
+    }
+}
+
+priv fn print_test_results(results: [TestRunResult]) needs { std.sys.Stdio } {
+    let passed: u64 = 0u64
+    for k in 0..results.len() {
+        let r = results[k]
+        if r.passed {
+            passed += 1u64
+            let extra = if r.delta_note != "" { " [${r.delta_note}]" } else { "" }
+            println(
+                "  PASS ${r.name}  (cpu=${std.text.show(r.cpu)}, mem=${std.text.show(r.mem)}, size=${std.text.show(r.flat_bytes)}B)${extra}",
+            )
+        } else {
+            println("  FAIL ${r.name}: ${r.reason}")
+        }
+    }
+    println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+}
+
 /// CLI entry point:
-/// - `nash check <file.nash | project_dir>`
-/// - `nash build <file.nash | project_dir> [--release] [--optimize balanced|budget|size]`
-/// - `nash test <file.nash | project_dir> [--release]`
+/// - `nash check <file.nash | project_dir> [--semantic-hash]`
+/// - `nash build <file.nash | project_dir> [--release] [--no-opt] [--optimize balanced|budget|size]`
+/// - `nash test <file.nash | project_dir> [--release] [--no-opt]`
 pub fn main() needs { std.sys.Host } {
     let argv = std.os.args()
     if argv.len() < 2u64 {
-        println("usage: nash <check|build|test> <file.nash|dir> [--release] [--optimize balanced|budget|size]")
+        println("usage: nash <check|build|test> <file.nash|dir> [--release] [--no-opt] [--semantic-hash] [--optimize balanced|budget|size]")
         return
     }
     let cmd = argv[0].clone()
     let path = argv[1].clone()
     let release = false
     let no_opt = false
+    let no_cache = false
+    let show_sem_hash = false
     let profile_override = ""
     let i: u64 = 2u64
     while i < argv.len() {
@@ -70,6 +112,10 @@ pub fn main() needs { std.sys.Host } {
             release = true
         } else if argv[i] == "--no-opt" {
             no_opt = true
+        } else if argv[i] == "--no-cache" {
+            no_cache = true
+        } else if argv[i] == "--semantic-hash" {
+            show_sem_hash = true
         } else if argv[i] == "--optimize" && i + 1u64 < argv.len() {
             profile_override = argv[i + 1u64].clone()
             i += 1u64
@@ -108,6 +154,18 @@ pub fn main() needs { std.sys.Host } {
             }
         }
         if cmd == "check" {
+            if show_sem_hash {
+                let arts = compile_source_scripts(src, opts) catch {
+                    CompileError.Error(d) => {
+                        println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
+                        return
+                    }
+                }
+                for k in 0..arts.len() {
+                    println("script ${arts[k].name}: semantic=${arts[k].semantic_hash} flat_blake2b224=${arts[k].flat_hash}")
+                }
+                return
+            }
             let _ = check_source(src) catch {
                 CompileError.Error(d) => {
                     println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
@@ -124,12 +182,7 @@ pub fn main() needs { std.sys.Host } {
                     return
                 }
             }
-            for k in 0..arts.len() {
-                let st = arts[k].opt_stats
-                println(
-                    "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())}B (UPLC 1.2 Flat, terms=${std.text.show(st.terms_before)}->${std.text.show(st.terms_after)}, rewrites=${std.text.show(st.rewrites_applied)}, vm_folds=${std.text.show(st.vm_const_folds)}, cse=${std.text.show(st.cse_hoisted)}, fused=${std.text.show(arts[k].fused_query_count)})",
-                )
-            }
+            print_build_artifacts(arts)
             return
         }
         if cmd == "test" {
@@ -139,25 +192,14 @@ pub fn main() needs { std.sys.Host } {
                     return
                 }
             }
-            let passed: u64 = 0u64
-            for k in 0..results.len() {
-                let r = results[k]
-                if r.passed {
-                    passed += 1u64
-                    println(
-                        "  PASS ${r.name}  (cpu=${std.text.show(r.cpu)}, mem=${std.text.show(r.mem)}, size=${std.text.show(r.flat_bytes)}B)",
-                    )
-                } else {
-                    println("  FAIL ${r.name}: ${r.reason}")
-                }
-            }
-            println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+            print_test_results(results)
             return
         }
         println("unknown command '${cmd}'; expected check, build, or test")
         return
     }
 
+    // Project directory mode (`nash.json` + `.nash/store.db` bsqlite content-addressed cache!)
     let (cfg, units) = load_project_dir(path) catch {
         CompileError.Error(d) => {
             println("error: ${d.msg}")
@@ -175,6 +217,18 @@ pub fn main() needs { std.sys.Host } {
     }
 
     if cmd == "check" {
+        if show_sem_hash {
+            let arts = compile_sources_scripts(units, opts) catch {
+                CompileError.Error(d) => {
+                    println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
+                    return
+                }
+            }
+            for k in 0..arts.len() {
+                println("script ${arts[k].name}: semantic=${arts[k].semantic_hash} flat_blake2b224=${arts[k].flat_hash}")
+            }
+            return
+        }
         let _ = check_sources(units) catch {
             CompileError.Error(d) => {
                 println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
@@ -186,41 +240,41 @@ pub fn main() needs { std.sys.Host } {
     }
 
     if cmd == "build" {
-        let arts = compile_sources_scripts(units, opts) catch {
+        let store = open_project_store(path, no_cache) catch {
             CompileError.Error(d) => {
+                println("error: ${d.msg}")
+                return
+            }
+        }
+        let arts = compile_sources_scripts_cached(units, opts, mut store) catch {
+            CompileError.Error(d) => {
+                store.close()
                 println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
                 return
             }
         }
-        for k in 0..arts.len() {
-            let st = arts[k].opt_stats
-            println(
-                "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())}B (UPLC 1.2 Flat, terms=${std.text.show(st.terms_before)}->${std.text.show(st.terms_after)}, rewrites=${std.text.show(st.rewrites_applied)}, vm_folds=${std.text.show(st.vm_const_folds)}, cse=${std.text.show(st.cse_hoisted)}, fused=${std.text.show(arts[k].fused_query_count)})",
-            )
-        }
+        let _ = store.prune_scripts(256i64) catch { CompileError.Error(d) => println("warning: store prune failed: ${d.msg}") }
+        store.close()
+        print_build_artifacts(arts)
         return
     }
 
     if cmd == "test" {
-        let results = run_sources_tests(units, opts) catch {
+        let store = open_project_store(path, no_cache) catch {
             CompileError.Error(d) => {
+                println("error: ${d.msg}")
+                return
+            }
+        }
+        let results = run_sources_tests_cached(units, opts, mut store) catch {
+            CompileError.Error(d) => {
+                store.close()
                 println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
                 return
             }
         }
-        let passed: u64 = 0u64
-        for k in 0..results.len() {
-            let r = results[k]
-            if r.passed {
-                passed += 1u64
-                println(
-                    "  PASS ${r.name}  (cpu=${std.text.show(r.cpu)}, mem=${std.text.show(r.mem)}, size=${std.text.show(r.flat_bytes)}B)",
-                )
-            } else {
-                println("  FAIL ${r.name}: ${r.reason}")
-            }
-        }
-        println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+        store.close()
+        print_test_results(results)
         return
     }
 

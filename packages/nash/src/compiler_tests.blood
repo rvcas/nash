@@ -453,3 +453,132 @@ test "Slotted E-Graph rewrites: VM constant folding, not-flip, Data<->Native can
     af2.push(uplc.Val.from_data(a_f2.mk_data_i64(499i64)))
     assert(!eval_flat_script(opt_bal[0].flat_bytes, mut a_f2, af2).passed)
 }
+
+test "semantic IR hash is invariant to comments, formatting, and local renames" {
+    let src_a = "script check_pos(owner: Bytes)(x: Int):\n  let threshold = 10\n  assert x > threshold\n"
+    let src_b = "-- refactored with comments and renamed locals\nscript check_pos(admin_pkh: Bytes)(amount: Int):\n  let min_val = 10\n  assert amount > min_val\n"
+    let src_c = "script check_pos(owner: Bytes)(x: Int):\n  let threshold = 11\n  assert x > threshold\n"
+
+    let a = compile_source_scripts(src_a, CodegenOpts.release_balanced())?
+    let b = compile_source_scripts(src_b, CodegenOpts.release_balanced())?
+    let c = compile_source_scripts(src_c, CodegenOpts.release_balanced())?
+
+    assert(a[0].semantic_hash == b[0].semantic_hash)
+    assert(a[0].flat_hash == b[0].flat_hash)
+    assert(a[0].semantic_hash != c[0].semantic_hash)
+}
+
+test "bsqlite ContentStore caches scripts across renames and tracks test budget deltas" {
+    provide { std.sys.Host } {
+        let store = ContentStore.open_memory()?
+        defer { store.close() }
+
+        let u1 = Vec.new<SourceUnit>()
+        u1.push(SourceUnit {
+            module_path: "~",
+            src: "script gate(x: Int):\n  assert x > 5\n\ntest \"gate check\":\n  let y = 10 + 20\n  assert y == 30\n",
+        })
+        let opts = CodegenOpts.release_balanced()
+
+        // 1. Cold build -> miss, populates SQLite
+        let b1 = compile_sources_scripts_cached(u1, opts, mut store)?
+        assert(b1.len() == 1u64)
+        assert(!b1[0].cache_hit)
+
+        // 2. Rename local + add comment -> EXACT SAME semantic hash -> CACHE HIT!
+        let u2 = Vec.new<SourceUnit>()
+        u2.push(SourceUnit {
+            module_path: "~",
+            src: "-- comment only\nscript gate(amount: Int):\n  assert amount > 5\n\ntest \"gate check\":\n  let total = 10 + 20\n  assert total == 30\n",
+        })
+        let b2 = compile_sources_scripts_cached(u2, opts, mut store)?
+        assert(b2[0].cache_hit)
+        assert(b2[0].flat_bytes.len() == b1[0].flat_bytes.len())
+        assert(b2[0].flat_hash == b1[0].flat_hash)
+
+        // 3. Different optimize profile -> miss, then hit
+        let size_opts = CodegenOpts { release: true, profile: .Size, enable_egraph: true }
+        let b3 = compile_sources_scripts_cached(u2, size_opts, mut store)?
+        assert(!b3[0].cache_hit)
+        let b4 = compile_sources_scripts_cached(u2, size_opts, mut store)?
+        assert(b4[0].cache_hit)
+
+        // 4. Cached test run + budget delta tracking on modified test
+        let t1 = run_sources_tests_cached(u1, opts, mut store)?
+        assert(t1.len() == 1u64)
+        assert(t1[0].passed)
+        assert(!t1[0].cached)
+        assert(t1[0].delta_note == "")
+
+        let t2 = run_sources_tests_cached(u2, opts, mut store)?
+        assert(t2[0].passed)
+        assert(t2[0].cached)
+
+        let u3 = Vec.new<SourceUnit>()
+        u3.push(SourceUnit {
+            module_path: "~",
+            src: "test \"gate check\":\n  let xs = [1, 2, 3, 4]\n  let s = sum x for x in xs\n  assert s == 10\n",
+        })
+        let t3 = run_sources_tests_cached(u3, opts, mut store)?
+        assert(t3[0].passed)
+        assert(!t3[0].cached)
+        assert(t3[0].delta_note.starts_with("delta:"))
+
+        store.prune_scripts(10i64)?
+    }
+}
+
+test "script_bytes compile-time DAG folds cross-script hash on VM and rejects cycles" {
+    let pool_mod = "script pool(x: Int):\n  assert x > 0\n"
+    let mint_mod = "import (\n  crypto/hash,\n  ~/pool,\n)\n\nconst POOL_HASH: Bytes = hash.blake2b_224(#03 ++ script_bytes(pool.pool))\n\nscript mint(target_hash: Bytes):\n  assert target_hash == POOL_HASH\n"
+
+    let units = Vec.with_capacity<SourceUnit>(2)
+    units.push(SourceUnit { module_path: "~/pool", src: pool_mod })
+    units.push(SourceUnit { module_path: "~", src: mint_mod })
+
+    let arts = compile_sources_scripts(units, CodegenOpts.release_balanced())?
+    assert(arts.len() == 2u64)
+    let pool_art = arts[0]
+    let mint_art = arts[1]
+    assert(pool_art.name == "pool")
+    assert(mint_art.name == "mint")
+    // `#03 ++ script_bytes(pool.pool)` AND `blake2b_224(...)` folded at compile time on VM!
+    assert(mint_art.opt_stats.vm_const_folds >= 2u32)
+
+    // Independently compute expected `blake2b_224(#03 ++ pool_art.flat_bytes)`
+    let prefixed = Vec.with_capacity<u8>(1u64 + pool_art.flat_bytes.len())
+    prefixed.push(3u8)
+    for i in 0..pool_art.flat_bytes.len() { prefixed.push(pool_art.flat_bytes[i]) }
+    let expected_hash = Vec.with_capacity<u8>(28)
+    provide { uplc.PureCrypto } {
+        let dig = uplc.Crypto.blake2b_224(prefixed)
+        for i in 0..28 { expected_hash.push(dig[i]) }
+    }
+
+    // Passing exact compiled pool hash to `mint` succeeds with tiny runtime CPU (zero runtime hashing!)
+    let a1 = uplc.VmArena.new()
+    let args1 = Vec.with_capacity<uplc.Val>(1)
+    args1.push(uplc.Val.from_data(a1.mk_data_bytes(expected_hash)))
+    let ok = eval_flat_script(mint_art.flat_bytes, mut a1, args1)
+    assert(ok.passed)
+    assert(ok.cpu < 1_000_000i64)
+
+    // Wrong hash fails!
+    let a2 = uplc.VmArena.new()
+    let bad = Vec.with_capacity<u8>(28)
+    for _ in 0..28 { bad.push(0xFFu8) }
+    let args2 = Vec.with_capacity<uplc.Val>(1)
+    args2.push(uplc.Val.from_data(a2.mk_data_bytes(bad)))
+    assert(!eval_flat_script(mint_art.flat_bytes, mut a2, args2).passed)
+
+    // Circular script_bytes dependency (`a` <-> `b`) MUST be rejected statically!
+    let cyc_src = "script a(x: Bytes):\n  assert x == script_bytes(b)\n\nscript b(x: Bytes):\n  assert x == script_bytes(a)\n"
+    let cyc_rejected = false
+    let _ = compile_source_scripts(cyc_src, CodegenOpts.release_balanced()) catch {
+        CompileError.Error(_) => {
+            cyc_rejected = true
+            Vec.new<CompiledArtifact>()
+        }
+    }
+    assert(cyc_rejected)
+}

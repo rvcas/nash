@@ -1,0 +1,85 @@
+namespace nash
+
+/// Compiler store schema version mixed into every semantic hash key so compiler upgrades
+/// cleanly invalidate stale cached artifacts without manual cache clearing.
+pub const STORE_SCHEMA_VERSION: str = "nash-v1-uplc12"
+
+priv fn hex_digit_str(nibble: u8) -> str {
+    match nibble {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+/// Format raw bytes as lowercase hex string.
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out = ""
+    for i in 0..data.len() {
+        let b = data[i]
+        out.push(hex_digit_str((b >> 4u8) & 0x0Fu8))
+        out.push(hex_digit_str(b & 0x0Fu8))
+    }
+    out
+}
+
+/// Compute a 32-byte BLAKE2b-256 digest as a 64-character lowercase hex string.
+pub fn blake2b_256_hex(data: [u8]) -> str {
+    provide { uplc.PureCrypto } {
+        let digest = uplc.Crypto.blake2b_256(data)
+        let v = Vec.with_capacity<u8>(32)
+        for i in 0..32 {
+            v.push(digest[i])
+        }
+        bytes_to_hex(v)
+    }
+}
+
+/// Compute a 28-byte BLAKE2b-224 digest as a 56-character lowercase hex string.
+pub fn blake2b_224_hex(data: [u8]) -> str {
+    provide { uplc.PureCrypto } {
+        let digest = uplc.Crypto.blake2b_224(data)
+        let v = Vec.with_capacity<u8>(28)
+        for i in 0..28 {
+            v.push(digest[i])
+        }
+        bytes_to_hex(v)
+    }
+}
+
+/// Compute the alpha-normalized semantic content hash of a closed De Bruijn UPLC `ProgramAst`.
+/// Because De Bruijn terms strip comments, whitespace, import order, formatting, and local variable
+/// names, two alpha-equivalent Nash scripts produce the exact same semantic hash!
+pub fn semantic_hash_ast(ast: uplc.ProgramAst, mut arena: uplc.VmArena) -> str fails { CompileError } {
+    let raw_flat = uplc.flat_encode(ast, mut arena) catch {
+        _ => fail .Error(Diag.new(Span.empty(), "failed to encode canonical IR for semantic hashing"))
+    }
+    let tag = std.bytes.of_str(STORE_SCHEMA_VERSION)
+    let buf = Vec.with_capacity<u8>(tag.len() + 1u64 + raw_flat.len())
+    for i in 0..tag.len() { buf.push(tag[i]) }
+    buf.push(0u8)
+    for i in 0..raw_flat.len() { buf.push(raw_flat[i]) }
+    blake2b_256_hex(buf)
+}
+
+/// Canonical string label for an `OptimizeProfile` (used as part of cache keys).
+pub fn profile_name(p: OptimizeProfile) -> str {
+    match p {
+        .Balanced => "balanced"
+        .Budget => "budget"
+        .Size => "size"
+    }
+}

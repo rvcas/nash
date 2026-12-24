@@ -10,11 +10,13 @@ pub struct RunOutcome {
     pub flat_bytes: u64,
 }
 
-/// Result of running a single Nash `test "..."` declaration (including `@budget` verification).
+/// Result of running a single Nash `test "..."` declaration (including `@budget`, cache, and deltas).
 pub struct TestRunResult {
     pub name: str,
     pub passed: bool,
     pub budget_ok: bool,
+    pub cached: bool,
+    pub delta_note: str,
     pub reason: str,
     pub cpu: i64,
     pub mem: i64,
@@ -58,6 +60,16 @@ pub fn compile_sources_scripts(units: [SourceUnit], opts: CodegenOpts) -> Vec<Co
     compile_all_scripts(move prog, opts)?
 }
 
+/// Compile every `script` across multiple Nash modules backed by `.nash/store.db` (`bsqlite`).
+pub fn compile_sources_scripts_cached(
+    units: [SourceUnit],
+    opts: CodegenOpts,
+    mut store: ContentStore,
+) -> Vec<CompiledArtifact> needs { std.sys.Fs } fails { CompileError } {
+    let prog = check_sources(units)?
+    compile_all_scripts_cached(move prog, opts, mut store)?
+}
+
 /// Default Plutus V4 (Dijkstra) execution budget (mainnet per-tx cap: 10B CPU / 14M Mem).
 pub fn default_eval_budget() -> uplc.ExBudget {
     uplc.ExBudget { cpu: 10_000_000_000i64, mem: 14_000_000i64 }
@@ -80,7 +92,6 @@ pub fn eval_flat_script(
             flat_bytes: flat_bytes.len(),
         }
     }
-    // Apply each argument `(apply ... (const arg_i))`
     let root = ast.root
     for i in 0..data_args.len() {
         let arg_node = ast.add_const(data_args[i])
@@ -112,6 +123,19 @@ pub fn eval_flat_script(
     }
 }
 
+priv fn check_budget(budget: BudgetConstraint, cpu: i64, mem: i64, flat_len: u64) -> (bool, str) {
+    if budget.has_cpu && cpu > budget.max_cpu {
+        return (false, "CPU budget exceeded: ${std.text.show(cpu)} > ${std.text.show(budget.max_cpu)}")
+    }
+    if budget.has_mem && mem > budget.max_mem {
+        return (false, "Mem budget exceeded: ${std.text.show(mem)} > ${std.text.show(budget.max_mem)}")
+    }
+    if budget.has_size && flat_len > budget.max_size {
+        return (false, "Flat size budget exceeded: ${std.text.show(flat_len)}B > ${std.text.show(budget.max_size)}B")
+    }
+    (true, "")
+}
+
 priv fn execute_compiled_tests(compiled: [CompiledTest]) -> Vec<TestRunResult> {
     let results = Vec.with_capacity<TestRunResult>(compiled.len())
     for i in 0..compiled.len() {
@@ -121,28 +145,17 @@ priv fn execute_compiled_tests(compiled: [CompiledTest]) -> Vec<TestRunResult> {
         let eval_arena = uplc.VmArena.new()
         let outcome = eval_flat_script(compiled[i].artifact.flat_bytes, mut eval_arena, Vec.new<uplc.Val>())
 
-        let budget_ok = true
-        let reason = ""
-        if !outcome.passed {
-            reason = outcome.error_msg.clone()
+        let (budget_ok, reason) = if !outcome.passed {
+            (true, outcome.error_msg.clone())
         } else {
-            if budget.has_cpu && outcome.cpu > budget.max_cpu {
-                budget_ok = false
-                reason = "CPU budget exceeded: ${std.text.show(outcome.cpu)} > ${std.text.show(budget.max_cpu)}"
-            }
-            if budget.has_mem && outcome.mem > budget.max_mem {
-                budget_ok = false
-                reason = "Mem budget exceeded: ${std.text.show(outcome.mem)} > ${std.text.show(budget.max_mem)}"
-            }
-            if budget.has_size && flat_len > budget.max_size {
-                budget_ok = false
-                reason = "Flat size budget exceeded: ${std.text.show(flat_len)}B > ${std.text.show(budget.max_size)}B"
-            }
+            check_budget(budget, outcome.cpu, outcome.mem, flat_len)
         }
         results.push(TestRunResult {
             name: tname,
             passed: outcome.passed && budget_ok,
             budget_ok,
+            cached: false,
+            delta_note: "",
             reason,
             cpu: outcome.cpu,
             mem: outcome.mem,
@@ -165,4 +178,93 @@ pub fn run_sources_tests(units: [SourceUnit], opts: CodegenOpts) -> Vec<TestRunR
     let prog = check_sources(units)?
     let compiled = compile_all_tests(move prog, opts)?
     execute_compiled_tests(compiled)
+}
+
+/// Compile and execute all `test "..."` declarations backed by `.nash/store.db`:
+/// - Cache hit on `(test_name, semantic_hash, profile, release)` skips VM execution!
+/// - Cache miss records the run and computes live `delta: cpu ..., mem ..., size ...` vs previous run!
+pub fn run_sources_tests_cached(
+    units: [SourceUnit],
+    opts: CodegenOpts,
+    mut store: ContentStore,
+) -> Vec<TestRunResult> needs { std.sys.Fs } fails { CompileError } {
+    let prog = check_sources(units)?
+    let compiled = compile_all_tests_cached(move prog, opts, mut store)?
+    let results = Vec.with_capacity<TestRunResult>(compiled.len())
+
+    for i in 0..compiled.len() {
+        let tname = compiled[i].artifact.name.clone()
+        let sem_hash = compiled[i].artifact.semantic_hash.clone()
+        let budget = compiled[i].budget
+        let flat_len = compiled[i].artifact.flat_bytes.len()
+
+        match store.get_cached_test(tname, sem_hash, opts.profile, opts.release)? {
+            .Some(hit) => {
+                let (budget_ok, breason) = if hit.passed {
+                    check_budget(budget, hit.cpu, hit.mem, hit.flat_bytes)
+                } else {
+                    (true, "cached test failed")
+                }
+                results.push(TestRunResult {
+                    name: tname,
+                    passed: hit.passed && budget_ok,
+                    budget_ok,
+                    cached: true,
+                    delta_note: "cached",
+                    reason: breason,
+                    cpu: hit.cpu,
+                    mem: hit.mem,
+                    steps: 0u64,
+                    flat_bytes: hit.flat_bytes,
+                })
+                continue
+            }
+            .None => {}
+        }
+
+        let eval_arena = uplc.VmArena.new()
+        let outcome = eval_flat_script(compiled[i].artifact.flat_bytes, mut eval_arena, Vec.new<uplc.Val>())
+        let (budget_ok, reason) = if !outcome.passed {
+            (true, outcome.error_msg.clone())
+        } else {
+            check_budget(budget, outcome.cpu, outcome.mem, flat_len)
+        }
+        let passed = outcome.passed && budget_ok
+
+        let delta_note = match store.get_prev_test_run(tname, sem_hash)? {
+            .Some(prev) => {
+                if passed {
+                    format_budget_delta(prev, outcome.cpu, outcome.mem, flat_len)
+                } else {
+                    ""
+                }
+            }
+            .None => ""
+        }
+
+        store.record_test_run(TestRunRecord {
+            test_name: tname.clone(),
+            semantic_hash: sem_hash.clone(),
+            profile: opts.profile,
+            release: opts.release,
+            passed,
+            cpu: outcome.cpu,
+            mem: outcome.mem,
+            flat_bytes: flat_len,
+        })?
+
+        results.push(TestRunResult {
+            name: tname,
+            passed,
+            budget_ok,
+            cached: false,
+            delta_note,
+            reason,
+            cpu: outcome.cpu,
+            mem: outcome.mem,
+            steps: outcome.steps,
+            flat_bytes: flat_len,
+        })
+    }
+    results
 }

@@ -48,6 +48,9 @@ pub struct CompiledArtifact {
     pub ast: uplc.ProgramAst,
     pub arena: uplc.VmArena,
     pub flat_bytes: Vec<u8>,
+    pub semantic_hash: str,
+    pub flat_hash: str,
+    pub cache_hit: bool,
     pub fused_query_count: u32,
     pub opt_stats: OptStats,
 }
@@ -61,6 +64,10 @@ priv struct Codegen {
     pub arena: uplc.VmArena,
     pub env: Vec<EnvEntry>,
     pub fused_query_count: u32,
+    /// Active stack of `module::script` keys currently compiling (static cycle detection for `script_bytes`).
+    pub script_stack: Vec<str>,
+    /// Memoized Flat bytes of already-compiled dependency scripts for `script_bytes(...)`.
+    pub script_bytes_cache: Map<str, Vec<u8>>,
 }
 
 priv fn Codegen.push_var(mut g: Codegen, name: str, ty: u32, repr: ValRepr) {
@@ -1405,14 +1412,21 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
             // Check local module fn -> emit closed fn lambda!
             match meta.target {
                 .LocalFn(fidx) => return (g.emit_fn_value(fidx)?, .Native)
-                .Script(sidx) => return (g.emit_script_lambda(sidx)?, .Native)
+                .Script(tmod, sidx) => return (g.emit_script_lambda_in(tmod.to_u64(), sidx)?, .Native)
                 _ => {}
             }
             fail .Error(Diag.new(span, "codegen: unbound variable `${vname}`"))
         }
 
         .Path { segs, span: _ } => {
-            let _ = segs
+            if segs.len() == 1u64 {
+                for ci in 0..g.prog.modules[m].parsed.consts.len() {
+                    if g.prog.modules[m].parsed.consts[ci].name == segs[0] {
+                        let cval = g.prog.modules[m].parsed.consts[ci].value
+                        return g.emit_expr(cval)?
+                    }
+                }
+            }
             match meta.target {
                 .OptionCtor(tag) => {
                     if tag == 1u8 {
@@ -1959,6 +1973,18 @@ priv fn Codegen.emit_call_expr(
         .StdlibFn(si) => return g.emit_stdlib_call(si, args)?
         .Prelude(2u8) => return (g.emit_fail("line ${std.text.show(span.line)}: explicit fail()"), .Native)
         .Prelude(3u8) => return (g.emit_unit(), .Native)
+        .Prelude(4u8) => {
+            // Compile-time `script_bytes(target_script)`: compiles dependency script in DAG order
+            // (rejecting cycles statically!) and splices its Flat bytes as a literal Bytes constant.
+            let arg_target = g.prog.modules[m].expr_meta[args[0].to_u64()].target
+            match arg_target {
+                .Script(tmod, tsidx) => {
+                    let dep_bytes = g.compile_dep_script_bytes(tmod.to_u64(), tsidx, span)?
+                    return (g.emit_bytes(dep_bytes), .Native)
+                }
+                _ => fail .Error(Diag.new(span, "`script_bytes` argument must refer to a `script` declaration"))
+            }
+        }
         .DistinctWrap(_) => {
             // Zero-cost distinct newtype wrapper!
             return g.emit_expr(args[0])?
@@ -1983,9 +2009,9 @@ priv fn Codegen.emit_call_expr(
             }
             return (g.ast.add_constr(tag, fs), .Native)
         }
-        .Script(sidx) => {
+        .Script(tmod, sidx) => {
             // Calling a script directly (e.g., from a test): pass arguments as CBOR Data!
-            let fn_term = g.emit_script_lambda(sidx)?
+            let fn_term = g.emit_script_lambda_in(tmod.to_u64(), sidx)?
             let cur = fn_term
             for i in 0..args.len() {
                 let ety = g.prog.modules[m].expr_meta[args[i].to_u64()].ty
@@ -2406,9 +2432,11 @@ priv fn Codegen.emit_fn_value(mut g: Codegen, fn_idx: u32) -> u32 fails { Compil
     g.ast.add_apply(fix, self_lam)
 }
 
-/// Emit a `script` entry point lambda (all parameters enter as `RawData` per Plutus V3/V4 ABI!).
-priv fn Codegen.emit_script_lambda(mut g: Codegen, script_idx: u32) -> u32 fails { CompileError } {
-    let m = g.mod_idx
+/// Emit a `script` entry point lambda in module `target_mod` (all parameters enter as `RawData`).
+priv fn Codegen.emit_script_lambda_in(mut g: Codegen, target_mod: u64, script_idx: u32) -> u32 fails { CompileError } {
+    let saved_mod = g.mod_idx
+    g.mod_idx = target_mod
+    let m = target_mod
     let nsp = g.prog.modules[m].parsed.scripts[script_idx.to_u64()].script_params.len()
     let ncp = g.prog.modules[m].parsed.scripts[script_idx.to_u64()].ctx_params.len()
     let total = nsp + ncp
@@ -2426,12 +2454,82 @@ priv fn Codegen.emit_script_lambda(mut g: Codegen, script_idx: u32) -> u32 fails
     let body_id = g.prog.modules[m].parsed.scripts[script_idx.to_u64()].body
     let (bt, _) = g.emit_expr(body_id)?
     g.pop_vars(total)
+    g.mod_idx = saved_mod
 
     let lam = bt
     for _ in 0..total {
         lam = g.ast.add_lam(lam)
     }
     lam
+}
+
+priv fn Codegen.emit_script_lambda(mut g: Codegen, script_idx: u32) -> u32 fails { CompileError } {
+    let m = g.mod_idx
+    g.emit_script_lambda_in(m, script_idx)?
+}
+
+/// Compile a dependency `script` referenced by `script_bytes(...)` in topological DAG order,
+/// rejecting circular `script_bytes` references statically and memoizing compiled Flat bytes.
+priv fn Codegen.compile_dep_script_bytes(mut g: Codegen, target_mod: u64, script_idx: u32, span: Span) -> Vec<u8> fails { CompileError } {
+    let mpath = g.prog.modules[target_mod].parsed.module_path.clone()
+    let sname = g.prog.modules[target_mod].parsed.scripts[script_idx.to_u64()].name.clone()
+    let key = "${mpath}::${sname}"
+
+    // Memoization hit
+    match g.script_bytes_cache.get_cloned(key) {
+        .Some(cached) => return cached
+        .None => {}
+    }
+
+    // Static cycle detection
+    for i in 0..g.script_stack.len() {
+        if g.script_stack[i] == key {
+            fail .Error(Diag.new(span, "circular `script_bytes` dependency detected involving `${key}`"))
+        }
+    }
+
+    // Save caller codegen state cleanly, compile dependency script independently, then restore!
+    let saved_mod = g.mod_idx
+    let saved_ast = move g.ast
+    let saved_arena = move g.arena
+    let saved_env = move g.env
+    let saved_fused = g.fused_query_count
+
+    g.script_stack.push(key.clone())
+    g.mod_idx = target_mod
+    g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
+    g.arena = uplc.VmArena.new()
+    g.env = Vec.with_capacity<EnvEntry>(32)
+    g.fused_query_count = 0u32
+
+    let dep_root = g.emit_script_lambda_in(target_mod, script_idx) catch {
+        e => {
+            if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
+            g.mod_idx = saved_mod
+            g.ast = move saved_ast
+            g.arena = move saved_arena
+            g.env = move saved_env
+            g.fused_query_count = saved_fused
+            fail e
+        }
+    }
+    g.ast.root = dep_root
+    let dep_ast = move g.ast
+    let dep_arena = move g.arena
+    let dep_fused = g.fused_query_count
+
+    // Restore caller state immediately
+    if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
+    g.mod_idx = saved_mod
+    g.ast = move saved_ast
+    g.arena = move saved_arena
+    g.env = move saved_env
+    g.fused_query_count = saved_fused
+
+    let dep_art = finalize_artifact(sname, move dep_ast, move dep_arena, g.opts, dep_fused)?
+    let out = dep_art.flat_bytes.clone()
+    g.script_bytes_cache.insert(move key, dep_art.flat_bytes)
+    out
 }
 
 priv fn finalize_artifact(
@@ -2444,6 +2542,7 @@ priv fn finalize_artifact(
     if !raw_ast.check_closed() {
         fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for `${name}` is not closed"))
     }
+    let sem_hash = semantic_hash_ast(raw_ast, mut arena)?
     let final_ast = move raw_ast
     let stats = OptStats {
         iterations: 0u32,
@@ -2464,48 +2563,68 @@ priv fn finalize_artifact(
     let flat_bytes = uplc.flat_encode(final_ast, mut arena) catch {
         _ => fail .Error(Diag.new(Span.empty(), "flat encode failed"))
     }
+    let fhash = blake2b_224_hex(flat_bytes)
     CompiledArtifact {
         name: name.clone(),
         ast: final_ast,
         arena,
         flat_bytes,
+        semantic_hash: sem_hash,
+        flat_hash: fhash,
+        cache_hit: false,
         fused_query_count,
         opt_stats: stats,
     }
 }
 
-/// Compile a single `script` from a checked program to a UPLC 1.2 `CompiledArtifact` + Flat bytes.
-pub fn compile_script(
-    move prog: CheckedProgram,
-    mod_idx: u64,
-    script_idx: u32,
+priv fn finalize_artifact_cached(
+    name: str,
+    move raw_ast: uplc.ProgramAst,
+    move arena: uplc.VmArena,
     opts: CodegenOpts,
-) -> CompiledArtifact fails { CompileError } {
-    let sname = prog.modules[mod_idx].parsed.scripts[script_idx.to_u64()].name.clone()
-    let g = Codegen {
-        prog,
-        mod_idx,
-        opts,
-        ast: uplc.ProgramAst.new(uplc.Version.v1_2_0()),
-        arena: uplc.VmArena.new(),
-        env: Vec.with_capacity<EnvEntry>(32),
-        fused_query_count: 0u32,
+    fused_query_count: u32,
+    mut store: ContentStore,
+) -> CompiledArtifact needs { std.sys.Fs } fails { CompileError } {
+    if !raw_ast.check_closed() {
+        fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for `${name}` is not closed"))
     }
-    let root = g.emit_script_lambda(script_idx)?
-    g.ast.root = root
-    finalize_artifact(sname, move g.ast, move g.arena, opts, g.fused_query_count)?
+    let sem_hash = semantic_hash_ast(raw_ast, mut arena)?
+    if opts.enable_egraph {
+        match store.get_compiled(sem_hash, opts.profile, opts.release)? {
+            .Some(hit) => {
+                return CompiledArtifact {
+                    name: name.clone(),
+                    ast: raw_ast,
+                    arena,
+                    flat_bytes: hit.flat_bytes,
+                    semantic_hash: sem_hash,
+                    flat_hash: hit.flat_hash,
+                    cache_hit: true,
+                    fused_query_count: hit.fused_query_count,
+                    opt_stats: hit.opt_stats,
+                }
+            }
+            .None => {}
+        }
+    }
+    let art = finalize_artifact(name, move raw_ast, move arena, opts, fused_query_count)?
+    if opts.enable_egraph {
+        store.put_compiled(
+            art.semantic_hash,
+            opts.profile,
+            opts.release,
+            art.name,
+            art.flat_bytes,
+            art.flat_hash,
+            art.opt_stats,
+            art.fused_query_count,
+        )?
+    }
+    art
 }
 
-/// Compile a single `test` block to a closed UPLC 1.2 program ready to execute on `packages/uplc`.
-pub fn compile_test(
-    move prog: CheckedProgram,
-    mod_idx: u64,
-    test_idx: u32,
-    opts: CodegenOpts,
-) -> CompiledArtifact fails { CompileError } {
-    let tname = prog.modules[mod_idx].parsed.tests[test_idx.to_u64()].name.clone()
-    let body_id = prog.modules[mod_idx].parsed.tests[test_idx.to_u64()].body
-    let g = Codegen {
+priv fn Codegen.new_state(move prog: CheckedProgram, mod_idx: u64, opts: CodegenOpts) -> Codegen {
+    Codegen {
         prog,
         mod_idx,
         opts,
@@ -2513,41 +2632,74 @@ pub fn compile_test(
         arena: uplc.VmArena.new(),
         env: Vec.with_capacity<EnvEntry>(32),
         fused_query_count: 0u32,
+        script_stack: Vec.with_capacity<str>(8),
+        script_bytes_cache: Map.new<str, Vec<u8>>(),
     }
-    let (root, _) = g.emit_expr(body_id)?
-    g.ast.root = root
-    finalize_artifact(tname, move g.ast, move g.arena, opts, g.fused_query_count)?
 }
 
 /// Compile every `script` across all modules in a `CheckedProgram` (single ownership, zero clones).
 pub fn compile_all_scripts(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
-    let g = Codegen {
-        prog,
-        mod_idx: 0u64,
-        opts,
-        ast: uplc.ProgramAst.new(uplc.Version.v1_2_0()),
-        arena: uplc.VmArena.new(),
-        env: Vec.with_capacity<EnvEntry>(32),
-        fused_query_count: 0u32,
-    }
+    let g = Codegen.new_state(move prog, 0u64, opts)
     let out = Vec.new<CompiledArtifact>()
     let nm = g.prog.modules.len()
     for m in 0..nm {
         g.mod_idx = m
+        let mpath = g.prog.modules[m].parsed.module_path.clone()
         let ns = g.prog.modules[m].parsed.scripts.len()
         for si in 0..ns {
             let sname = g.prog.modules[m].parsed.scripts[si].name.clone()
+            let key = "${mpath}::${sname}"
+            g.script_stack.push(key.clone())
             g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
             g.arena = uplc.VmArena.new()
             g.env = Vec.with_capacity<EnvEntry>(32)
             g.fused_query_count = 0u32
             let root = g.emit_script_lambda(si.to_u32())?
+            if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
             g.ast.root = root
             let ast_out = move g.ast
             let arena_out = move g.arena
             g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
             g.arena = uplc.VmArena.new()
             let art = finalize_artifact(sname, move ast_out, move arena_out, opts, g.fused_query_count)?
+            g.script_bytes_cache.insert(move key, art.flat_bytes.clone())
+            out.push(move art)
+        }
+    }
+    out
+}
+
+/// Compile every `script` across all modules backed by `.nash/store.db` (`bsqlite`)!
+/// Skips Slotted E-Graph saturation on `(semantic_hash, profile, release)` cache hits.
+pub fn compile_all_scripts_cached(
+    move prog: CheckedProgram,
+    opts: CodegenOpts,
+    mut store: ContentStore,
+) -> Vec<CompiledArtifact> needs { std.sys.Fs } fails { CompileError } {
+    let g = Codegen.new_state(move prog, 0u64, opts)
+    let out = Vec.new<CompiledArtifact>()
+    let nm = g.prog.modules.len()
+    for m in 0..nm {
+        g.mod_idx = m
+        let mpath = g.prog.modules[m].parsed.module_path.clone()
+        let ns = g.prog.modules[m].parsed.scripts.len()
+        for si in 0..ns {
+            let sname = g.prog.modules[m].parsed.scripts[si].name.clone()
+            let key = "${mpath}::${sname}"
+            g.script_stack.push(key.clone())
+            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
+            g.arena = uplc.VmArena.new()
+            g.env = Vec.with_capacity<EnvEntry>(32)
+            g.fused_query_count = 0u32
+            let root = g.emit_script_lambda(si.to_u32())?
+            if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
+            g.ast.root = root
+            let ast_out = move g.ast
+            let arena_out = move g.arena
+            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
+            g.arena = uplc.VmArena.new()
+            let art = finalize_artifact_cached(sname, move ast_out, move arena_out, opts, g.fused_query_count, mut store)?
+            g.script_bytes_cache.insert(move key, art.flat_bytes.clone())
             out.push(move art)
         }
     }
@@ -2562,15 +2714,7 @@ pub struct CompiledTest {
 
 /// Compile every `test` block across all modules in a `CheckedProgram`.
 pub fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<CompiledTest> fails { CompileError } {
-    let g = Codegen {
-        prog,
-        mod_idx: 0u64,
-        opts,
-        ast: uplc.ProgramAst.new(uplc.Version.v1_2_0()),
-        arena: uplc.VmArena.new(),
-        env: Vec.with_capacity<EnvEntry>(32),
-        fused_query_count: 0u32,
-    }
+    let g = Codegen.new_state(move prog, 0u64, opts)
     let out = Vec.new<CompiledTest>()
     let nm = g.prog.modules.len()
     for m in 0..nm {
@@ -2591,6 +2735,42 @@ pub fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<Co
             g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
             g.arena = uplc.VmArena.new()
             let art = finalize_artifact(tname, move ast_out, move arena_out, opts, g.fused_query_count)?
+            out.push(CompiledTest {
+                artifact: art,
+                budget,
+            })
+        }
+    }
+    out
+}
+
+/// Compile every `test` block backed by `.nash/store.db`.
+pub fn compile_all_tests_cached(
+    move prog: CheckedProgram,
+    opts: CodegenOpts,
+    mut store: ContentStore,
+) -> Vec<CompiledTest> needs { std.sys.Fs } fails { CompileError } {
+    let g = Codegen.new_state(move prog, 0u64, opts)
+    let out = Vec.new<CompiledTest>()
+    let nm = g.prog.modules.len()
+    for m in 0..nm {
+        g.mod_idx = m
+        let nt = g.prog.modules[m].parsed.tests.len()
+        for ti in 0..nt {
+            let tname = g.prog.modules[m].parsed.tests[ti].name.clone()
+            let budget = g.prog.modules[m].parsed.tests[ti].budget
+            let body_id = g.prog.modules[m].parsed.tests[ti].body
+            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
+            g.arena = uplc.VmArena.new()
+            g.env = Vec.with_capacity<EnvEntry>(32)
+            g.fused_query_count = 0u32
+            let (root, _) = g.emit_expr(body_id)?
+            g.ast.root = root
+            let ast_out = move g.ast
+            let arena_out = move g.arena
+            g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
+            g.arena = uplc.VmArena.new()
+            let art = finalize_artifact_cached(tname, move ast_out, move arena_out, opts, g.fused_query_count, mut store)?
             out.push(CompiledTest {
                 artifact: art,
                 budget,

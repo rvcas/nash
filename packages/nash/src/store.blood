@@ -1,0 +1,374 @@
+namespace nash
+
+/// Cached compiled UPLC 1.2 script artifact loaded from `.nash/store.db`.
+pub struct CachedScript {
+    pub script_name: str,
+    pub semantic_hash: str,
+    pub flat_bytes: Vec<u8>,
+    pub flat_hash: str,
+    pub opt_stats: OptStats,
+    pub fused_query_count: u32,
+}
+
+/// Historical test execution row stored in `.nash/store.db` for caching and budget delta reporting.
+pub struct CachedTestRun {
+    pub test_name: str,
+    pub semantic_hash: str,
+    pub passed: bool,
+    pub cpu: i64,
+    pub mem: i64,
+    pub flat_bytes: u64,
+}
+
+/// Content-addressed local compiler store (`.nash/store.db`) built on Blood's pure-Blood `bsqlite`.
+/// Provides atomic crash-safe artifact caching, incremental test skipping, LRU eviction,
+/// and historical CPU/Mem/Flat-size budget delta tracking.
+pub linear struct ContentStore {
+    db: bsqlite.Database,
+    seq: i64,
+}
+
+priv fn store_err(msg: str) -> CompileError {
+    CompileError.Error(Diag.new(Span.empty(), msg))
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { CompileError } {
+    let ddl1 = "CREATE TABLE IF NOT EXISTS compiled_scripts (
+        semantic_hash TEXT NOT NULL,
+        profile TEXT NOT NULL,
+        release_flag INTEGER NOT NULL,
+        script_name TEXT NOT NULL,
+        flat_bytes BLOB NOT NULL,
+        flat_hash TEXT NOT NULL,
+        terms_before INTEGER NOT NULL,
+        terms_after INTEGER NOT NULL,
+        rewrites INTEGER NOT NULL,
+        vm_folds INTEGER NOT NULL,
+        cse_hoisted INTEGER NOT NULL,
+        fused_queries INTEGER NOT NULL,
+        last_used INTEGER NOT NULL,
+        PRIMARY KEY (semantic_hash, profile, release_flag)
+    )"
+    let _ = db.exec(ddl1) catch {
+        err => fail store_err("store.db schema init failed: ${bsqlite.error_text(err)}")
+    }
+    let ddl2 = "CREATE TABLE IF NOT EXISTS test_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        test_name TEXT NOT NULL,
+        semantic_hash TEXT NOT NULL,
+        profile TEXT NOT NULL,
+        release_flag INTEGER NOT NULL,
+        passed INTEGER NOT NULL,
+        cpu INTEGER NOT NULL,
+        mem INTEGER NOT NULL,
+        flat_bytes INTEGER NOT NULL
+    )"
+    let _ = db.exec(ddl2) catch {
+        err => fail store_err("store.db test_history init failed: ${bsqlite.error_text(err)}")
+    }
+    let idx = "CREATE INDEX IF NOT EXISTS idx_test_history_name ON test_history(test_name, id DESC)"
+    let _ = db.exec(idx) catch {
+        err => fail store_err("store.db index init failed: ${bsqlite.error_text(err)}")
+    }
+}
+
+/// Open (or create) a persistent `.nash/store.db` SQLite 3 file.
+pub fn ContentStore.open(path: str) -> ContentStore needs { std.sys.Fs } fails { CompileError } {
+    let db = bsqlite.Database.open_rw(path) catch {
+        err => fail store_err("failed to open ${path}: ${bsqlite.error_text(err)}")
+    }
+    init_schema(mut db) catch {
+        e => {
+            db.close()
+            fail e
+        }
+    }
+    ContentStore { db, seq: 1i64 }
+}
+
+/// Open an in-memory SQLite 3 content store (for fast isolated tests & WASM environments).
+pub fn ContentStore.open_memory() -> ContentStore needs { std.sys.Fs } fails { CompileError } {
+    let db = bsqlite.Database.open_memory_rw() catch {
+        err => fail store_err("failed to open in-memory store: ${bsqlite.error_text(err)}")
+    }
+    init_schema(mut db) catch {
+        e => {
+            db.close()
+            fail e
+        }
+    }
+    ContentStore { db, seq: 1i64 }
+}
+
+/// Close the underlying SQLite database handle cleanly (enforced by Blood linearity).
+pub fn ContentStore.close(move s: ContentStore) needs { std.sys.Fs } {
+    let ContentStore { db, seq: _ } = move s
+    db.close()
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => match v {
+            .Int(n) => n
+            _ => 0i64
+        }
+        .None => 0i64
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => match v {
+            .Text(bs) => {
+                let cp = Vec.with_capacity<u8>(bs.len())
+                for i in 0..bs.len() { cp.push(bs[i]) }
+                std.text.from_utf8(cp) catch { Malformed => "<invalid-utf8>" }
+            }
+            _ => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn cell_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
+    match rows.cell(row, col) {
+        .Some(v) => match v {
+            .Blob(bs) => {
+                let cp = Vec.with_capacity<u8>(bs.len())
+                for i in 0..bs.len() { cp.push(bs[i]) }
+                cp
+            }
+            _ => Vec.new<u8>()
+        }
+        .None => Vec.new<u8>()
+    }
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+priv fn val_blob(bs: [u8]) -> bsqlite.OwnedVal {
+    let cp = Vec.with_capacity<u8>(bs.len())
+    for i in 0..bs.len() { cp.push(bs[i]) }
+    .Blob(cp)
+}
+
+/// Look up a cached compiled script by `(semantic_hash, profile, release)`.
+pub fn ContentStore.get_compiled(
+    mut s: ContentStore,
+    semantic_hash: str,
+    profile: OptimizeProfile,
+    release: bool,
+) -> Option<CachedScript> needs { std.sys.Fs } fails { CompileError } {
+    let sql = "SELECT script_name, flat_bytes, flat_hash, terms_before, terms_after, rewrites, vm_folds, cse_hoisted, fused_queries
+               FROM compiled_scripts
+               WHERE semantic_hash = ?1 AND profile = ?2 AND release_flag = ?3"
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(3)
+    params.push(val_text(semantic_hash))
+    params.push(val_text(profile_name(profile)))
+    params.push(.Int(if release { 1i64 } else { 0i64 }))
+
+    let rows = s.db.query_params(sql, params) catch {
+        err => fail store_err("store.db lookup failed: ${bsqlite.error_text(err)}")
+    }
+    if rows.is_empty() {
+        return .None
+    }
+
+    let script_name = cell_str(rows, 0u64, 0u64)
+    let flat_bytes = cell_blob(rows, 0u64, 1u64)
+    let flat_hash = cell_str(rows, 0u64, 2u64)
+    let stats = OptStats {
+        iterations: 0u32,
+        rewrites_applied: cell_i64(rows, 0u64, 5u64).to_u32(),
+        vm_const_folds: cell_i64(rows, 0u64, 6u64).to_u32(),
+        cse_hoisted: cell_i64(rows, 0u64, 7u64).to_u32(),
+        eclasses: 0u32,
+        terms_before: cell_i64(rows, 0u64, 3u64).to_u32(),
+        terms_after: cell_i64(rows, 0u64, 4u64).to_u32(),
+    }
+    let fused = cell_i64(rows, 0u64, 8u64).to_u32()
+
+    // Touch LRU timestamp
+    s.seq += 1i64
+    let upd = Vec.with_capacity<bsqlite.OwnedVal>(4)
+    upd.push(.Int(s.seq))
+    upd.push(val_text(semantic_hash))
+    upd.push(val_text(profile_name(profile)))
+    upd.push(.Int(if release { 1i64 } else { 0i64 }))
+    let _ = s.db.exec_params(
+        "UPDATE compiled_scripts SET last_used = ?1 WHERE semantic_hash = ?2 AND profile = ?3 AND release_flag = ?4",
+        upd,
+    ) catch {
+        err => fail store_err("store.db lru update failed: ${bsqlite.error_text(err)}")
+    }
+
+    .Some(CachedScript {
+        script_name,
+        semantic_hash: semantic_hash.clone(),
+        flat_bytes,
+        flat_hash,
+        opt_stats: stats,
+        fused_query_count: fused,
+    })
+}
+
+/// Insert or replace a compiled script artifact into `.nash/store.db`.
+pub fn ContentStore.put_compiled(
+    mut s: ContentStore,
+    semantic_hash: str,
+    profile: OptimizeProfile,
+    release: bool,
+    script_name: str,
+    flat_bytes: [u8],
+    flat_hash: str,
+    stats: OptStats,
+    fused_query_count: u32,
+) needs { std.sys.Fs } fails { CompileError } {
+    s.seq += 1i64
+    let sql = "INSERT OR REPLACE INTO compiled_scripts
+        (semantic_hash, profile, release_flag, script_name, flat_bytes, flat_hash,
+         terms_before, terms_after, rewrites, vm_folds, cse_hoisted, fused_queries, last_used)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(13)
+    params.push(val_text(semantic_hash))
+    params.push(val_text(profile_name(profile)))
+    params.push(.Int(if release { 1i64 } else { 0i64 }))
+    params.push(val_text(script_name))
+    params.push(val_blob(flat_bytes))
+    params.push(val_text(flat_hash))
+    params.push(.Int(stats.terms_before.to_i64()))
+    params.push(.Int(stats.terms_after.to_i64()))
+    params.push(.Int(stats.rewrites_applied.to_i64()))
+    params.push(.Int(stats.vm_const_folds.to_i64()))
+    params.push(.Int(stats.cse_hoisted.to_i64()))
+    params.push(.Int(fused_query_count.to_i64()))
+    params.push(.Int(s.seq))
+
+    let _ = s.db.exec_params(sql, params) catch {
+        err => fail store_err("store.db put_compiled failed: ${bsqlite.error_text(err)}")
+    }
+}
+
+/// Look up an exact cached test run matching `(test_name, semantic_hash, profile, release)`.
+pub fn ContentStore.get_cached_test(
+    mut s: ContentStore,
+    test_name: str,
+    semantic_hash: str,
+    profile: OptimizeProfile,
+    release: bool,
+) -> Option<CachedTestRun> needs { std.sys.Fs } fails { CompileError } {
+    let sql = "SELECT passed, cpu, mem, flat_bytes
+               FROM test_history
+               WHERE test_name = ?1 AND semantic_hash = ?2 AND profile = ?3 AND release_flag = ?4
+               ORDER BY id DESC LIMIT 1"
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(4)
+    params.push(val_text(test_name))
+    params.push(val_text(semantic_hash))
+    params.push(val_text(profile_name(profile)))
+    params.push(.Int(if release { 1i64 } else { 0i64 }))
+    let rows = s.db.query_params(sql, params) catch {
+        err => fail store_err("store.db test lookup failed: ${bsqlite.error_text(err)}")
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(CachedTestRun {
+        test_name: test_name.clone(),
+        semantic_hash: semantic_hash.clone(),
+        passed: cell_i64(rows, 0u64, 0u64) != 0i64,
+        cpu: cell_i64(rows, 0u64, 1u64),
+        mem: cell_i64(rows, 0u64, 2u64),
+        flat_bytes: cell_i64(rows, 0u64, 3u64).to_u64(),
+    })
+}
+
+/// Retrieve the most recent previous passing run of `test_name` (with a DIFFERENT semantic hash)
+/// to compute live CPU / Mem / Flat-size budget deltas!
+pub fn ContentStore.get_prev_test_run(
+    mut s: ContentStore,
+    test_name: str,
+    exclude_hash: str,
+) -> Option<CachedTestRun> needs { std.sys.Fs } fails { CompileError } {
+    let sql = "SELECT semantic_hash, passed, cpu, mem, flat_bytes
+               FROM test_history
+               WHERE test_name = ?1 AND semantic_hash != ?2 AND passed = 1
+               ORDER BY id DESC LIMIT 1"
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(2)
+    params.push(val_text(test_name))
+    params.push(val_text(exclude_hash))
+    let rows = s.db.query_params(sql, params) catch {
+        err => fail store_err("store.db prev test lookup failed: ${bsqlite.error_text(err)}")
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(CachedTestRun {
+        test_name: test_name.clone(),
+        semantic_hash: cell_str(rows, 0u64, 0u64),
+        passed: cell_i64(rows, 0u64, 1u64) != 0i64,
+        cpu: cell_i64(rows, 0u64, 2u64),
+        mem: cell_i64(rows, 0u64, 3u64),
+        flat_bytes: cell_i64(rows, 0u64, 4u64).to_u64(),
+    })
+}
+
+/// Structured payload for recording a test execution in `.nash/store.db`.
+pub struct TestRunRecord {
+    pub test_name: str,
+    pub semantic_hash: str,
+    pub profile: OptimizeProfile,
+    pub release: bool,
+    pub passed: bool,
+    pub cpu: i64,
+    pub mem: i64,
+    pub flat_bytes: u64,
+}
+
+/// Record a test execution in `.nash/store.db` for caching and historical budget tracking.
+pub fn ContentStore.record_test_run(
+    mut s: ContentStore,
+    rec: TestRunRecord,
+) needs { std.sys.Fs } fails { CompileError } {
+    let sql = "INSERT INTO test_history
+        (test_name, semantic_hash, profile, release_flag, passed, cpu, mem, flat_bytes)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(8)
+    params.push(val_text(rec.test_name))
+    params.push(val_text(rec.semantic_hash))
+    params.push(val_text(profile_name(rec.profile)))
+    params.push(.Int(if rec.release { 1i64 } else { 0i64 }))
+    params.push(.Int(if rec.passed { 1i64 } else { 0i64 }))
+    params.push(.Int(rec.cpu))
+    params.push(.Int(rec.mem))
+    params.push(.Int(rec.flat_bytes.to_i64()))
+    let _ = s.db.exec_params(sql, params) catch {
+        err => fail store_err("store.db record_test_run failed: ${bsqlite.error_text(err)}")
+    }
+}
+
+/// Evict least-recently-used cached scripts, keeping the `keep_recent` most recent entries.
+pub fn ContentStore.prune_scripts(mut s: ContentStore, keep_recent: i64) needs { std.sys.Fs } fails { CompileError } {
+    let sql = "DELETE FROM compiled_scripts WHERE rowid NOT IN (
+        SELECT rowid FROM compiled_scripts ORDER BY last_used DESC LIMIT ?1
+    )"
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(1)
+    params.push(.Int(keep_recent))
+    let _ = s.db.exec_params(sql, params) catch {
+        err => fail store_err("store.db prune failed: ${bsqlite.error_text(err)}")
+    }
+}
+
+/// Format a human-readable budget delta against a previous run (e.g. `cpu -24%, size -18B`).
+pub fn format_budget_delta(prev: CachedTestRun, cpu: i64, mem: i64, flat_bytes: u64) -> str {
+    let cpu_diff = cpu - prev.cpu
+    let mem_diff = mem - prev.mem
+    let size_diff = flat_bytes.to_i64() - prev.flat_bytes.to_i64()
+    let cpu_pct = if prev.cpu > 0i64 { (cpu_diff * 100i64) / prev.cpu } else { 0i64 }
+    let mem_pct = if prev.mem > 0i64 { (mem_diff * 100i64) / prev.mem } else { 0i64 }
+    let cs = if cpu_pct >= 0i64 { "+${std.text.show(cpu_pct)}%" } else { "${std.text.show(cpu_pct)}%" }
+    let ms = if mem_pct >= 0i64 { "+${std.text.show(mem_pct)}%" } else { "${std.text.show(mem_pct)}%" }
+    let ss = if size_diff >= 0i64 { "+${std.text.show(size_diff)}B" } else { "${std.text.show(size_diff)}B" }
+    "delta: cpu ${cs}, mem ${ms}, size ${ss}"
+}
