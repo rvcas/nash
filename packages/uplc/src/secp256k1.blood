@@ -1,0 +1,700 @@
+namespace uplc
+
+// Pure-Blood secp256k1 elliptic curve arithmetic, ECDSA (LOW-S), and BIP-340 Schnorr
+// verification for Plutus Core Batch 3 (zero C FFI, zero heap allocations).
+//
+// Field prime:  p = 2^256 - 2^32 - 977 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+// Group order:  n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+// Generator G:  x = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+//               y = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+
+/// 256-bit little-endian unsigned integer (`d[0]` = least significant limb).
+@derive(Copy, Eq)
+priv struct U256 {
+    pub d: [u64; 4],
+}
+
+priv const SECP_P: U256 = U256 {
+    d: [
+        0xFFFF_FFFE_FFFF_FC2Fu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ],
+}
+
+priv const SECP_N: U256 = U256 {
+    d: [
+        0xBFD2_5E8C_D036_4141u64,
+        0xBAAE_DCE6_AF48_A03Bu64,
+        0xFFFF_FFFF_FFFF_FFFEu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ],
+}
+
+/// Half group order floor(n / 2) for Bitcoin/Cardano ECDSA LOW-S enforcement.
+priv const SECP_N_HALF: U256 = U256 {
+    d: [
+        0x5FE9_2F46_681B_20A0u64,
+        0x5D57_6E73_57A4_501Du64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0x7FFF_FFFF_FFFF_FFFFu64,
+    ],
+}
+
+priv const SECP_GX: U256 = U256 {
+    d: [
+        0x59F2_815B_16F8_1798u64,
+        0x029B_FCDB_2DCE_28D9u64,
+        0x55A0_6295_CE87_0B07u64,
+        0x79BE_667E_F9DC_BBACu64,
+    ],
+}
+
+priv const SECP_GY: U256 = U256 {
+    d: [
+        0x9C47_D08F_FB10_D4B8u64,
+        0xFD17_B448_A685_5419u64,
+        0x5DA4_FBFC_0E11_08A8u64,
+        0x483A_DA77_26A3_C465u64,
+    ],
+}
+
+priv const U256_ZERO: U256 = U256 { d: [0u64, 0u64, 0u64, 0u64] }
+priv const U256_ONE: U256 = U256 { d: [1u64, 0u64, 0u64, 0u64] }
+
+/// 2^32 + 977 = 0x1000003D1 (reduction constant: 2^256 ≡ K mod p).
+priv const SECP_P_K: u64 = 0x1_0000_03D1u64
+
+@inline
+priv fn u256_is_zero(a: U256) -> bool {
+    (a.d[0] | a.d[1] | a.d[2] | a.d[3]) == 0u64
+}
+
+@inline
+priv fn u256_gte(a: U256, b: U256) -> bool {
+    let i = 4u64
+    while i > 0u64 {
+        i -= 1u64
+        if a.d[i] > b.d[i] { return true }
+        if a.d[i] < b.d[i] { return false }
+    }
+    true
+}
+
+@inline
+priv fn u256_add_carry(a: U256, b: U256) -> (U256, bool) {
+    let (r0, c0) = std.u64.carrying_add(a.d[0], b.d[0], false)
+    let (r1, c1) = std.u64.carrying_add(a.d[1], b.d[1], c0)
+    let (r2, c2) = std.u64.carrying_add(a.d[2], b.d[2], c1)
+    let (r3, c3) = std.u64.carrying_add(a.d[3], b.d[3], c2)
+    (U256 { d: [r0, r1, r2, r3] }, c3)
+}
+
+@inline
+priv fn u256_sub_borrow(a: U256, b: U256) -> (U256, bool) {
+    let (r0, b0) = std.u64.borrowing_sub(a.d[0], b.d[0], false)
+    let (r1, b1) = std.u64.borrowing_sub(a.d[1], b.d[1], b0)
+    let (r2, b2) = std.u64.borrowing_sub(a.d[2], b.d[2], b1)
+    let (r3, b3) = std.u64.borrowing_sub(a.d[3], b.d[3], b2)
+    (U256 { d: [r0, r1, r2, r3] }, b3)
+}
+
+priv fn u256_from_be(bytes: [u8]) -> U256 {
+    let d: [u64; 4] = [0u64; 4]
+    for limb in 0..4 {
+        let base = (3u64 - limb) * 8u64
+        let v = 0u64
+        for j in 0..8 {
+            v = (v << 8u64) | bytes[base + j].to_u64()
+        }
+        d[limb] = v
+    }
+    U256 { d }
+}
+
+priv fn u256_to_be(a: U256) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for limb in 0..4 {
+        let base = (3u64 - limb) * 8u64
+        let v = a.d[limb]
+        for j in 0..8 {
+            out[base + j] = ((v >> ((7u64 - j) * 8u64)) & 0xFFu64).to_u8()
+        }
+    }
+    out
+}
+
+/// 512-bit product of two U256 values (8 limbs).
+priv fn u256_mul_wide(a: U256, b: U256) -> [u64; 8] {
+    let t: [u64; 8] = [0u64; 8]
+    for i in 0..4 {
+        let carry = 0u64
+        for j in 0..4 {
+            let p = std.u64.mul_wide(a.d[i], b.d[j])
+            let (s1, c1) = std.u64.carrying_add(t[i + j], p.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+            t[i + j] = s2
+            let (hi1, _) = std.u64.carrying_add(p.hi, if c1 { 1u64 } else { 0u64 }, false)
+            let (hi2, _) = std.u64.carrying_add(hi1, if c2 { 1u64 } else { 0u64 }, false)
+            carry = hi2
+        }
+        t[i + 4] = carry
+    }
+    t
+}
+
+// ============================================================
+// Field F_p arithmetic (p = 2^256 - 0x1000003D1)
+// ============================================================
+
+@inline
+priv fn fp_add(a: U256, b: U256) -> U256 {
+    let (s, c) = u256_add_carry(a, b)
+    if c || u256_gte(s, SECP_P) {
+        let (r, _) = u256_sub_borrow(s, SECP_P)
+        r
+    } else {
+        s
+    }
+}
+
+@inline
+priv fn fp_sub(a: U256, b: U256) -> U256 {
+    let (d, borrow) = u256_sub_borrow(a, b)
+    if borrow {
+        let (r, _) = u256_add_carry(d, SECP_P)
+        r
+    } else {
+        d
+    }
+}
+
+@inline
+priv fn fp_neg(a: U256) -> U256 {
+    if u256_is_zero(a) {
+        U256_ZERO
+    } else {
+        let (r, _) = u256_sub_borrow(SECP_P, a)
+        r
+    }
+}
+
+/// Fast Solinas reduction mod p = 2^256 - K: t[0..4] + K * t[4..8].
+priv fn fp_reduce512(t: [u64; 8]) -> U256 {
+    // Pass 1: acc[0..5] = t[0..4] + K * t[4..8]
+    let acc: [u64; 5] = [0u64; 5]
+    let carry = 0u64
+    for i in 0..4 {
+        let p = std.u64.mul_wide(t[i + 4], SECP_P_K)
+        let (s1, c1) = std.u64.carrying_add(t[i], p.lo, false)
+        let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+        acc[i] = s2
+        let (h1, _) = std.u64.carrying_add(p.hi, if c1 { 1u64 } else { 0u64 }, false)
+        let (h2, _) = std.u64.carrying_add(h1, if c2 { 1u64 } else { 0u64 }, false)
+        carry = h2
+    }
+    acc[4] = carry
+
+    // Pass 2: fold acc[4] * K into acc[0..4]
+    let p4 = std.u64.mul_wide(acc[4], SECP_P_K)
+    let (r0, c0) = std.u64.carrying_add(acc[0], p4.lo, false)
+    let (r1, c1) = std.u64.carrying_add(acc[1], p4.hi, c0)
+    let (r2, c2) = std.u64.carrying_add(acc[2], 0u64, c1)
+    let (r3, c3) = std.u64.carrying_add(acc[3], 0u64, c2)
+    let res = U256 { d: [r0, r1, r2, r3] }
+    if c3 {
+        // One more carry adds K (which cannot overflow again since res is tiny)
+        let (res2, _) = u256_add_carry(res, U256 { d: [SECP_P_K, 0u64, 0u64, 0u64] })
+        res = res2
+    }
+    if u256_gte(res, SECP_P) {
+        let (res2, _) = u256_sub_borrow(res, SECP_P)
+        res = res2
+    }
+    res
+}
+
+@inline
+priv fn fp_mul(a: U256, b: U256) -> U256 {
+    fp_reduce512(u256_mul_wide(a, b))
+}
+
+@inline
+priv fn fp_sqr(a: U256) -> U256 {
+    fp_mul(a, a)
+}
+
+/// Compute `a^exp mod p` via binary square-and-multiply.
+priv fn fp_pow(a: U256, exp: U256) -> U256 {
+    let res = U256_ONE
+    let base = a
+    for limb in 0..4 {
+        let w = exp.d[limb]
+        for bit in 0..64 {
+            if ((w >> bit) & 1u64) != 0u64 {
+                res = fp_mul(res, base)
+            }
+            base = fp_sqr(base)
+        }
+    }
+    res
+}
+
+/// Fermat inverse: a^(p - 2) mod p.
+priv fn fp_inv(a: U256) -> U256 {
+    let pm2 = U256 {
+        d: [
+            0xFFFF_FFFE_FFFF_FC2Du64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+        ],
+    }
+    fp_pow(a, pm2)
+}
+
+/// Square root mod p: since p ≡ 3 (mod 4), sqrt(a) = a^((p + 1) / 4) mod p.
+priv fn fp_sqrt(a: U256) -> Option<U256> {
+    let exp = U256 {
+        d: [
+            0xFFFF_FFFF_BFFF_FF0Cu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+            0x3FFF_FFFF_FFFF_FFFFu64,
+        ],
+    }
+    let root = fp_pow(a, exp)
+    if fp_sqr(root) == a {
+        .Some(root)
+    } else {
+        .None
+    }
+}
+
+// ============================================================
+// Scalar F_n arithmetic (n = group order)
+// ============================================================
+
+/// 2^256 - n = 0x14551231950B75FC4402DA1732FC9BEBF
+priv const SECP_N_C0: u64 = 0x402D_A173_2FC9_BEBFu64
+priv const SECP_N_C1: u64 = 0x4551_2319_50B7_5FC4u64
+priv const SECP_N_C2: u64 = 0x0000_0000_0000_0001u64
+
+@inline
+priv fn fn_add(a: U256, b: U256) -> U256 {
+    let (s, c) = u256_add_carry(a, b)
+    if c || u256_gte(s, SECP_N) {
+        let (r, _) = u256_sub_borrow(s, SECP_N)
+        r
+    } else {
+        s
+    }
+}
+
+/// Reduce a 512-bit value modulo group order `n` using exact 2^256 ≡ NC mod n folding.
+priv fn fn_reduce512(t: [u64; 8]) -> U256 {
+    // Pass 1: reduce upper 4 limbs t[4..8] * NC (NC is 129 bits: [C0, C1, 1]) -> adds into 385-bit m[0..7]
+    let nc: [u64; 3] = [SECP_N_C0, SECP_N_C1, SECP_N_C2]
+    let m: [u64; 7] = [t[0], t[1], t[2], t[3], 0u64, 0u64, 0u64]
+    for i in 0..4 {
+        let hi = t[4 + i]
+        if hi == 0u64 { continue }
+        let carry = 0u64
+        for j in 0..3 {
+            let p = std.u64.mul_wide(hi, nc[j])
+            let (s1, c1) = std.u64.carrying_add(m[i + j], p.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+            m[i + j] = s2
+            let (h1, _) = std.u64.carrying_add(p.hi, if c1 { 1u64 } else { 0u64 }, false)
+            let (h2, _) = std.u64.carrying_add(h1, if c2 { 1u64 } else { 0u64 }, false)
+            carry = h2
+        }
+        let k = i + 3
+        while carry != 0u64 && k < 7 {
+            let (s, c) = std.u64.carrying_add(m[k], carry, false)
+            m[k] = s
+            carry = if c { 1u64 } else { 0u64 }
+            k += 1
+        }
+    }
+
+    // Pass 2: reduce m[4..7] * NC into r[0..6]
+    let r: [u64; 6] = [m[0], m[1], m[2], m[3], 0u64, 0u64]
+    for i in 0..3 {
+        let hi = m[4 + i]
+        if hi == 0u64 { continue }
+        let carry = 0u64
+        for j in 0..3 {
+            let p = std.u64.mul_wide(hi, nc[j])
+            let (s1, c1) = std.u64.carrying_add(r[i + j], p.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+            r[i + j] = s2
+            let (h1, _) = std.u64.carrying_add(p.hi, if c1 { 1u64 } else { 0u64 }, false)
+            let (h2, _) = std.u64.carrying_add(h1, if c2 { 1u64 } else { 0u64 }, false)
+            carry = h2
+        }
+        let k = i + 3
+        while carry != 0u64 && k < 6 {
+            let (s, c) = std.u64.carrying_add(r[k], carry, false)
+            r[k] = s
+            carry = if c { 1u64 } else { 0u64 }
+            k += 1
+        }
+    }
+
+    // Pass 3: reduce r[4..6] * NC into q[0..5]
+    let q: [u64; 5] = [r[0], r[1], r[2], r[3], 0u64]
+    for i in 0..2 {
+        let hi = r[4 + i]
+        if hi == 0u64 { continue }
+        let carry = 0u64
+        for j in 0..3 {
+            let p = std.u64.mul_wide(hi, nc[j])
+            let (s1, c1) = std.u64.carrying_add(q[i + j], p.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+            q[i + j] = s2
+            let (h1, _) = std.u64.carrying_add(p.hi, if c1 { 1u64 } else { 0u64 }, false)
+            let (h2, _) = std.u64.carrying_add(h1, if c2 { 1u64 } else { 0u64 }, false)
+            carry = h2
+        }
+        let k = i + 3
+        while carry != 0u64 && k < 5 {
+            let (s, c) = std.u64.carrying_add(q[k], carry, false)
+            q[k] = s
+            carry = if c { 1u64 } else { 0u64 }
+            k += 1
+        }
+    }
+
+    // Final fold while q[4] > 0
+    let res = U256 { d: [q[0], q[1], q[2], q[3]] }
+    let extra = q[4]
+    while extra > 0u64 {
+        let (res2, c) = u256_add_carry(res, U256 { d: [SECP_N_C0, SECP_N_C1, SECP_N_C2, 0u64] })
+        res = res2
+        extra = extra - 1u64 + (if c { 1u64 } else { 0u64 })
+    }
+    while u256_gte(res, SECP_N) {
+        let (res2, _) = u256_sub_borrow(res, SECP_N)
+        res = res2
+    }
+    res
+}
+
+@inline
+priv fn fn_mul(a: U256, b: U256) -> U256 {
+    fn_reduce512(u256_mul_wide(a, b))
+}
+
+priv fn fn_inv(a: U256) -> U256 {
+    // a^(n - 2) mod n
+    let nm2 = U256 {
+        d: [
+            0xBFD2_5E8C_D036_413Fu64,
+            0xBAAE_DCE6_AF48_A03Bu64,
+            0xFFFF_FFFF_FFFF_FFFEu64,
+            0xFFFF_FFFF_FFFF_FFFFu64,
+        ],
+    }
+    let res = U256_ONE
+    let base = a
+    for limb in 0..4 {
+        let w = nm2.d[limb]
+        for bit in 0..64 {
+            if ((w >> bit) & 1u64) != 0u64 {
+                res = fn_mul(res, base)
+            }
+            base = fn_mul(base, base)
+        }
+    }
+    res
+}
+
+// ============================================================
+// Jacobian Point Arithmetic on y^2 = x^3 + 7 (a = 0)
+// ============================================================
+
+priv struct SecpJac {
+    pub x: U256,
+    pub y: U256,
+    pub z: U256,
+    pub inf: bool,
+}
+
+priv fn secp_inf() -> SecpJac {
+    SecpJac { x: U256_ZERO, y: U256_ONE, z: U256_ZERO, inf: true }
+}
+
+priv fn secp_from_affine(x: U256, y: U256) -> SecpJac {
+    SecpJac { x, y, z: U256_ONE, inf: false }
+}
+
+priv fn secp_double(p: SecpJac) -> SecpJac {
+    if p.inf || u256_is_zero(p.y) {
+        return secp_inf()
+    }
+    // Standard a=0 Jacobian doubling (dbl-2009-l):
+    // A = X1^2, B = Y1^2, C = B^2
+    // D = 2*((X1+B)^2 - A - C)
+    // E = 3*A, F = E^2
+    // X3 = F - 2*D, Y3 = E*(D - X3) - 8*C, Z3 = 2*Y1*Z1
+    let a = fp_sqr(p.x)
+    let b = fp_sqr(p.y)
+    let c = fp_sqr(b)
+    let t = fp_sub(fp_sub(fp_sqr(fp_add(p.x, b)), a), c)
+    let d = fp_add(t, t)
+    let e = fp_add(fp_add(a, a), a)
+    let f = fp_sqr(e)
+    let x3 = fp_sub(f, fp_add(d, d))
+    let c2 = fp_add(c, c)
+    let c4 = fp_add(c2, c2)
+    let c8 = fp_add(c4, c4)
+    let y3 = fp_sub(fp_mul(e, fp_sub(d, x3)), c8)
+    let yz = fp_mul(p.y, p.z)
+    let z3 = fp_add(yz, yz)
+    SecpJac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn secp_add(p: SecpJac, q: SecpJac) -> SecpJac {
+    if p.inf { return q.clone() }
+    if q.inf { return p.clone() }
+    let z1z1 = fp_sqr(p.z)
+    let z2z2 = fp_sqr(q.z)
+    let u1 = fp_mul(p.x, z2z2)
+    let u2 = fp_mul(q.x, z1z1)
+    let s1 = fp_mul(p.y, fp_mul(q.z, z2z2))
+    let s2 = fp_mul(q.y, fp_mul(p.z, z1z1))
+    if u1 == u2 {
+        if s1 == s2 {
+            return secp_double(p)
+        }
+        return secp_inf()
+    }
+    let h = fp_sub(u2, u1)
+    let h2 = fp_add(h, h)
+    let i = fp_sqr(h2)
+    let j = fp_mul(h, i)
+    let sd = fp_sub(s2, s1)
+    let r = fp_add(sd, sd)
+    let v = fp_mul(u1, i)
+    let x3 = fp_sub(fp_sub(fp_sqr(r), j), fp_add(v, v))
+    let s1j = fp_mul(s1, j)
+    let y3 = fp_sub(fp_mul(r, fp_sub(v, x3)), fp_add(s1j, s1j))
+    let z3 = fp_mul(fp_sub(fp_sub(fp_sqr(fp_add(p.z, q.z)), z1z1), z2z2), h)
+    SecpJac { x: x3, y: y3, z: z3, inf: false }
+}
+
+/// Shamir's simultaneous double-scalar multiplication: computes `u1 * G + u2 * Q`.
+priv fn secp_mul_shamir(u1: U256, u2: U256, q: SecpJac) -> SecpJac {
+    let g = secp_from_affine(SECP_GX, SECP_GY)
+    let gq = secp_add(g, q)
+    let acc = secp_inf()
+    let bit_idx = 256u64
+    while bit_idx > 0u64 {
+        bit_idx -= 1u64
+        acc = secp_double(acc)
+        let limb = bit_idx / 64u64
+        let shift = bit_idx % 64u64
+        let b1 = ((u1.d[limb] >> shift) & 1u64) != 0u64
+        let b2 = ((u2.d[limb] >> shift) & 1u64) != 0u64
+        if b1 && b2 {
+            acc = secp_add(acc, gq)
+        } else if b1 {
+            acc = secp_add(acc, g)
+        } else if b2 {
+            acc = secp_add(acc, q)
+        }
+    }
+    acc
+}
+
+/// Decode a 33-byte SEC1 compressed secp256k1 public key (`0x02` even y, `0x03` odd y).
+priv fn secp_decode_compressed(pk: [u8]) -> Option<(U256, U256)> {
+    if pk.len() != 33u64 {
+        return .None
+    }
+    let prefix = pk[0]
+    if prefix != 0x02u8 && prefix != 0x03u8 {
+        return .None
+    }
+    let x = u256_from_be(pk[1..33])
+    if u256_gte(x, SECP_P) {
+        return .None
+    }
+    let rhs = fp_add(fp_mul(fp_sqr(x), x), U256 { d: [7u64, 0u64, 0u64, 0u64] })
+    let .Some(y_cand) = fp_sqrt(rhs) else { return .None }
+    let want_odd = prefix == 0x03u8
+    let is_odd = (y_cand.d[0] & 1u64) != 0u64
+    let y = if is_odd == want_odd { y_cand } else { fp_neg(y_cand) }
+    .Some((x, y))
+}
+
+/// Lift a 32-byte x-only BIP-340 public key to the curve point with even y.
+priv fn secp_lift_x(x_bytes: [u8]) -> Option<(U256, U256)> {
+    if x_bytes.len() != 32u64 {
+        return .None
+    }
+    let x = u256_from_be(x_bytes)
+    if u256_gte(x, SECP_P) {
+        return .None
+    }
+    let rhs = fp_add(fp_mul(fp_sqr(x), x), U256 { d: [7u64, 0u64, 0u64, 0u64] })
+    let .Some(y_cand) = fp_sqrt(rhs) else { return .None }
+    let y = if (y_cand.d[0] & 1u64) == 0u64 { y_cand } else { fp_neg(y_cand) }
+    .Some((x, y))
+}
+
+/// Plutus Batch 3 `verifyEcdsaSecp256k1Signature(vk: 33B, msg_hash: 32B, sig: 64B)`.
+/// Returns `.None` on malformed inputs (Plutus errors!) and `.Some(bool)` on well-formed inputs.
+/// Enforces Bitcoin/Cardano LOW-S (`s <= floor(n/2)` returns true/false; high-S returns `.Some(false)`).
+pub fn secp256k1_verify_ecdsa(vk: [u8], msg_hash: [u8], sig: [u8]) -> Option<bool> {
+    if vk.len() != 33u64 || msg_hash.len() != 32u64 || sig.len() != 64u64 {
+        return .None
+    }
+    let .Some((qx, qy)) = secp_decode_compressed(vk) else {
+        return .None
+    }
+    let r = u256_from_be(sig[0..32])
+    let s = u256_from_be(sig[32..64])
+    // Plutus Core spec Section 4.3.3 Note 1: r and s must be in [0, n - 1]; error if >= n!
+    if u256_gte(r, SECP_N) || u256_gte(s, SECP_N) {
+        return .None
+    }
+    if u256_is_zero(r) || u256_is_zero(s) {
+        return .Some(false)
+    }
+    // Enforce LOW-S (s <= n/2): high-S is well-formed but returns False per Plutus spec!
+    if !u256_gte(SECP_N_HALF, s) {
+        return .Some(false)
+    }
+    // Message hash z reduced mod n
+    let z = u256_from_be(msg_hash)
+    if u256_gte(z, SECP_N) {
+        let (z2, _) = u256_sub_borrow(z, SECP_N)
+        z = z2
+    }
+    let w = fn_inv(s)
+    let u1 = fn_mul(z, w)
+    let u2 = fn_mul(r, w)
+    let pt = secp_mul_shamir(u1, u2, secp_from_affine(qx, qy))
+    if pt.inf {
+        return .Some(false)
+    }
+    let z_inv = fp_inv(pt.z)
+    let x_aff = fp_mul(pt.x, fp_sqr(z_inv))
+    let rx = if u256_gte(x_aff, SECP_N) {
+        let (rx2, _) = u256_sub_borrow(x_aff, SECP_N)
+        rx2
+    } else {
+        x_aff
+    }
+    .Some(rx == r)
+}
+
+/// BIP-340 tagged hash `SHA256(SHA256("BIP0340/challenge") || SHA256("BIP0340/challenge") || r || pk || msg)`.
+priv fn bip340_challenge_hash(r_bytes: [u8], pk_bytes: [u8], msg: [u8]) -> U256 {
+    let tag: [u8] = "BIP0340/challenge"
+    let tag_hash = std.crypto.sha256(tag)
+    let buf = Vec.with_capacity<u8>(64u64 + 64u64 + msg.len())
+    for i in 0..32 { buf.push(tag_hash[i]) }
+    for i in 0..32 { buf.push(tag_hash[i]) }
+    for i in 0..32 { buf.push(r_bytes[i]) }
+    for i in 0..32 { buf.push(pk_bytes[i]) }
+    for i in 0..msg.len() { buf.push(msg[i]) }
+    let digest = std.crypto.sha256(buf.view_of())
+    let e = u256_from_be(digest)
+    if u256_gte(e, SECP_N) {
+        let (e2, _) = u256_sub_borrow(e, SECP_N)
+        e = e2
+    }
+    e
+}
+
+/// Plutus Batch 3 `verifySchnorrSecp256k1Signature(vk: 32B, msg: any, sig: 64B)`.
+/// Returns `.None` on malformed public key / length (Plutus errors!), `.Some(bool)` otherwise.
+pub fn secp256k1_verify_schnorr(vk: [u8], msg: [u8], sig: [u8]) -> Option<bool> {
+    if vk.len() != 32u64 || sig.len() != 64u64 {
+        return .None
+    }
+    let .Some((px, py)) = secp_lift_x(vk) else {
+        return .None
+    }
+    let r = u256_from_be(sig[0..32])
+    let s = u256_from_be(sig[32..64])
+    if u256_gte(r, SECP_P) || u256_gte(s, SECP_N) {
+        return .Some(false)
+    }
+    let e = bip340_challenge_hash(sig[0..32], vk, msg)
+    // R = s*G - e*P = s*G + (n - e)*P
+    let neg_e = if u256_is_zero(e) {
+        U256_ZERO
+    } else {
+        let (ne, _) = u256_sub_borrow(SECP_N, e)
+        ne
+    }
+    let pt = secp_mul_shamir(s, neg_e, secp_from_affine(px, py))
+    if pt.inf {
+        return .Some(false)
+    }
+    let z_inv = fp_inv(pt.z)
+    let z_inv2 = fp_sqr(z_inv)
+    let z_inv3 = fp_mul(z_inv2, z_inv)
+    let rx = fp_mul(pt.x, z_inv2)
+    let ry = fp_mul(pt.y, z_inv3)
+    if (ry.d[0] & 1u64) != 0u64 {
+        return .Some(false)
+    }
+    .Some(rx == r)
+}
+
+test "secp256k1 ecdsa and bip340 schnorr official vectors" {
+    // BIP-340 Test Vector 0:
+    // pk = F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9
+    // msg = 0000000000000000000000000000000000000000000000000000000000000000
+    // sig = E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0
+    let pk0: [u8; 32] = [
+        0xF9u8, 0x30u8, 0x8Au8, 0x01u8, 0x92u8, 0x58u8, 0xC3u8, 0x10u8,
+        0x49u8, 0x34u8, 0x4Fu8, 0x85u8, 0xF8u8, 0x9Du8, 0x52u8, 0x29u8,
+        0xB5u8, 0x31u8, 0xC8u8, 0x45u8, 0x83u8, 0x6Fu8, 0x99u8, 0xB0u8,
+        0x86u8, 0x01u8, 0xF1u8, 0x13u8, 0xBCu8, 0xE0u8, 0x36u8, 0xF9u8,
+    ]
+    let msg0: [u8; 32] = [0u8; 32]
+    let sig0: [u8; 64] = [
+        0xE9u8, 0x07u8, 0x83u8, 0x1Fu8, 0x80u8, 0x84u8, 0x8Du8, 0x10u8,
+        0x69u8, 0xA5u8, 0x37u8, 0x1Bu8, 0x40u8, 0x24u8, 0x10u8, 0x36u8,
+        0x4Bu8, 0xDFu8, 0x1Cu8, 0x5Fu8, 0x83u8, 0x07u8, 0xB0u8, 0x08u8,
+        0x4Cu8, 0x55u8, 0xF1u8, 0xCEu8, 0x2Du8, 0xCAu8, 0x82u8, 0x15u8,
+        0x25u8, 0xF6u8, 0x6Au8, 0x4Au8, 0x85u8, 0xEAu8, 0x8Bu8, 0x71u8,
+        0xE4u8, 0x82u8, 0xA7u8, 0x4Fu8, 0x38u8, 0x2Du8, 0x2Cu8, 0xE5u8,
+        0xEBu8, 0xEEu8, 0xE8u8, 0xFDu8, 0xB2u8, 0x17u8, 0x2Fu8, 0x47u8,
+        0x7Du8, 0xF4u8, 0x90u8, 0x0Du8, 0x31u8, 0x05u8, 0x36u8, 0xC0u8,
+    ]
+    assert secp256k1_verify_schnorr(pk0, msg0, sig0) == .Some(true)
+    let bad_msg: [u8; 32] = [1u8; 32]
+    assert secp256k1_verify_schnorr(pk0, bad_msg, sig0) == .Some(false)
+
+    // ECDSA test: private key d = 1 -> Q = G (compressed 02 || GX)
+    // Choose k = 1 -> R = G, r = GX. Let z = 1 -> s = k^-1 * (z + r * d) = 1 + GX (mod n)
+    // Since 1 + GX > n/2? Check: GX starts with 0x79BE < 0x7FFF, so 1 + GX <= n/2 (LOW-S)!
+    let gx_be = u256_to_be(SECP_GX)
+    let vk: [u8; 33] = [0u8; 33]
+    vk[0] = 0x02u8
+    for i in 0..32 { vk[i + 1] = gx_be[i] }
+    let z_bytes: [u8; 32] = [0u8; 32]
+    z_bytes[31] = 1u8
+    let s_val = fn_add(SECP_GX, U256_ONE)
+    let s_be = u256_to_be(s_val)
+    let ecdsa_sig: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        ecdsa_sig[i] = gx_be[i]
+        ecdsa_sig[i + 32] = s_be[i]
+    }
+    assert secp256k1_verify_ecdsa(vk, z_bytes, ecdsa_sig) == .Some(true)
+
+    // High-S malleated signature (n - s) must return .Some(false) per Plutus LOW-S rule!
+    let (high_s, _) = u256_sub_borrow(SECP_N, s_val)
+    let hs_be = u256_to_be(high_s)
+    for i in 0..32 { ecdsa_sig[i + 32] = hs_be[i] }
+    assert secp256k1_verify_ecdsa(vk, z_bytes, ecdsa_sig) == .Some(false)
+}

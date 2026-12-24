@@ -105,6 +105,15 @@ priv fn step_apply(
                     a1 = bp.arg[pidx]
                     a2 = arg_val
                 }
+                3 => {
+                    // insertCoin (4 total args)
+                    let p1 = bp.prev[pidx].to_u64()
+                    let p0 = bp.prev[p1].to_u64()
+                    a0 = bp.arg[p0]
+                    a1 = bp.arg[p1]
+                    a2 = bp.arg[pidx]
+                    a3 = arg_val
+                }
                 5 => {
                     // chooseData (6 total args)
                     let p3 = bp.prev[pidx].to_u64()
@@ -503,34 +512,177 @@ pub fn run_ir(
                     }
                 }
                 5 => {
-                    // FRAME_CASE
-                    if val.tag() != VAL_CONSTR {
-                        fail .CaseOnNonConstr
-                    }
-                    let cid = val.handle().to_u64()
-                    let ctag = arena.constr_vals.view_of().tag[cid]
-                    let foff = arena.constr_vals.view_of().fields_off[cid].to_u64()
-                    let flen_c = arena.constr_vals.view_of().fields_len[cid].to_u64()
+                    // FRAME_CASE: Constr + Casing on built-in constants (Section 2.2.1.4 / Table 4.8)
                     let num_branches = fr.aux16.to_u64()
-                    if ctag >= num_branches {
-                        fail .CaseBranchOutOfBounds(ctag)
-                    }
-                    let i = flen_c
-                    while i > 0u64 {
-                        i -= 1u64
-                        let fv_i = arena.val_slab[foff + i]
+                    let boff = fr.payload & 0xFFFF_FFFFu64
+                    let fenv = (fr.payload >> 32u64).to_u32()
+                    let vtag = val.tag()
+                    if vtag == VAL_CONSTR {
+                        let cid = val.handle().to_u64()
+                        let ctag = arena.constr_vals.view_of().tag[cid]
+                        let foff = arena.constr_vals.view_of().fields_off[cid].to_u64()
+                        let flen_c = arena.constr_vals.view_of().fields_len[cid].to_u64()
+                        if ctag >= num_branches {
+                            fail .CaseBranchOutOfBounds(ctag)
+                        }
+                        let i = flen_c
+                        while i > 0u64 {
+                            i -= 1u64
+                            let fv_i = arena.val_slab[foff + i]
+                            arena.frames.push(Frame {
+                                kind: FRAME_APPLY_VAL,
+                                pad0: 0,
+                                aux16: 0,
+                                aux32: 0,
+                                payload: fv_i.bits,
+                            })
+                        }
+                        pc = branch_pcs[boff + ctag]
+                        env = fenv
+                        computing = true
+                    } else if vtag == VAL_UNIT {
+                        // maxBranch(unit) = 1; () -> branch 0, 0 args
+                        if num_branches > 1u64 {
+                            fail .CaseInvalidBranchCount
+                        }
+                        if num_branches == 0u64 {
+                            fail .CaseBranchOutOfBounds(0u64)
+                        }
+                        pc = branch_pcs[boff]
+                        env = fenv
+                        computing = true
+                    } else if vtag == VAL_BOOL {
+                        // maxBranch(bool) = 2; False -> 0, True -> 1, 0 args
+                        if num_branches > 2u64 {
+                            fail .CaseInvalidBranchCount
+                        }
+                        let bidx = if val.as_bool() { 1u64 } else { 0u64 }
+                        if bidx >= num_branches {
+                            fail .CaseBranchOutOfBounds(bidx)
+                        }
+                        pc = branch_pcs[boff + bidx]
+                        env = fenv
+                        computing = true
+                    } else if vtag == VAL_SMALL_INT {
+                        // maxBranch(integer) = inf; k >= 0 -> branch k, 0 args
+                        let k = val.as_small_int()
+                        if k < 0i64 {
+                            fail .CaseBranchOutOfBounds(0u64)
+                        }
+                        let ku = k.to_u64()
+                        if ku >= num_branches {
+                            fail .CaseBranchOutOfBounds(ku)
+                        }
+                        pc = branch_pcs[boff + ku]
+                        env = fenv
+                        computing = true
+                    } else if vtag == VAL_BIG_INT {
+                        // num_branches fits in u16 (<= 65535), so any BigInt is either < 0 or >= num_branches
+                        fail .CaseBranchOutOfBounds(0u64)
+                    } else if vtag == VAL_LIST {
+                        // maxBranch(list T) = 2; [x, xs...] -> branch 0 applied to (x, xs); [] -> branch 1
+                        if num_branches > 2u64 {
+                            fail .CaseInvalidBranchCount
+                        }
+                        let lid = val.handle().to_u64()
+                        let head = arena.list_vals.view_of().head[lid]
+                        if head != NONE_IDX {
+                            if num_branches == 0u64 {
+                                fail .CaseBranchOutOfBounds(0u64)
+                            }
+                            let elem_ty = arena.list_vals.view_of().elem_ty[lid]
+                            let tail_len = arena.list_vals.view_of().len[lid] - 1u32
+                            let head_val = arena.list_cells.view_of().val[head.to_u64()]
+                            let next_cell = arena.list_cells.view_of().next[head.to_u64()]
+                            let tail_id = arena.list_vals.len().to_u32()
+                            arena.list_vals.push(ListVal { elem_ty, head: next_cell, len: tail_len })
+                            let tail_val = Val.from_list(tail_id)
+                            // Push tail first, then head, so branch 0 applies to head then tail!
+                            arena.frames.push(Frame {
+                                kind: FRAME_APPLY_VAL,
+                                pad0: 0,
+                                aux16: 0,
+                                aux32: 0,
+                                payload: tail_val.bits,
+                            })
+                            arena.frames.push(Frame {
+                                kind: FRAME_APPLY_VAL,
+                                pad0: 0,
+                                aux16: 0,
+                                aux32: 0,
+                                payload: head_val.bits,
+                            })
+                            pc = branch_pcs[boff]
+                            env = fenv
+                            computing = true
+                        } else {
+                            if 1u64 >= num_branches {
+                                fail .CaseBranchOutOfBounds(1u64)
+                            }
+                            pc = branch_pcs[boff + 1u64]
+                            env = fenv
+                            computing = true
+                        }
+                    } else if vtag == VAL_PAIR {
+                        // maxBranch(pair T1 T2) = 1; (a, b) -> branch 0 applied to (a, b)
+                        if num_branches > 1u64 {
+                            fail .CaseInvalidBranchCount
+                        }
+                        if num_branches == 0u64 {
+                            fail .CaseBranchOutOfBounds(0u64)
+                        }
+                        let pid = val.handle().to_u64()
+                        let fst = arena.pair_vals.view_of().fst[pid]
+                        let snd = arena.pair_vals.view_of().snd[pid]
+                        // Push snd first, then fst, so branch 0 applies to fst then snd!
                         arena.frames.push(Frame {
                             kind: FRAME_APPLY_VAL,
                             pad0: 0,
                             aux16: 0,
                             aux32: 0,
-                            payload: fv_i.bits,
+                            payload: snd.bits,
                         })
+                        arena.frames.push(Frame {
+                            kind: FRAME_APPLY_VAL,
+                            pad0: 0,
+                            aux16: 0,
+                            aux32: 0,
+                            payload: fst.bits,
+                        })
+                        pc = branch_pcs[boff]
+                        env = fenv
+                        computing = true
+                    } else if vtag == VAL_DATA && ir.version.supports_case_data() {
+                        // UPLC >= 1.2.0: Constr k l -> branch k applied to l: list(data)
+                        let did = val.handle().to_u64()
+                        let dv = arena.data_nodes.view_of()
+                        if dv.tag[did] != DATA_CONSTR {
+                            fail .CaseOnNonConstr
+                        }
+                        let ctag = dv.payload[did]
+                        if ctag >= num_branches {
+                            fail .CaseBranchOutOfBounds(ctag)
+                        }
+                        let d_off = dv.off[did].to_u64()
+                        let d_len = dv.len[did].to_u64()
+                        let items = Vec.with_capacity<Val>(d_len)
+                        for i in 0..d_len {
+                            items.push(Val.from_data(arena.data_children[d_off + i]))
+                        }
+                        let list_val = arena.mk_list_from_vals(TY_DATA, items.view_of())
+                        arena.frames.push(Frame {
+                            kind: FRAME_APPLY_VAL,
+                            pad0: 0,
+                            aux16: 0,
+                            aux32: 0,
+                            payload: list_val.bits,
+                        })
+                        pc = branch_pcs[boff + ctag]
+                        env = fenv
+                        computing = true
+                    } else {
+                        fail .CaseOnNonConstr
                     }
-                    let boff = fr.payload & 0xFFFF_FFFFu64
-                    pc = branch_pcs[boff + ctag]
-                    env = (fr.payload >> 32u64).to_u32()
-                    computing = true
                 }
                 6 => {
                     // FRAME_APPLY_ARG_VAR: inline var lookup + immediate apply!

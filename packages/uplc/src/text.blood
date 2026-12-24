@@ -216,6 +216,10 @@ priv fn tp_read_type(mut p: TextParser, src: [u8], mut types: TypePool) -> u32 f
             let elem = tp_read_type(mut p, src, mut types)?
             tp_expect(mut p, src, 41u8)?
             return types.intern_list(elem)
+        } else if head == "array" {
+            let elem = tp_read_type(mut p, src, mut types)?
+            tp_expect(mut p, src, 41u8)?
+            return types.intern_array(elem)
         } else if head == "pair" {
             let fst = tp_read_type(mut p, src, mut types)?
             let snd = tp_read_type(mut p, src, mut types)?
@@ -233,6 +237,10 @@ priv fn tp_read_type(mut p: TextParser, src: [u8], mut types: TypePool) -> u32 f
         "unit" => TY_UNIT
         "bool" => TY_BOOL
         "data" => TY_DATA
+        "value" => TY_VALUE
+        "bls12_381_G1_element" => TY_BLS_G1
+        "bls12_381_G2_element" => TY_BLS_G2
+        "bls12_381_mlresult" => TY_BLS_ML
         _ => fail .UnknownType(name)
     }
 }
@@ -411,6 +419,117 @@ priv fn tp_read_const(mut p: TextParser, src: [u8], ty: u32, mut arena: VmArena)
             let snd = tp_read_const(mut p, src, snd_ty, mut arena)?
             tp_expect(mut p, src, 41u8)?
             arena.mk_pair(fst_ty, snd_ty, fst, snd)
+        }
+        8 => {
+            // bls12_381_G1_element literal: 0x<96 hex chars> (48 bytes compressed)
+            let bs = tp_read_hex_bytes(mut p, src)?
+            let .Some(pt) = bls_g1_uncompress(bs.view_of()) else {
+                fail .ExpectedToken("valid compressed BLS12-381 G1 point", p.pos)
+            }
+            arena.intern_bls_g1(move pt)
+        }
+        9 => {
+            // bls12_381_G2_element literal: #<192 hex chars> (96 bytes compressed)
+            let bs = tp_read_hex_bytes(mut p, src)?
+            let .Some(pt) = bls_g2_uncompress(bs.view_of()) else {
+                fail .ExpectedToken("valid compressed BLS12-381 G2 point", p.pos)
+            }
+            arena.intern_bls_g2(move pt)
+        }
+        11 => {
+            let elem_ty = arena.types.elem_of(ty)
+            tp_expect(mut p, src, 91u8)? // '['
+            let items = Vec.with_capacity<Val>(8)
+            loop {
+                let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if nc == 93u8 {
+                    p.pos += 1
+                    break
+                }
+                items.push(tp_read_const(mut p, src, elem_ty, mut arena)?)
+                let .Some(sep) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if sep == 44u8 {
+                    p.pos += 1
+                } else if sep == 93u8 {
+                    p.pos += 1
+                    break
+                } else {
+                    fail .UnexpectedChar(sep, p.pos)
+                }
+            }
+            arena.mk_array_from_vals(elem_ty, items.view_of())
+        }
+        12 => {
+            // value: [(#cur, [(#tok, qty), ...]), ...]
+            tp_expect(mut p, src, 91u8)? // '['
+            let entries = Vec.with_capacity<ValueEntry>(8)
+            loop {
+                let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if nc == 93u8 {
+                    p.pos += 1
+                    break
+                }
+                tp_expect(mut p, src, 40u8)? // '('
+                let cur_bs = tp_read_hex_bytes(mut p, src)?
+                if cur_bs.len() > 32u64 {
+                    fail .ExpectedToken("currency id <= 32 bytes", p.pos)
+                }
+                let cur_v = arena.intern_bytes(cur_bs.view_of())
+                tp_expect(mut p, src, 44u8)? // ','
+                tp_expect(mut p, src, 91u8)? // '['
+                loop {
+                    let .Some(tc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                    if tc == 93u8 {
+                        p.pos += 1
+                        break
+                    }
+                    tp_expect(mut p, src, 40u8)? // '('
+                    let tok_bs = tp_read_hex_bytes(mut p, src)?
+                    if tok_bs.len() > 32u64 {
+                        fail .ExpectedToken("token id <= 32 bytes", p.pos)
+                    }
+                    let tok_v = arena.intern_bytes(tok_bs.view_of())
+                    tp_expect(mut p, src, 44u8)? // ','
+                    let qs = tp_read_int_str(mut p, src)?
+                    let qv = parse_int_val(qs, mut arena)?
+                    let .Some(qty) = i128_from_val(arena, qv) else {
+                        fail .ExpectedToken("128-bit quantity", p.pos)
+                    }
+                    tp_expect(mut p, src, 41u8)? // ')'
+                    entries.push(ValueEntry {
+                        cur_off: cur_v.handle(),
+                        tok_off: tok_v.handle(),
+                        cur_len: cur_v.hi28().to_u8(),
+                        tok_len: tok_v.hi28().to_u8(),
+                        pad: 0u16,
+                        qty_lo: qty.lo,
+                        qty_hi: qty.hi,
+                    })
+                    let .Some(tsep) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                    if tsep == 44u8 {
+                        p.pos += 1
+                    } else if tsep == 93u8 {
+                        p.pos += 1
+                        break
+                    } else {
+                        fail .UnexpectedChar(tsep, p.pos)
+                    }
+                }
+                tp_expect(mut p, src, 41u8)? // ')'
+                let .Some(sep) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if sep == 44u8 {
+                    p.pos += 1
+                } else if sep == 93u8 {
+                    p.pos += 1
+                    break
+                } else {
+                    fail .UnexpectedChar(sep, p.pos)
+                }
+            }
+            let .Some(val) = mk_canonical_value(mut arena, entries.view_of()) else {
+                fail .ExpectedToken("valid small value", p.pos)
+            }
+            val
         }
         _ => fail .UnknownType("unknown")
     }
@@ -721,6 +840,78 @@ priv fn fmt_val_into(arena: VmArena, v: Val, mut out: std.bytes.Bytes) {
             out.push_str("<builtin-partial ")
             out.push_str(builtin_name(bp.fun[v.handle().to_u64()]))
             out.push_byte(62u8)
+        }
+        14 => {
+            out.push_byte(91u8)
+            let av = arena.array_vals.view_of()
+            let idx = v.handle().to_u64()
+            let off = av.off[idx].to_u64()
+            let len = av.len[idx].to_u64()
+            for i in 0..len {
+                if i > 0u64 { out.push_str(", ") }
+                fmt_val_into(arena, arena.val_slab[off + i], mut out)
+            }
+            out.push_byte(93u8)
+        }
+        15 => {
+            let sub = v.hi28()
+            if sub == EXT_VALUE {
+                out.push_byte(91u8)
+                let vv = arena.value_vals.view_of()
+                let ev = arena.value_entries.view_of()
+                let slab = arena.byte_slab.view_of()
+                let idx = v.handle().to_u64()
+                let off = vv.off[idx].to_u64()
+                let len = vv.len[idx].to_u64()
+                let i = 0u64
+                let first_c = true
+                while i < len {
+                    if !first_c { out.push_str(", ") }
+                    first_c = false
+                    let c_off = ev.cur_off[off + i].to_u64()
+                    let c_len = ev.cur_len[off + i].to_u64()
+                    let cur_s = slab[c_off..c_off + c_len]
+                    out.push_byte(40u8)
+                    push_hex_bytes(mut out, cur_s)
+                    out.push_str(", [")
+                    let first_t = true
+                    while i < len {
+                        let nc_off = ev.cur_off[off + i].to_u64()
+                        let nc_len = ev.cur_len[off + i].to_u64()
+                        let nc_s = slab[nc_off..nc_off + nc_len]
+                        let same = nc_len == c_len
+                        if same {
+                            for k2 in 0..c_len {
+                                if cur_s[k2] != nc_s[k2] { same = false; break }
+                            }
+                        }
+                        if !same { break }
+                        if !first_t { out.push_str(", ") }
+                        first_t = false
+                        let t_off = ev.tok_off[off + i].to_u64()
+                        let t_len = ev.tok_len[off + i].to_u64()
+                        out.push_byte(40u8)
+                        push_hex_bytes(mut out, slab[t_off..t_off + t_len])
+                        out.push_str(", ")
+                        let q = I128 { lo: ev.qty_lo[off + i], hi: ev.qty_hi[off + i] }
+                        out.push_str(i128_to_bigint(q).to_str())
+                        out.push_byte(41u8)
+                        i += 1u64
+                    }
+                    out.push_str("])")
+                }
+                out.push_byte(93u8)
+            } else if sub == EXT_BLS_G1 {
+                let comp = bls_g1_compress(arena.bls_g1[v.handle().to_u64()])
+                push_hex_bytes(mut out, comp)
+            } else if sub == EXT_BLS_G2 {
+                let comp = bls_g2_compress(arena.bls_g2[v.handle().to_u64()])
+                push_hex_bytes(mut out, comp)
+            } else if sub == EXT_BLS_ML {
+                out.push_str("<bls12_381_mlresult>")
+            } else {
+                out.push_str("<ext>")
+            }
         }
         _ => out.push_str("<unknown>")
     }

@@ -1,16 +1,40 @@
 namespace uplc
 
-/// Pluggable cryptographic primitives service for UPLC builtins.
+/// Pluggable cryptographic primitives service for all UPLC builtins (Batches 1–7).
 /// Defaults to pure-Blood `PureCrypto` (zero C FFI, native + WASM portable),
 /// while allowing native FFI layers (e.g., libsecp256k1 / blst) to be swapped in via `provide`.
 pub service Crypto {
     fn sha2_256(data: [u8]) -> [u8; 32]
     fn sha3_256(data: [u8]) -> [u8; 32]
+    fn keccak_256(data: [u8]) -> [u8; 32]
     fn blake2b_256(data: [u8]) -> [u8; 32]
+    fn blake2b_224(data: [u8]) -> [u8; 28]
+    fn ripemd_160(data: [u8]) -> [u8; 20]
     fn verify_ed25519(pk: [u8; 32], msg: [u8], sig: [u8]) -> bool
+    fn verify_ecdsa_secp256k1(vk: [u8], msg_hash: [u8], sig: [u8]) -> Option<bool>
+    fn verify_schnorr_secp256k1(vk: [u8], msg: [u8], sig: [u8]) -> Option<bool>
+    fn bls_g1_add(a: BlsG1, b: BlsG1) -> BlsG1
+    fn bls_g1_neg(a: BlsG1) -> BlsG1
+    fn bls_g1_scalar_mul(s: std.bigint.BigInt, a: BlsG1) -> BlsG1
+    fn bls_g1_equal(a: BlsG1, b: BlsG1) -> bool
+    fn bls_g1_hash_to_group(msg: [u8], dst: [u8]) -> Option<BlsG1>
+    fn bls_g1_compress(a: BlsG1) -> [u8; 48]
+    fn bls_g1_uncompress(bytes: [u8]) -> Option<BlsG1>
+    fn bls_g1_msm(scalars: [std.bigint.BigInt], points: [BlsG1]) -> BlsG1
+    fn bls_g2_add(a: BlsG2, b: BlsG2) -> BlsG2
+    fn bls_g2_neg(a: BlsG2) -> BlsG2
+    fn bls_g2_scalar_mul(s: std.bigint.BigInt, a: BlsG2) -> BlsG2
+    fn bls_g2_equal(a: BlsG2, b: BlsG2) -> bool
+    fn bls_g2_hash_to_group(msg: [u8], dst: [u8]) -> Option<BlsG2>
+    fn bls_g2_compress(a: BlsG2) -> [u8; 96]
+    fn bls_g2_uncompress(bytes: [u8]) -> Option<BlsG2>
+    fn bls_g2_msm(scalars: [std.bigint.BigInt], points: [BlsG2]) -> BlsG2
+    fn bls_miller_loop(a: BlsG1, b: BlsG2) -> BlsMlResult
+    fn bls_ml_mul(a: BlsMlResult, b: BlsMlResult) -> BlsMlResult
+    fn bls_final_verify(a: BlsMlResult, b: BlsMlResult) -> bool
 }
 
-/// Pure Blood implementation of `uplc.Crypto` backed by `std.crypto` (zero FFI).
+/// Pure Blood implementation of `uplc.Crypto` (zero C FFI, native + WASM portable).
 pub layer PureCrypto: Crypto {
     fn sha2_256(data: [u8]) -> [u8; 32] {
         std.crypto.sha256(data)
@@ -18,6 +42,10 @@ pub layer PureCrypto: Crypto {
 
     fn sha3_256(data: [u8]) -> [u8; 32] {
         std.crypto.sha3_256(data)
+    }
+
+    fn keccak_256(data: [u8]) -> [u8; 32] {
+        std.crypto.keccak256(data)
     }
 
     fn blake2b_256(data: [u8]) -> [u8; 32] {
@@ -29,28 +57,79 @@ pub layer PureCrypto: Crypto {
         out
     }
 
+    fn blake2b_224(data: [u8]) -> [u8; 28] {
+        let out: [u8; 28] = [0u8; 28]
+        std.crypto.blake2b_into(data, mut out) catch {
+            std.crypto.Blake2bError.InvalidOutputLength => return [0u8; 28]
+            std.crypto.Blake2bError.InvalidKeyLength => return [0u8; 28]
+        }
+        out
+    }
+
+    fn ripemd_160(data: [u8]) -> [u8; 20] {
+        ripemd160(data)
+    }
+
     fn verify_ed25519(pk: [u8; 32], msg: [u8], sig: [u8]) -> bool {
         if sig.len() != 64u64 {
             return false
         }
         std.crypto.ed25519_verify_bytes(pk, msg, sig) is .Valid
     }
+
+    fn verify_ecdsa_secp256k1(vk: [u8], msg_hash: [u8], sig: [u8]) -> Option<bool> {
+        secp256k1_verify_ecdsa(vk, msg_hash, sig)
+    }
+
+    fn verify_schnorr_secp256k1(vk: [u8], msg: [u8], sig: [u8]) -> Option<bool> {
+        secp256k1_verify_schnorr(vk, msg, sig)
+    }
+
+    fn bls_g1_add(a: BlsG1, b: BlsG1) -> BlsG1 { bls_g1_add(a, b) }
+    fn bls_g1_neg(a: BlsG1) -> BlsG1 { bls_g1_neg(a) }
+    fn bls_g1_scalar_mul(s: std.bigint.BigInt, a: BlsG1) -> BlsG1 { bls_g1_scalar_mul(s, a) }
+    fn bls_g1_equal(a: BlsG1, b: BlsG1) -> bool { bls_g1_equal(a, b) }
+    fn bls_g1_hash_to_group(msg: [u8], dst: [u8]) -> Option<BlsG1> { bls_g1_hash_to_group(msg, dst) }
+    fn bls_g1_compress(a: BlsG1) -> [u8; 48] { bls_g1_compress(a) }
+    fn bls_g1_uncompress(bytes: [u8]) -> Option<BlsG1> { bls_g1_uncompress(bytes) }
+    fn bls_g1_msm(scalars: [std.bigint.BigInt], points: [BlsG1]) -> BlsG1 { bls_g1_msm(scalars, points) }
+
+    fn bls_g2_add(a: BlsG2, b: BlsG2) -> BlsG2 { bls_g2_add(a, b) }
+    fn bls_g2_neg(a: BlsG2) -> BlsG2 { bls_g2_neg(a) }
+    fn bls_g2_scalar_mul(s: std.bigint.BigInt, a: BlsG2) -> BlsG2 { bls_g2_scalar_mul(s, a) }
+    fn bls_g2_equal(a: BlsG2, b: BlsG2) -> bool { bls_g2_equal(a, b) }
+    fn bls_g2_hash_to_group(msg: [u8], dst: [u8]) -> Option<BlsG2> { bls_g2_hash_to_group(msg, dst) }
+    fn bls_g2_compress(a: BlsG2) -> [u8; 96] { bls_g2_compress(a) }
+    fn bls_g2_uncompress(bytes: [u8]) -> Option<BlsG2> { bls_g2_uncompress(bytes) }
+    fn bls_g2_msm(scalars: [std.bigint.BigInt], points: [BlsG2]) -> BlsG2 { bls_g2_msm(scalars, points) }
+
+    fn bls_miller_loop(a: BlsG1, b: BlsG2) -> BlsMlResult { bls_miller_loop(a, b) }
+    fn bls_ml_mul(a: BlsMlResult, b: BlsMlResult) -> BlsMlResult { bls_ml_mul(a, b) }
+    fn bls_final_verify(a: BlsMlResult, b: BlsMlResult) -> bool { bls_final_verify(a, b) }
 }
 
-test "pure crypto service sha256 sha3 blake2b ed25519" {
+test "pure crypto service sha256 sha3 keccak blake2b ripemd160 ed25519" {
     provide { PureCrypto } {
         let empty: [u8] = []
         let s2 = Crypto.sha2_256(empty)
-        // SHA-256("") = e3b0c442...
         assert s2[0] == 0xE3u8 && s2[1] == 0xB0u8 && s2[2] == 0xC4u8 && s2[3] == 0x42u8
 
         let s3 = Crypto.sha3_256(empty)
-        // SHA3-256("") = a7ffc6f8...
         assert s3[0] == 0xA7u8 && s3[1] == 0xFFu8 && s3[2] == 0xC6u8 && s3[3] == 0xF8u8
 
+        let kk = Crypto.keccak_256(empty)
+        // Keccak-256("") = c5d24601...
+        assert kk[0] == 0xC5u8 && kk[1] == 0xD2u8 && kk[2] == 0x46u8 && kk[3] == 0x01u8
+
         let b2 = Crypto.blake2b_256(empty)
-        // BLAKE2b-256("") = 0e5751c0...
         assert b2[0] == 0x0Eu8 && b2[1] == 0x57u8 && b2[2] == 0x51u8 && b2[3] == 0xC0u8
+
+        let b224 = Crypto.blake2b_224(empty)
+        // BLAKE2b-224("") = 836cc689...
+        assert b224[0] == 0x83u8 && b224[1] == 0x6Cu8 && b224[2] == 0xC6u8 && b224[3] == 0x89u8
+
+        let rmd = Crypto.ripemd_160(empty)
+        assert rmd[0] == 0x9Cu8 && rmd[1] == 0x11u8 && rmd[2] == 0x85u8 && rmd[3] == 0xA5u8
 
         let seed: [u8; 32] = [7u8; 32]
         let pk = std.crypto.ed25519_public(seed)

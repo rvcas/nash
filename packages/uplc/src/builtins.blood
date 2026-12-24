@@ -10,6 +10,7 @@ pub enum EvalError {
     ForceOnNonDelay,
     CaseOnNonConstr,
     CaseBranchOutOfBounds(u64),
+    CaseInvalidBranchCount,
     BuiltinTypeMismatch(u8),
     BuiltinArityError(u8),
     DivisionByZero,
@@ -20,6 +21,15 @@ pub enum EvalError {
     InvalidDataVariant,
     InvalidSignatureLength,
     InvalidConstrTag,
+    BlsError,
+    IntegerToByteStringError,
+    BitIndexOutOfBounds,
+    InvalidModulus,
+    ExpModNotInvertible,
+    ArrayIndexOutOfBounds,
+    MultiIndexTooLong,
+    ValueError,
+    PolicyListTooLong,
     UnsupportedBuiltin(u8),
 }
 
@@ -35,6 +45,22 @@ priv fn expect_tag(v: Val, tag: u8, fun: u8) fails { EvalError } {
     if v.tag() != tag {
         fail .BuiltinTypeMismatch(fun)
     }
+}
+
+@inline
+priv fn expect_ext(v: Val, sub: u32, fun: u8) fails { EvalError } {
+    if !v.is_ext(sub) {
+        fail .BuiltinTypeMismatch(fun)
+    }
+}
+
+/// Fast SWAR popcount for a single byte.
+@inline
+priv fn popcount_u8(b: u8) -> u64 {
+    let x = b.to_u64()
+    x = x - ((x >> 1u64) & 0x55u64)
+    x = (x & 0x33u64) + ((x >> 2u64) & 0x33u64)
+    (x + (x >> 4u64)) & 0x0Fu64
 }
 
 /// Compare two integer `Val`s (`-1`, `0`, `+1`) with inline 60-bit fast path.
@@ -82,7 +108,281 @@ priv fn bigint_div_mod(
     }
 }
 
-/// Evaluate a fully saturated Batch 1 or Batch 2 built-in function (tags 0..=51).
+/// Extended Euclidean modular inverse: returns `a^(-1) mod m` for `0 <= a < m, m > 1`,
+/// failing `.ExpModNotInvertible` if `gcd(a, m) != 1`.
+priv fn bigint_mod_inv(move a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { EvalError } {
+    if a.is_zero() {
+        fail .ExpModNotInvertible
+    }
+    let old_r = move a
+    let r = m.clone()
+    let old_s = std.bigint.BigInt.one()
+    let s = std.bigint.BigInt.zero()
+    while !r.is_zero() {
+        let (q, rem) = old_r.div_rem(r) catch {
+            std.DivByZero => fail .InvalidModulus
+        }
+        old_r = move r
+        r = move rem
+        let next_s = old_s.sub(q.mul(s))
+        old_s = move s
+        s = move next_s
+    }
+    if old_r != std.bigint.BigInt.one() {
+        fail .ExpModNotInvertible
+    }
+    let (_, inv) = bigint_div_mod(old_s, m, true)?
+    inv
+}
+
+/// Batch 6 `expModInteger(base, exp, modulus)` (CIP-0109).
+priv fn bigint_exp_mod(
+    base: std.bigint.BigInt,
+    move exp: std.bigint.BigInt,
+    modulus: std.bigint.BigInt,
+) -> std.bigint.BigInt fails { EvalError } {
+    if !modulus.is_pos() {
+        fail .InvalidModulus
+    }
+    let one = std.bigint.BigInt.one()
+    if modulus == one {
+        return std.bigint.BigInt.zero()
+    }
+    let (_, b0) = bigint_div_mod(base, modulus, true)?
+    let cur = move b0
+    let e = if exp.is_neg() {
+        cur = bigint_mod_inv(move cur, modulus)?
+        exp.neg()
+    } else {
+        move exp
+    }
+    let result = std.bigint.BigInt.one()
+    let rem_bits = e.bit_len()
+    let bit_pos = 0u64
+    while bit_pos < rem_bits {
+        let word = e.shr(bit_pos).to_u64_wrapping()
+        let take = if rem_bits - bit_pos < 64u64 { rem_bits - bit_pos } else { 64u64 }
+        for b in 0..take {
+            if ((word >> b) & 1u64) != 0u64 {
+                let (_, r) = result.mul(cur).div_rem(modulus) catch {
+                    std.DivByZero => fail .InvalidModulus
+                }
+                result = move r
+            }
+            bit_pos += 1u64
+            if bit_pos < rem_bits {
+                let (_, sq) = cur.mul(cur).div_rem(modulus) catch {
+                    std.DivByZero => fail .InvalidModulus
+                }
+                cur = move sq
+            }
+        }
+    }
+    result
+}
+
+/// Batch 4 `integerToByteString(big_endian, width, n)` (CIP-0087).
+priv fn eval_integer_to_bytestring(
+    mut arena: VmArena,
+    big_endian: bool,
+    w_val: Val,
+    n_val: Val,
+) -> Val fails { EvalError } {
+    if w_val.tag() != VAL_SMALL_INT {
+        fail .IntegerToByteStringError
+    }
+    let w_i64 = w_val.as_small_int()
+    if w_i64 < 0i64 || w_i64 > 8192i64 {
+        fail .IntegerToByteStringError
+    }
+    let width = w_i64.to_u64()
+
+    // Fast path for SmallInt
+    if n_val.tag() == VAL_SMALL_INT {
+        let n = n_val.as_small_int()
+        if n < 0i64 {
+            fail .IntegerToByteStringError
+        }
+        if n == 0i64 {
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(width)
+            for _ in 0..width {
+                arena.byte_slab.push(0u8)
+            }
+            return Val.from_bytestring(new_off, width.to_u32())
+        }
+        let u = n.to_u64()
+        let le_buf: [u8; 8] = [0u8; 8]
+        let min_len = 0u64
+        let tmp = u
+        while tmp > 0u64 {
+            le_buf[min_len] = (tmp & 0xFFu64).to_u8()
+            tmp >>= 8u64
+            min_len += 1u64
+        }
+        if width > 0u64 && min_len > width {
+            fail .IntegerToByteStringError
+        }
+        let out_len = if width == 0u64 { min_len } else { width }
+        let new_off = arena.byte_slab.len().to_u32()
+        arena.byte_slab.reserve(out_len)
+        if big_endian {
+            let pad = out_len - min_len
+            for _ in 0..pad {
+                arena.byte_slab.push(0u8)
+            }
+            let i = min_len
+            while i > 0u64 {
+                i -= 1u64
+                arena.byte_slab.push(le_buf[i])
+            }
+        } else {
+            for i in 0..min_len {
+                arena.byte_slab.push(le_buf[i])
+            }
+            for _ in min_len..out_len {
+                arena.byte_slab.push(0u8)
+            }
+        }
+        return Val.from_bytestring(new_off, out_len.to_u32())
+    }
+
+    // General BigInt path
+    let bi = arena.bigints[n_val.handle().to_u64()]
+    if bi.is_neg() {
+        fail .IntegerToByteStringError
+    }
+    let bits = bi.bit_len()
+    if bits > 65536u64 {
+        fail .IntegerToByteStringError
+    }
+    if bits == 0u64 {
+        let new_off = arena.byte_slab.len().to_u32()
+        arena.byte_slab.reserve(width)
+        for _ in 0..width {
+            arena.byte_slab.push(0u8)
+        }
+        return Val.from_bytestring(new_off, width.to_u32())
+    }
+    let min_len = (bits + 7u64) / 8u64
+    if width > 0u64 && min_len > width {
+        fail .IntegerToByteStringError
+    }
+    let out_len = if width == 0u64 { min_len } else { width }
+    // Extract little-endian bytes 8 at a time
+    let le = Vec.with_capacity<u8>(min_len)
+    let shift = 0u64
+    while le.len() < min_len {
+        let word = bi.shr(shift).to_u64_wrapping()
+        let rem = min_len - le.len()
+        let take = if rem < 8u64 { rem } else { 8u64 }
+        for b in 0..take {
+            le.push(((word >> (b * 8u64)) & 0xFFu64).to_u8())
+        }
+        shift += 64u64
+    }
+    let new_off = arena.byte_slab.len().to_u32()
+    arena.byte_slab.reserve(out_len)
+    if big_endian {
+        let pad = out_len - min_len
+        for _ in 0..pad {
+            arena.byte_slab.push(0u8)
+        }
+        let i = min_len
+        while i > 0u64 {
+            i -= 1u64
+            arena.byte_slab.push(le[i])
+        }
+    } else {
+        for i in 0..min_len {
+            arena.byte_slab.push(le[i])
+        }
+        for _ in min_len..out_len {
+            arena.byte_slab.push(0u8)
+        }
+    }
+    Val.from_bytestring(new_off, out_len.to_u32())
+}
+
+/// Batch 4 `byteStringToInteger(big_endian, bs)` (CIP-0087).
+priv fn eval_bytestring_to_integer(mut arena: VmArena, big_endian: bool, bs_val: Val) -> Val {
+    let off = bs_val.handle().to_u64()
+    let len = bs_val.hi28().to_u64()
+    if len == 0u64 {
+        return Val.from_small_int(0i64)
+    }
+    let slab = arena.byte_slab.view_of()
+    // Fast zero-alloc path for <= 7 bytes (always < 2^56 < SMALL_INT_MAX)
+    if len <= 7u64 {
+        let acc = 0u64
+        if big_endian {
+            for i in 0..len {
+                acc = (acc << 8u64) | slab[off + i].to_u64()
+            }
+        } else {
+            let i = len
+            while i > 0u64 {
+                i -= 1u64
+                acc = (acc << 8u64) | slab[off + i].to_u64()
+            }
+        }
+        return Val.from_small_int(acc.to_i64())
+    }
+    // General path: strip leading zero bytes (MSB side) and assemble 8 bytes per chunk
+    let acc = std.bigint.BigInt.zero()
+    if big_endian {
+        let start = 0u64
+        while start < len && slab[off + start] == 0u8 {
+            start += 1u64
+        }
+        let rem = len - start
+        if rem == 0u64 {
+            return Val.from_small_int(0i64)
+        }
+        let pos = start
+        while pos < len {
+            let left = len - pos
+            let take = if left >= 8u64 { 8u64 } else { left }
+            let chunk = 0u64
+            for j in 0..take {
+                chunk = (chunk << 8u64) | slab[off + pos + j].to_u64()
+            }
+            if !acc.is_zero() {
+                acc = acc.shl(take * 8u64)
+            }
+            if chunk != 0u64 {
+                acc = acc.add(std.bigint.BigInt.from_u64(chunk))
+            }
+            pos += take
+        }
+    } else {
+        let end = len
+        while end > 0u64 && slab[off + end - 1u64] == 0u8 {
+            end -= 1u64
+        }
+        if end == 0u64 {
+            return Val.from_small_int(0i64)
+        }
+        let pos = end
+        while pos > 0u64 {
+            let take = if pos >= 8u64 { 8u64 } else { pos }
+            let chunk = 0u64
+            for j in 0..take {
+                chunk = (chunk << 8u64) | slab[off + pos - 1u64 - j].to_u64()
+            }
+            if !acc.is_zero() {
+                acc = acc.shl(take * 8u64)
+            }
+            if chunk != 0u64 {
+                acc = acc.add(std.bigint.BigInt.from_u64(chunk))
+            }
+            pos -= take
+        }
+    }
+    arena.intern_bigint(move acc)
+}
+
+/// Evaluate a fully saturated built-in function (all 106 builtins, Batches 1–7, tags 0..=105).
 /// Charges exact ExBudget before executing the operation.
 pub fn eval_builtin(
     mut arena: VmArena,
@@ -99,11 +399,11 @@ pub fn eval_builtin(
 ) -> Val needs { Crypto } fails { EvalError } {
     // Validate argument types needed for costing before computing ex_mem sizes.
     match fun {
-        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 81 => {
             expect_int(a0, fun)?
             expect_int(a1, fun)?
         }
-        10 | 15 | 16 | 17 => {
+        10 | 15 | 16 | 17 | 58 | 65 => {
             expect_tag(a0, VAL_BYTESTRING, fun)?
             expect_tag(a1, VAL_BYTESTRING, fun)?
         }
@@ -116,14 +416,14 @@ pub fn eval_builtin(
             expect_int(a1, fun)?
             expect_tag(a2, VAL_BYTESTRING, fun)?
         }
-        13 | 18 | 19 | 20 | 25 => {
+        13 | 18 | 19 | 20 | 25 | 60 | 67 | 71 | 72 | 78 | 84 | 85 | 86 => {
             expect_tag(a0, VAL_BYTESTRING, fun)?
         }
-        14 => {
+        14 | 79 | 82 | 83 => {
             expect_tag(a0, VAL_BYTESTRING, fun)?
             expect_int(a1, fun)?
         }
-        21 => {
+        21 | 52 | 53 => {
             expect_tag(a0, VAL_BYTESTRING, fun)?
             expect_tag(a1, VAL_BYTESTRING, fun)?
             expect_tag(a2, VAL_BYTESTRING, fun)?
@@ -132,36 +432,30 @@ pub fn eval_builtin(
             expect_tag(a0, VAL_STRING, fun)?
             expect_tag(a1, VAL_STRING, fun)?
         }
-        24 => {
+        24 | 28 => {
             expect_tag(a0, VAL_STRING, fun)?
         }
         26 => {
             expect_tag(a0, VAL_BOOL, fun)?
         }
-        27 => {
+        27 | 49 | 50 => {
             expect_tag(a0, VAL_UNIT, fun)?
-        }
-        28 => {
-            expect_tag(a0, VAL_STRING, fun)?
         }
         29 | 30 => {
             expect_tag(a0, VAL_PAIR, fun)?
         }
-        31 | 33 | 34 | 35 => {
+        31 | 33 | 34 | 35 | 38 | 39 | 90 => {
             expect_tag(a0, VAL_LIST, fun)?
         }
         32 => {
             expect_tag(a1, VAL_LIST, fun)?
         }
-        36 | 42 | 43 | 44 | 45 | 46 | 51 => {
+        36 | 42 | 43 | 44 | 45 | 46 | 51 | 99 => {
             expect_tag(a0, VAL_DATA, fun)?
         }
-        37 => {
+        37 | 88 => {
             expect_int(a0, fun)?
             expect_tag(a1, VAL_LIST, fun)?
-        }
-        38 | 39 => {
-            expect_tag(a0, VAL_LIST, fun)?
         }
         40 => {
             expect_int(a0, fun)?
@@ -173,14 +467,111 @@ pub fn eval_builtin(
             expect_tag(a0, VAL_DATA, fun)?
             expect_tag(a1, VAL_DATA, fun)?
         }
-        49 | 50 => {
-            expect_tag(a0, VAL_UNIT, fun)?
+        // Batch 4 BLS12-381 G1/G2/Pairing
+        54 | 57 => {
+            expect_ext(a0, EXT_BLS_G1, fun)?
+            expect_ext(a1, EXT_BLS_G1, fun)?
+        }
+        55 | 59 => {
+            expect_ext(a0, EXT_BLS_G1, fun)?
+        }
+        56 => {
+            expect_int(a0, fun)?
+            expect_ext(a1, EXT_BLS_G1, fun)?
+        }
+        61 | 64 => {
+            expect_ext(a0, EXT_BLS_G2, fun)?
+            expect_ext(a1, EXT_BLS_G2, fun)?
+        }
+        62 | 66 => {
+            expect_ext(a0, EXT_BLS_G2, fun)?
+        }
+        63 => {
+            expect_int(a0, fun)?
+            expect_ext(a1, EXT_BLS_G2, fun)?
+        }
+        68 => {
+            expect_ext(a0, EXT_BLS_G1, fun)?
+            expect_ext(a1, EXT_BLS_G2, fun)?
+        }
+        69 | 70 => {
+            expect_ext(a0, EXT_BLS_ML, fun)?
+            expect_ext(a1, EXT_BLS_ML, fun)?
+        }
+        // Batch 4b integer <-> bytestring
+        73 => {
+            expect_tag(a0, VAL_BOOL, fun)?
+            expect_int(a1, fun)?
+            expect_int(a2, fun)?
+        }
+        74 => {
+            expect_tag(a0, VAL_BOOL, fun)?
+            expect_tag(a1, VAL_BYTESTRING, fun)?
+        }
+        // Batch 5 bitwise logical & writeBits
+        75 | 76 | 77 => {
+            expect_tag(a0, VAL_BOOL, fun)?
+            expect_tag(a1, VAL_BYTESTRING, fun)?
+            expect_tag(a2, VAL_BYTESTRING, fun)?
+        }
+        80 => {
+            expect_tag(a0, VAL_BYTESTRING, fun)?
+            expect_tag(a1, VAL_LIST, fun)?
+            expect_tag(a2, VAL_BOOL, fun)?
+        }
+        // Batch 6 expModInteger, arrays, MSM, value
+        87 => {
+            expect_int(a0, fun)?
+            expect_int(a1, fun)?
+            expect_int(a2, fun)?
+        }
+        89 => {
+            expect_tag(a0, VAL_ARRAY, fun)?
+        }
+        91 => {
+            expect_tag(a0, VAL_ARRAY, fun)?
+            expect_int(a1, fun)?
+        }
+        92 | 93 => {
+            expect_tag(a0, VAL_LIST, fun)?
+            expect_tag(a1, VAL_LIST, fun)?
+        }
+        94 => {
+            expect_tag(a0, VAL_BYTESTRING, fun)?
+            expect_tag(a1, VAL_BYTESTRING, fun)?
+            expect_int(a2, fun)?
+            expect_ext(a3, EXT_VALUE, fun)?
+        }
+        95 => {
+            expect_tag(a0, VAL_BYTESTRING, fun)?
+            expect_tag(a1, VAL_BYTESTRING, fun)?
+            expect_ext(a2, EXT_VALUE, fun)?
+        }
+        96 | 97 => {
+            expect_ext(a0, EXT_VALUE, fun)?
+            expect_ext(a1, EXT_VALUE, fun)?
+        }
+        98 | 102 | 103 => {
+            expect_ext(a0, EXT_VALUE, fun)?
+        }
+        100 => {
+            expect_int(a0, fun)?
+            expect_ext(a1, EXT_VALUE, fun)?
+        }
+        // Batch 7 multiIndexArray, keepPolicies, dropPolicies
+        101 => {
+            expect_tag(a0, VAL_ARRAY, fun)?
+            expect_tag(a1, VAL_LIST, fun)?
+        }
+        104 | 105 => {
+            expect_tag(a0, VAL_LIST, fun)?
+            expect_ext(a1, EXT_VALUE, fun)?
         }
         _ => fail .UnsupportedBuiltin(fun)
     }
 
     // Charge builtin ExBudget
-    let cost = builtin_cost(arena, fun, a0, a1, a2)
+    let cost = builtin_cost(arena, fun, a0, a1, a2, a3)
     cpu_rem -= cost.cpu
     mem_rem -= cost.mem
     if cpu_rem < 0i64 || mem_rem < 0i64 {
@@ -301,7 +692,7 @@ pub fn eval_builtin(
         // 11: consByteString
         11 => {
             let byte_val: u8 = match plutus_ver {
-                .V3 => {
+                .V3 | .V4 => {
                     if a0.tag() != VAL_SMALL_INT {
                         fail .InvalidByteValue
                     }
@@ -716,6 +1107,637 @@ pub fn eval_builtin(
         51 => {
             let bytes = cbor_encode_data(arena, a0.handle())
             arena.intern_bytes(bytes.view_of())
+        }
+
+        // ============================================================
+        // Batch 3 (52..=53): secp256k1 ECDSA & BIP-340 Schnorr
+        // ============================================================
+        // 52: verifyEcdsaSecp256k1Signature(vk, msg_hash, sig)
+        52 => {
+            let .Some(ok) = Crypto.verify_ecdsa_secp256k1(
+                arena.bytes_of(a0),
+                arena.bytes_of(a1),
+                arena.bytes_of(a2),
+            ) else {
+                fail .InvalidSignatureLength
+            }
+            Val.from_bool(ok)
+        }
+        // 53: verifySchnorrSecp256k1Signature(vk, msg, sig)
+        53 => {
+            let .Some(ok) = Crypto.verify_schnorr_secp256k1(
+                arena.bytes_of(a0),
+                arena.bytes_of(a1),
+                arena.bytes_of(a2),
+            ) else {
+                fail .InvalidSignatureLength
+            }
+            Val.from_bool(ok)
+        }
+
+        // ============================================================
+        // Batch 4 (54..=74): BLS12-381, Keccak-256, BLAKE2b-224, Int<->BS
+        // ============================================================
+        // 54: bls12_381_G1_add
+        54 => {
+            let r = Crypto.bls_g1_add(arena.bls_g1[a0.handle().to_u64()], arena.bls_g1[a1.handle().to_u64()])
+            arena.intern_bls_g1(move r)
+        }
+        // 55: bls12_381_G1_neg
+        55 => {
+            let r = Crypto.bls_g1_neg(arena.bls_g1[a0.handle().to_u64()])
+            arena.intern_bls_g1(move r)
+        }
+        // 56: bls12_381_G1_scalarMul(scalar, pt)
+        56 => {
+            let s = arena.val_to_bigint(a0)
+            let r = Crypto.bls_g1_scalar_mul(s, arena.bls_g1[a1.handle().to_u64()])
+            arena.intern_bls_g1(move r)
+        }
+        // 57: bls12_381_G1_equal
+        57 => {
+            Val.from_bool(Crypto.bls_g1_equal(
+                arena.bls_g1[a0.handle().to_u64()],
+                arena.bls_g1[a1.handle().to_u64()],
+            ))
+        }
+        // 58: bls12_381_G1_hashToGroup(msg, dst)
+        58 => {
+            let .Some(pt) = Crypto.bls_g1_hash_to_group(arena.bytes_of(a0), arena.bytes_of(a1)) else {
+                fail .BlsError
+            }
+            arena.intern_bls_g1(move pt)
+        }
+        // 59: bls12_381_G1_compress
+        59 => {
+            let out = Crypto.bls_g1_compress(arena.bls_g1[a0.handle().to_u64()])
+            arena.intern_bytes(out)
+        }
+        // 60: bls12_381_G1_uncompress
+        60 => {
+            let .Some(pt) = Crypto.bls_g1_uncompress(arena.bytes_of(a0)) else {
+                fail .BlsError
+            }
+            arena.intern_bls_g1(move pt)
+        }
+        // 61: bls12_381_G2_add
+        61 => {
+            let r = Crypto.bls_g2_add(arena.bls_g2[a0.handle().to_u64()], arena.bls_g2[a1.handle().to_u64()])
+            arena.intern_bls_g2(move r)
+        }
+        // 62: bls12_381_G2_neg
+        62 => {
+            let r = Crypto.bls_g2_neg(arena.bls_g2[a0.handle().to_u64()])
+            arena.intern_bls_g2(move r)
+        }
+        // 63: bls12_381_G2_scalarMul(scalar, pt)
+        63 => {
+            let s = arena.val_to_bigint(a0)
+            let r = Crypto.bls_g2_scalar_mul(s, arena.bls_g2[a1.handle().to_u64()])
+            arena.intern_bls_g2(move r)
+        }
+        // 64: bls12_381_G2_equal
+        64 => {
+            Val.from_bool(Crypto.bls_g2_equal(
+                arena.bls_g2[a0.handle().to_u64()],
+                arena.bls_g2[a1.handle().to_u64()],
+            ))
+        }
+        // 65: bls12_381_G2_hashToGroup(msg, dst)
+        65 => {
+            let .Some(pt) = Crypto.bls_g2_hash_to_group(arena.bytes_of(a0), arena.bytes_of(a1)) else {
+                fail .BlsError
+            }
+            arena.intern_bls_g2(move pt)
+        }
+        // 66: bls12_381_G2_compress
+        66 => {
+            let out = Crypto.bls_g2_compress(arena.bls_g2[a0.handle().to_u64()])
+            arena.intern_bytes(out)
+        }
+        // 67: bls12_381_G2_uncompress
+        67 => {
+            let .Some(pt) = Crypto.bls_g2_uncompress(arena.bytes_of(a0)) else {
+                fail .BlsError
+            }
+            arena.intern_bls_g2(move pt)
+        }
+        // 68: bls12_381_millerLoop(g1, g2)
+        68 => {
+            let ml = Crypto.bls_miller_loop(
+                arena.bls_g1[a0.handle().to_u64()],
+                arena.bls_g2[a1.handle().to_u64()],
+            )
+            arena.intern_bls_ml(move ml)
+        }
+        // 69: bls12_381_mulMlResult(ml1, ml2)
+        69 => {
+            let ml = Crypto.bls_ml_mul(
+                arena.bls_ml[a0.handle().to_u64()],
+                arena.bls_ml[a1.handle().to_u64()],
+            )
+            arena.intern_bls_ml(move ml)
+        }
+        // 70: bls12_381_finalVerify(ml1, ml2)
+        70 => {
+            Val.from_bool(Crypto.bls_final_verify(
+                arena.bls_ml[a0.handle().to_u64()],
+                arena.bls_ml[a1.handle().to_u64()],
+            ))
+        }
+        // 71: keccak_256
+        71 => {
+            let digest = Crypto.keccak_256(arena.bytes_of(a0))
+            arena.intern_bytes(digest)
+        }
+        // 72: blake2b_224
+        72 => {
+            let digest = Crypto.blake2b_224(arena.bytes_of(a0))
+            arena.intern_bytes(digest)
+        }
+        // 73: integerToByteString(big_endian, width, n)
+        73 => eval_integer_to_bytestring(mut arena, a0.as_bool(), a1, a2)?
+        // 74: byteStringToInteger(big_endian, bs)
+        74 => eval_bytestring_to_integer(mut arena, a0.as_bool(), a1)
+
+        // ============================================================
+        // Batch 5 (75..=86): Bitwise ops + RIPEMD-160
+        // ============================================================
+        // 75: andByteString / 76: orByteString / 77: xorByteString
+        75 | 76 | 77 => {
+            let pad = a0.as_bool()
+            let off1 = a1.handle().to_u64()
+            let len1 = a1.hi28().to_u64()
+            let off2 = a2.handle().to_u64()
+            let len2 = a2.hi28().to_u64()
+            let min_l = if len1 < len2 { len1 } else { len2 }
+            let max_l = if len1 > len2 { len1 } else { len2 }
+            let out_len = if pad { max_l } else { min_l }
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(out_len)
+            for i in 0..min_l {
+                let b1 = arena.byte_slab[off1 + i]
+                let b2 = arena.byte_slab[off2 + i]
+                let r = if fun == 75u8 { b1 & b2 } else if fun == 76u8 { b1 | b2 } else { b1 ^ b2 }
+                arena.byte_slab.push(r)
+            }
+            if pad && max_l > min_l {
+                // Extended shorter operand with 0xFF (and) or 0x00 (or/xor) leaves longer tail unchanged!
+                let long_off = if len1 > len2 { off1 } else { off2 }
+                for i in min_l..max_l {
+                    let b = arena.byte_slab[long_off + i]
+                    arena.byte_slab.push(b)
+                }
+            }
+            Val.from_bytestring(new_off, out_len.to_u32())
+        }
+        // 78: complementByteString
+        78 => {
+            let off = a0.handle().to_u64()
+            let len = a0.hi28().to_u64()
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(len)
+            for i in 0..len {
+                let b = arena.byte_slab[off + i] ^ 0xFFu8
+                arena.byte_slab.push(b)
+            }
+            Val.from_bytestring(new_off, len.to_u32())
+        }
+        // 79: readBit(bs, idx) — bit 0 is LSB of rightmost byte
+        79 => {
+            if a1.tag() != VAL_SMALL_INT {
+                fail .BitIndexOutOfBounds
+            }
+            let idx = a1.as_small_int()
+            let len = a0.hi28().to_i64()
+            let total_bits = len * 8i64
+            if idx < 0i64 || idx >= total_bits {
+                fail .BitIndexOutOfBounds
+            }
+            let u = idx.to_u64()
+            let byte_idx = len.to_u64() - 1u64 - (u >> 3u64)
+            let bit_pos = (u & 7u64).to_u8()
+            let b = arena.byte_slab[a0.handle().to_u64() + byte_idx]
+            Val.from_bool(((b >> bit_pos) & 1u8) != 0u8)
+        }
+        // 80: writeBits(bs, list(integer), bool)
+        80 => {
+            let lid = a1.handle().to_u64()
+            let elem_ty = arena.list_vals.view_of().elem_ty[lid]
+            if elem_ty != TY_INTEGER {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let off = a0.handle().to_u64()
+            let len = a0.hi28().to_u64()
+            let total_bits = (len * 8u64).to_i64()
+            let bit_set = a2.as_bool()
+            let buf = Vec.with_capacity<u8>(len)
+            for i in 0..len {
+                buf.push(arena.byte_slab[off + i])
+            }
+            let cell = arena.list_vals.view_of().head[lid]
+            while cell != NONE_IDX {
+                let iv = arena.list_cells.view_of().val[cell.to_u64()]
+                if iv.tag() != VAL_SMALL_INT {
+                    fail .BitIndexOutOfBounds
+                }
+                let idx = iv.as_small_int()
+                if idx < 0i64 || idx >= total_bits {
+                    fail .BitIndexOutOfBounds
+                }
+                let u = idx.to_u64()
+                let byte_idx = len - 1u64 - (u >> 3u64)
+                let mask = 1u8 << (u & 7u64).to_u8()
+                if bit_set {
+                    buf[byte_idx] = buf[byte_idx] | mask
+                } else {
+                    buf[byte_idx] = buf[byte_idx] & (mask ^ 0xFFu8)
+                }
+                cell = arena.list_cells.view_of().next[cell.to_u64()]
+            }
+            arena.intern_bytes(buf.view_of())
+        }
+        // 81: replicateByte(len, byte)
+        81 => {
+            if a0.tag() != VAL_SMALL_INT || a1.tag() != VAL_SMALL_INT {
+                fail .InvalidByteValue
+            }
+            let n = a0.as_small_int()
+            let b = a1.as_small_int()
+            if n < 0i64 || n > 8192i64 || b < 0i64 || b > 255i64 {
+                fail .InvalidByteValue
+            }
+            let count = n.to_u64()
+            let byte_val = b.to_u8()
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(count)
+            for _ in 0..count {
+                arena.byte_slab.push(byte_val)
+            }
+            Val.from_bytestring(new_off, count.to_u32())
+        }
+        // 82: shiftByteString(bs, k)
+        82 => {
+            let off = a0.handle().to_u64()
+            let len = a0.hi28().to_u64()
+            if len == 0u64 { return a0 }
+            let total_bits = (len * 8u64).to_i64()
+            let k: i64 = if a1.tag() == VAL_SMALL_INT {
+                a1.as_small_int()
+            } else {
+                let bi = arena.bigints[a1.handle().to_u64()]
+                if bi.is_neg() { -total_bits } else { total_bits }
+            }
+            if k == 0i64 { return a0 }
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(len)
+            if k >= total_bits || k <= -total_bits {
+                for _ in 0..len {
+                    arena.byte_slab.push(0u8)
+                }
+                return Val.from_bytestring(new_off, len.to_u32())
+            }
+            if k > 0i64 {
+                let uk = k.to_u64()
+                let byte_shift = uk >> 3u64
+                let bit_shift = (uk & 7u64).to_u8()
+                for j in 0..len {
+                    let src = j + byte_shift
+                    let out_b = if src < len {
+                        let hi = arena.byte_slab[off + src] << bit_shift
+                        let lo = if bit_shift != 0u8 && src + 1u64 < len {
+                            arena.byte_slab[off + src + 1u64] >> (8u8 - bit_shift)
+                        } else {
+                            0u8
+                        }
+                        hi | lo
+                    } else {
+                        0u8
+                    }
+                    arena.byte_slab.push(out_b)
+                }
+            } else {
+                let uk = (-k).to_u64()
+                let byte_shift = uk >> 3u64
+                let bit_shift = (uk & 7u64).to_u8()
+                for j in 0..len {
+                    let out_b = if j >= byte_shift {
+                        let src = j - byte_shift
+                        let lo = arena.byte_slab[off + src] >> bit_shift
+                        let hi = if bit_shift != 0u8 && src > 0u64 {
+                            arena.byte_slab[off + src - 1u64] << (8u8 - bit_shift)
+                        } else {
+                            0u8
+                        }
+                        hi | lo
+                    } else {
+                        0u8
+                    }
+                    arena.byte_slab.push(out_b)
+                }
+            }
+            Val.from_bytestring(new_off, len.to_u32())
+        }
+        // 83: rotateByteString(bs, k)
+        83 => {
+            let off = a0.handle().to_u64()
+            let len = a0.hi28().to_u64()
+            if len == 0u64 { return a0 }
+            let total_bits = len * 8u64
+            let r: u64 = if a1.tag() == VAL_SMALL_INT {
+                let k = a1.as_small_int()
+                let tb = total_bits.to_i64()
+                let m = k % tb
+                if m < 0i64 { (m + tb).to_u64() } else { m.to_u64() }
+            } else {
+                let (_, rem) = bigint_div_mod(
+                    arena.val_to_bigint(a1),
+                    std.bigint.BigInt.from_u64(total_bits),
+                    true,
+                )?
+                rem.to_u64_wrapping()
+            }
+            if r == 0u64 { return a0 }
+            let byte_rot = r >> 3u64
+            let bit_rot = (r & 7u64).to_u8()
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(len)
+            for j in 0..len {
+                let s0 = (j + byte_rot) % len
+                let out_b = if bit_rot == 0u8 {
+                    arena.byte_slab[off + s0]
+                } else {
+                    let s1 = (s0 + 1u64) % len
+                    (arena.byte_slab[off + s0] << bit_rot)
+                        | (arena.byte_slab[off + s1] >> (8u8 - bit_rot))
+                }
+                arena.byte_slab.push(out_b)
+            }
+            Val.from_bytestring(new_off, len.to_u32())
+        }
+        // 84: countSetBits(bs)
+        84 => {
+            let bs = arena.bytes_of(a0)
+            let count = 0u64
+            for i in 0..bs.len() {
+                count += popcount_u8(bs[i])
+            }
+            Val.from_small_int(count.to_i64())
+        }
+        // 85: findFirstSetBit(bs) — index of first 1-bit from right, or -1
+        85 => {
+            let bs = arena.bytes_of(a0)
+            let n = bs.len()
+            let i = n
+            while i > 0u64 {
+                i -= 1u64
+                let b = bs[i]
+                if b != 0u8 {
+                    let tz = std.u64.trailing_zeros(b.to_u64())
+                    let idx = (n - 1u64 - i) * 8u64 + tz
+                    return Val.from_small_int(idx.to_i64())
+                }
+            }
+            Val.from_small_int(-1i64)
+        }
+        // 86: ripemd_160
+        86 => {
+            let digest = Crypto.ripemd_160(arena.bytes_of(a0))
+            arena.intern_bytes(digest)
+        }
+
+        // ============================================================
+        // Batch 6 (87..=100): expModInteger, dropList, Array, BLS MSM, Value
+        // ============================================================
+        // 87: expModInteger(a, e, m)
+        87 => {
+            let r = bigint_exp_mod(
+                arena.val_to_bigint(a0),
+                arena.val_to_bigint(a1),
+                arena.val_to_bigint(a2),
+            )?
+            arena.intern_bigint(move r)
+        }
+        // 88: dropList(k, xs)
+        88 => {
+            let lid = a1.handle().to_u64()
+            let lv = arena.list_vals.view_of()
+            let elem_ty = lv.elem_ty[lid]
+            let old_len = lv.len[lid]
+            let drop_n: u32 = if a0.tag() == VAL_SMALL_INT {
+                let k = a0.as_small_int()
+                if k <= 0i64 { return a1 }
+                if k >= old_len.to_i64() { return arena.mk_nil_list(elem_ty) }
+                k.to_u32()
+            } else {
+                let bi = arena.bigints[a0.handle().to_u64()]
+                if bi.is_neg() || bi.is_zero() { return a1 }
+                return arena.mk_nil_list(elem_ty)
+            }
+            let cur = lv.head[lid]
+            for _ in 0..drop_n.to_u64() {
+                cur = arena.list_cells.view_of().next[cur.to_u64()]
+            }
+            let new_id = arena.list_vals.len().to_u32()
+            arena.list_vals.push(ListVal { elem_ty, head: cur, len: old_len - drop_n })
+            Val.from_list(new_id)
+        }
+        // 89: lengthOfArray(arr)
+        89 => {
+            let len = arena.array_vals.view_of().len[a0.handle().to_u64()]
+            Val.from_small_int(len.to_i64())
+        }
+        // 90: listToArray(xs)
+        90 => {
+            let lid = a0.handle().to_u64()
+            let elem_ty = arena.list_vals.view_of().elem_ty[lid]
+            let len = arena.list_vals.view_of().len[lid].to_u64()
+            let items = Vec.with_capacity<Val>(len)
+            let cell = arena.list_vals.view_of().head[lid]
+            while cell != NONE_IDX {
+                items.push(arena.list_cells.view_of().val[cell.to_u64()])
+                cell = arena.list_cells.view_of().next[cell.to_u64()]
+            }
+            arena.mk_array_from_vals(elem_ty, items.view_of())
+        }
+        // 91: indexArray(arr, idx)
+        91 => {
+            if a1.tag() != VAL_SMALL_INT {
+                fail .ArrayIndexOutOfBounds
+            }
+            let idx = a1.as_small_int()
+            let aid = a0.handle().to_u64()
+            let av = arena.array_vals.view_of()
+            let len = av.len[aid].to_i64()
+            if idx < 0i64 || idx >= len {
+                fail .ArrayIndexOutOfBounds
+            }
+            arena.val_slab[av.off[aid].to_u64() + idx.to_u64()]
+        }
+        // 92: bls12_381_G1_multiScalarMul(scalars, points)
+        92 => {
+            let l0 = a0.handle().to_u64()
+            let l1 = a1.handle().to_u64()
+            let lv = arena.list_vals.view_of()
+            if lv.elem_ty[l0] != TY_INTEGER || lv.elem_ty[l1] != TY_BLS_G1 {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let n0 = lv.len[l0].to_u64()
+            let n1 = lv.len[l1].to_u64()
+            let n = if n0 < n1 { n0 } else { n1 }
+            let scalars = Vec.with_capacity<std.bigint.BigInt>(n)
+            let points = Vec.with_capacity<BlsG1>(n)
+            let c0 = lv.head[l0]
+            let c1 = lv.head[l1]
+            let cv = arena.list_cells.view_of()
+            for _ in 0..n {
+                scalars.push(arena.val_to_bigint(cv.val[c0.to_u64()]))
+                let pt_val = cv.val[c1.to_u64()]
+                points.push(arena.bls_g1[pt_val.handle().to_u64()].clone())
+                c0 = cv.next[c0.to_u64()]
+                c1 = cv.next[c1.to_u64()]
+            }
+            let res = Crypto.bls_g1_msm(scalars.view_of(), points.view_of())
+            arena.intern_bls_g1(move res)
+        }
+        // 93: bls12_381_G2_multiScalarMul(scalars, points)
+        93 => {
+            let l0 = a0.handle().to_u64()
+            let l1 = a1.handle().to_u64()
+            let lv = arena.list_vals.view_of()
+            if lv.elem_ty[l0] != TY_INTEGER || lv.elem_ty[l1] != TY_BLS_G2 {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let n0 = lv.len[l0].to_u64()
+            let n1 = lv.len[l1].to_u64()
+            let n = if n0 < n1 { n0 } else { n1 }
+            let scalars = Vec.with_capacity<std.bigint.BigInt>(n)
+            let points = Vec.with_capacity<BlsG2>(n)
+            let c0 = lv.head[l0]
+            let c1 = lv.head[l1]
+            let cv = arena.list_cells.view_of()
+            for _ in 0..n {
+                scalars.push(arena.val_to_bigint(cv.val[c0.to_u64()]))
+                let pt_val = cv.val[c1.to_u64()]
+                points.push(arena.bls_g2[pt_val.handle().to_u64()].clone())
+                c0 = cv.next[c0.to_u64()]
+                c1 = cv.next[c1.to_u64()]
+            }
+            let res = Crypto.bls_g2_msm(scalars.view_of(), points.view_of())
+            arena.intern_bls_g2(move res)
+        }
+        // 94: insertCoin(cur, tok, qty, val)
+        94 => {
+            let .Some(v) = value_insert_coin(mut arena, a0, a1, a2, a3.handle()) else {
+                fail .ValueError
+            }
+            v
+        }
+        // 95: lookupCoin(cur, tok, val)
+        95 => {
+            let qty = value_lookup_coin(arena, arena.bytes_of(a0), arena.bytes_of(a1), a2.handle())
+            i128_to_val(mut arena, qty)
+        }
+        // 96: unionValue(a, b)
+        96 => {
+            let .Some(v) = value_union(mut arena, a0.handle(), a1.handle()) else {
+                fail .ValueError
+            }
+            v
+        }
+        // 97: valueContains(a, b)
+        97 => {
+            let .Some(ok) = value_contains(arena, a0.handle(), a1.handle()) else {
+                fail .ValueError
+            }
+            Val.from_bool(ok)
+        }
+        // 98: valueData(v)
+        98 => {
+            let .Some(d) = value_to_data(mut arena, a0.handle()) else {
+                fail .ValueError
+            }
+            d
+        }
+        // 99: unValueData(d)
+        99 => {
+            let .Some(v) = data_to_value(mut arena, a0.handle()) else {
+                fail .ValueError
+            }
+            v
+        }
+        // 100: scaleValue(k, v)
+        100 => {
+            let k = arena.val_to_bigint(a0)
+            let .Some(v) = value_scale(mut arena, k, a1.handle()) else {
+                fail .ValueError
+            }
+            v
+        }
+
+        // ============================================================
+        // Batch 7 (101..=105): multiIndexArray, policies, assetCount, keep/dropPolicies
+        // ============================================================
+        // 101: multiIndexArray(arr, idxs)
+        101 => {
+            let lid = a1.handle().to_u64()
+            let lv = arena.list_vals.view_of()
+            if lv.elem_ty[lid] != TY_INTEGER {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let n = lv.len[lid].to_u64()
+            if n > 1024u64 {
+                fail .MultiIndexTooLong
+            }
+            let aid = a0.handle().to_u64()
+            let av = arena.array_vals.view_of()
+            let arr_elem_ty = av.elem_ty[aid]
+            let arr_off = av.off[aid].to_u64()
+            let arr_len = av.len[aid].to_i64()
+            let out = Vec.with_capacity<Val>(n)
+            let cell = lv.head[lid]
+            while cell != NONE_IDX {
+                let iv = arena.list_cells.view_of().val[cell.to_u64()]
+                if iv.tag() != VAL_SMALL_INT {
+                    fail .ArrayIndexOutOfBounds
+                }
+                let idx = iv.as_small_int()
+                if idx < 0i64 || idx >= arr_len {
+                    fail .ArrayIndexOutOfBounds
+                }
+                out.push(arena.val_slab[arr_off + idx.to_u64()])
+                cell = arena.list_cells.view_of().next[cell.to_u64()]
+            }
+            arena.mk_list_from_vals(arr_elem_ty, out.view_of())
+        }
+        // 102: policies(v)
+        102 => value_policies(mut arena, a0.handle())
+        // 103: assetCount(v)
+        103 => {
+            let len = arena.value_vals.view_of().len[a0.handle().to_u64()]
+            Val.from_small_int(len.to_i64())
+        }
+        // 104: keepPolicies(pols, v)
+        104 => {
+            let lid = a0.handle().to_u64()
+            if arena.list_vals.view_of().elem_ty[lid] != TY_BYTESTRING {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let .Some(v) = value_filter_policies(mut arena, a0.handle(), a1.handle(), true) else {
+                fail .PolicyListTooLong
+            }
+            v
+        }
+        // 105: dropPolicies(pols, v)
+        105 => {
+            let lid = a0.handle().to_u64()
+            if arena.list_vals.view_of().elem_ty[lid] != TY_BYTESTRING {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let .Some(v) = value_filter_policies(mut arena, a0.handle(), a1.handle(), false) else {
+                fail .PolicyListTooLong
+            }
+            v
         }
         _ => fail .UnsupportedBuiltin(fun)
     }

@@ -19,6 +19,12 @@ pub const TY_LIST_BYTESTRING: u32 = 11u32
 pub const TY_LIST_STRING: u32 = 12u32
 pub const TY_LIST_UNIT: u32 = 13u32
 pub const TY_LIST_BOOL: u32 = 14u32
+pub const TY_BLS_G1: u32 = 15u32
+pub const TY_BLS_G2: u32 = 16u32
+pub const TY_BLS_ML: u32 = 17u32
+pub const TY_VALUE: u32 = 18u32
+pub const TY_LIST_BLS_G1: u32 = 19u32
+pub const TY_LIST_BLS_G2: u32 = 20u32
 
 /// TypeNode kind discriminants (stored densely in SoA `kind: Vec<u8>`).
 pub const TY_KIND_INTEGER: u8 = 0u8
@@ -29,6 +35,11 @@ pub const TY_KIND_BOOL: u8 = 4u8
 pub const TY_KIND_DATA: u8 = 5u8
 pub const TY_KIND_LIST: u8 = 6u8
 pub const TY_KIND_PAIR: u8 = 7u8
+pub const TY_KIND_BLS_G1: u8 = 8u8
+pub const TY_KIND_BLS_G2: u8 = 9u8
+pub const TY_KIND_BLS_ML: u8 = 10u8
+pub const TY_KIND_ARRAY: u8 = 11u8
+pub const TY_KIND_VALUE: u8 = 12u8
 
 /// Flat SoA node for interned Plutus built-in types.
 @derive(Copy, std.SoA)
@@ -48,7 +59,7 @@ pub struct TypePool {
 
 pub fn TypePool.new() -> TypePool {
     let nodes = TypeNode.SoA.with_capacity(32)
-    // 0..5: primitive types
+    // 0..5: Batch 1 primitive types
     nodes.push(TypeNode { kind: TY_KIND_INTEGER, pad0: 0, pad1: 0, a: 0, b: 0 })
     nodes.push(TypeNode { kind: TY_KIND_BYTESTRING, pad0: 0, pad1: 0, a: 0, b: 0 })
     nodes.push(TypeNode { kind: TY_KIND_STRING, pad0: 0, pad1: 0, a: 0, b: 0 })
@@ -69,6 +80,14 @@ pub fn TypePool.new() -> TypePool {
     nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_STRING, b: 0 })
     nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_UNIT, b: 0 })
     nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_BOOL, b: 0 })
+    // 15..18: Batch 4 & Batch 6 atomic types (BLS12-381 & Value)
+    nodes.push(TypeNode { kind: TY_KIND_BLS_G1, pad0: 0, pad1: 0, a: 0, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_BLS_G2, pad0: 0, pad1: 0, a: 0, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_BLS_ML, pad0: 0, pad1: 0, a: 0, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_VALUE, pad0: 0, pad1: 0, a: 0, b: 0 })
+    // 19..20: list(bls12_381_G1_element), list(bls12_381_G2_element)
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_BLS_G1, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_BLS_G2, b: 0 })
     TypePool { nodes }
 }
 
@@ -82,6 +101,19 @@ pub fn TypePool.intern_list(mut p: TypePool, elem: u32) -> u32 {
     }
     let id = n.to_u32()
     p.nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: elem, b: 0 })
+    id
+}
+
+pub fn TypePool.intern_array(mut p: TypePool, elem: u32) -> u32 {
+    let v = p.nodes.view_of()
+    let n = p.nodes.len()
+    for i in 6..n {
+        if v.kind[i] == TY_KIND_ARRAY && v.a[i] == elem {
+            return i.to_u32()
+        }
+    }
+    let id = n.to_u32()
+    p.nodes.push(TypeNode { kind: TY_KIND_ARRAY, pad0: 0, pad1: 0, a: elem, b: 0 })
     id
 }
 
@@ -114,7 +146,7 @@ pub fn TypePool.pair_snd(p: TypePool, ty: u32) -> u32 {
     p.nodes.view_of().b[ty.to_u64()]
 }
 
-/// Plutus Core semantic version (e.g., 1.0.0 or 1.1.0).
+/// Plutus Core semantic version (e.g., 1.0.0, 1.1.0, 1.2.0).
 @derive(Copy, Eq, Show)
 pub struct Version {
     pub major: u32,
@@ -130,8 +162,16 @@ pub fn Version.v1_1_0() -> Version {
     Version { major: 1, minor: 1, patch: 0 }
 }
 
+pub fn Version.v1_2_0() -> Version {
+    Version { major: 1, minor: 2, patch: 0 }
+}
+
 pub fn Version.supports_sop(v: Version) -> bool {
     v.major > 1 || (v.major == 1 && v.minor >= 1)
+}
+
+pub fn Version.supports_case_data(v: Version) -> bool {
+    v.major > 1 || (v.major == 1 && v.minor >= 2)
 }
 
 /// Plutus ledger language version (controls default cost model & feature gates).
@@ -140,9 +180,14 @@ pub enum PlutusVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
-/// Batch 1 & Batch 2 built-in function tags (Appendix C.3.5, tags 0..=51).
+// ============================================================
+// All 106 Plutus Core built-in function tags (Batches 1–7, Appendix C.3.5)
+// ============================================================
+
+// Batch 1 (0..=50)
 pub const BI_ADD_INTEGER: u8 = 0u8
 pub const BI_SUBTRACT_INTEGER: u8 = 1u8
 pub const BI_MULTIPLY_INTEGER: u8 = 2u8
@@ -194,15 +239,75 @@ pub const BI_EQUALS_DATA: u8 = 47u8
 pub const BI_MK_PAIR_DATA: u8 = 48u8
 pub const BI_MK_NIL_DATA: u8 = 49u8
 pub const BI_MK_NIL_PAIR_DATA: u8 = 50u8
+// Batch 2 (51)
 pub const BI_SERIALISE_DATA: u8 = 51u8
+// Batch 3 (52..=53)
+pub const BI_VERIFY_ECDSA_SECP256K1_SIGNATURE: u8 = 52u8
+pub const BI_VERIFY_SCHNORR_SECP256K1_SIGNATURE: u8 = 53u8
+// Batch 4 (54..=74)
+pub const BI_BLS12_381_G1_ADD: u8 = 54u8
+pub const BI_BLS12_381_G1_NEG: u8 = 55u8
+pub const BI_BLS12_381_G1_SCALAR_MUL: u8 = 56u8
+pub const BI_BLS12_381_G1_EQUAL: u8 = 57u8
+pub const BI_BLS12_381_G1_HASH_TO_GROUP: u8 = 58u8
+pub const BI_BLS12_381_G1_COMPRESS: u8 = 59u8
+pub const BI_BLS12_381_G1_UNCOMPRESS: u8 = 60u8
+pub const BI_BLS12_381_G2_ADD: u8 = 61u8
+pub const BI_BLS12_381_G2_NEG: u8 = 62u8
+pub const BI_BLS12_381_G2_SCALAR_MUL: u8 = 63u8
+pub const BI_BLS12_381_G2_EQUAL: u8 = 64u8
+pub const BI_BLS12_381_G2_HASH_TO_GROUP: u8 = 65u8
+pub const BI_BLS12_381_G2_COMPRESS: u8 = 66u8
+pub const BI_BLS12_381_G2_UNCOMPRESS: u8 = 67u8
+pub const BI_BLS12_381_MILLER_LOOP: u8 = 68u8
+pub const BI_BLS12_381_MUL_ML_RESULT: u8 = 69u8
+pub const BI_BLS12_381_FINAL_VERIFY: u8 = 70u8
+pub const BI_KECCAK_256: u8 = 71u8
+pub const BI_BLAKE2B_224: u8 = 72u8
+pub const BI_INTEGER_TO_BYTESTRING: u8 = 73u8
+pub const BI_BYTESTRING_TO_INTEGER: u8 = 74u8
+// Batch 5 (75..=86)
+pub const BI_AND_BYTESTRING: u8 = 75u8
+pub const BI_OR_BYTESTRING: u8 = 76u8
+pub const BI_XOR_BYTESTRING: u8 = 77u8
+pub const BI_COMPLEMENT_BYTESTRING: u8 = 78u8
+pub const BI_READ_BIT: u8 = 79u8
+pub const BI_WRITE_BITS: u8 = 80u8
+pub const BI_REPLICATE_BYTE: u8 = 81u8
+pub const BI_SHIFT_BYTESTRING: u8 = 82u8
+pub const BI_ROTATE_BYTESTRING: u8 = 83u8
+pub const BI_COUNT_SET_BITS: u8 = 84u8
+pub const BI_FIND_FIRST_SET_BIT: u8 = 85u8
+pub const BI_RIPEMD_160: u8 = 86u8
+// Batch 6 (87..=100)
+pub const BI_EXP_MOD_INTEGER: u8 = 87u8
+pub const BI_DROP_LIST: u8 = 88u8
+pub const BI_LENGTH_OF_ARRAY: u8 = 89u8
+pub const BI_LIST_TO_ARRAY: u8 = 90u8
+pub const BI_INDEX_ARRAY: u8 = 91u8
+pub const BI_BLS12_381_G1_MULTI_SCALAR_MUL: u8 = 92u8
+pub const BI_BLS12_381_G2_MULTI_SCALAR_MUL: u8 = 93u8
+pub const BI_INSERT_COIN: u8 = 94u8
+pub const BI_LOOKUP_COIN: u8 = 95u8
+pub const BI_UNION_VALUE: u8 = 96u8
+pub const BI_VALUE_CONTAINS: u8 = 97u8
+pub const BI_VALUE_DATA: u8 = 98u8
+pub const BI_UN_VALUE_DATA: u8 = 99u8
+pub const BI_SCALE_VALUE: u8 = 100u8
+// Batch 7 (101..=105)
+pub const BI_MULTI_INDEX_ARRAY: u8 = 101u8
+pub const BI_POLICIES: u8 = 102u8
+pub const BI_ASSET_COUNT: u8 = 103u8
+pub const BI_KEEP_POLICIES: u8 = 104u8
+pub const BI_DROP_POLICIES: u8 = 105u8
 
-pub const MAX_BUILTIN_TAG: u8 = 51u8
+pub const MAX_BUILTIN_TAG: u8 = 105u8
 
 /// Number of polymorphic type forces required before arguments for builtin `tag`.
 @inline
 pub fn builtin_forces(tag: u8) -> u8 {
     match tag {
-        26 | 27 | 28 | 32 | 33 | 34 | 35 | 36 => 1u8
+        26 | 27 | 28 | 32 | 33 | 34 | 35 | 36 | 88 | 89 | 90 | 91 | 101 => 1u8
         29 | 30 | 31 => 2u8
         _ => 0u8
     }
@@ -212,8 +317,12 @@ pub fn builtin_forces(tag: u8) -> u8 {
 @inline
 pub fn builtin_arity(tag: u8) -> u8 {
     match tag {
-        13 | 18 | 19 | 20 | 24 | 25 | 29 | 30 | 33 | 34 | 35 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 49 | 50 | 51 => 1u8
-        12 | 21 | 26 | 31 => 3u8
+        13 | 18 | 19 | 20 | 24 | 25 | 29 | 30 | 33 | 34 | 35 | 38 | 39 | 40 | 41
+        | 42 | 43 | 44 | 45 | 46 | 49 | 50 | 51
+        | 55 | 59 | 60 | 62 | 66 | 67 | 71 | 72 | 78 | 84 | 85 | 86
+        | 89 | 90 | 98 | 99 | 102 | 103 => 1u8
+        12 | 21 | 26 | 31 | 52 | 53 | 73 | 75 | 76 | 77 | 80 | 87 | 95 => 3u8
+        94 => 4u8
         36 => 6u8
         _ => 2u8
     }
@@ -274,6 +383,60 @@ pub fn builtin_name(tag: u8) -> str {
         49 => "mkNilData"
         50 => "mkNilPairData"
         51 => "serialiseData"
+        52 => "verifyEcdsaSecp256k1Signature"
+        53 => "verifySchnorrSecp256k1Signature"
+        54 => "bls12_381_G1_add"
+        55 => "bls12_381_G1_neg"
+        56 => "bls12_381_G1_scalarMul"
+        57 => "bls12_381_G1_equal"
+        58 => "bls12_381_G1_hashToGroup"
+        59 => "bls12_381_G1_compress"
+        60 => "bls12_381_G1_uncompress"
+        61 => "bls12_381_G2_add"
+        62 => "bls12_381_G2_neg"
+        63 => "bls12_381_G2_scalarMul"
+        64 => "bls12_381_G2_equal"
+        65 => "bls12_381_G2_hashToGroup"
+        66 => "bls12_381_G2_compress"
+        67 => "bls12_381_G2_uncompress"
+        68 => "bls12_381_millerLoop"
+        69 => "bls12_381_mulMlResult"
+        70 => "bls12_381_finalVerify"
+        71 => "keccak_256"
+        72 => "blake2b_224"
+        73 => "integerToByteString"
+        74 => "byteStringToInteger"
+        75 => "andByteString"
+        76 => "orByteString"
+        77 => "xorByteString"
+        78 => "complementByteString"
+        79 => "readBit"
+        80 => "writeBits"
+        81 => "replicateByte"
+        82 => "shiftByteString"
+        83 => "rotateByteString"
+        84 => "countSetBits"
+        85 => "findFirstSetBit"
+        86 => "ripemd_160"
+        87 => "expModInteger"
+        88 => "dropList"
+        89 => "lengthOfArray"
+        90 => "listToArray"
+        91 => "indexArray"
+        92 => "bls12_381_G1_multiScalarMul"
+        93 => "bls12_381_G2_multiScalarMul"
+        94 => "insertCoin"
+        95 => "lookupCoin"
+        96 => "unionValue"
+        97 => "valueContains"
+        98 => "valueData"
+        99 => "unValueData"
+        100 => "scaleValue"
+        101 => "multiIndexArray"
+        102 => "policies"
+        103 => "assetCount"
+        104 => "keepPolicies"
+        105 => "dropPolicies"
         _ => "unknownBuiltin"
     }
 }
@@ -333,6 +496,60 @@ pub fn builtin_from_name(name: str) -> Option<u8> {
         "mkNilData" => .Some(49u8)
         "mkNilPairData" => .Some(50u8)
         "serialiseData" => .Some(51u8)
+        "verifyEcdsaSecp256k1Signature" => .Some(52u8)
+        "verifySchnorrSecp256k1Signature" => .Some(53u8)
+        "bls12_381_G1_add" => .Some(54u8)
+        "bls12_381_G1_neg" => .Some(55u8)
+        "bls12_381_G1_scalarMul" => .Some(56u8)
+        "bls12_381_G1_equal" => .Some(57u8)
+        "bls12_381_G1_hashToGroup" => .Some(58u8)
+        "bls12_381_G1_compress" => .Some(59u8)
+        "bls12_381_G1_uncompress" => .Some(60u8)
+        "bls12_381_G2_add" => .Some(61u8)
+        "bls12_381_G2_neg" => .Some(62u8)
+        "bls12_381_G2_scalarMul" => .Some(63u8)
+        "bls12_381_G2_equal" => .Some(64u8)
+        "bls12_381_G2_hashToGroup" => .Some(65u8)
+        "bls12_381_G2_compress" => .Some(66u8)
+        "bls12_381_G2_uncompress" => .Some(67u8)
+        "bls12_381_millerLoop" => .Some(68u8)
+        "bls12_381_mulMlResult" => .Some(69u8)
+        "bls12_381_finalVerify" => .Some(70u8)
+        "keccak_256" => .Some(71u8)
+        "blake2b_224" => .Some(72u8)
+        "integerToByteString" => .Some(73u8)
+        "byteStringToInteger" => .Some(74u8)
+        "andByteString" => .Some(75u8)
+        "orByteString" => .Some(76u8)
+        "xorByteString" => .Some(77u8)
+        "complementByteString" => .Some(78u8)
+        "readBit" => .Some(79u8)
+        "writeBits" => .Some(80u8)
+        "replicateByte" => .Some(81u8)
+        "shiftByteString" => .Some(82u8)
+        "rotateByteString" => .Some(83u8)
+        "countSetBits" => .Some(84u8)
+        "findFirstSetBit" => .Some(85u8)
+        "ripemd_160" => .Some(86u8)
+        "expModInteger" => .Some(87u8)
+        "dropList" => .Some(88u8)
+        "lengthOfArray" => .Some(89u8)
+        "listToArray" => .Some(90u8)
+        "indexArray" => .Some(91u8)
+        "bls12_381_G1_multiScalarMul" => .Some(92u8)
+        "bls12_381_G2_multiScalarMul" => .Some(93u8)
+        "insertCoin" => .Some(94u8)
+        "lookupCoin" => .Some(95u8)
+        "unionValue" => .Some(96u8)
+        "valueContains" => .Some(97u8)
+        "valueData" => .Some(98u8)
+        "unValueData" => .Some(99u8)
+        "scaleValue" => .Some(100u8)
+        "multiIndexArray" => .Some(101u8)
+        "policies" => .Some(102u8)
+        "assetCount" => .Some(103u8)
+        "keepPolicies" => .Some(104u8)
+        "dropPolicies" => .Some(105u8)
         _ => .None
     }
 }

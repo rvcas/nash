@@ -1,0 +1,761 @@
+namespace uplc
+
+// Data-oriented Cardano `Value` engine (CIP-0153 Batch 6 + CIP-0168 Batch 7).
+// Stores canonical sorted `(currency <= 32B, token <= 32B, qty: I128 != 0)` entries
+// in contiguous SoA columns with inline 128-bit signed arithmetic (zero BigInt allocations).
+
+@inline
+pub fn i128_zero() -> I128 { I128 { lo: 0u64, hi: 0i64 } }
+
+@inline
+pub fn i128_is_zero(a: I128) -> bool { a.lo == 0u64 && a.hi == 0i64 }
+
+@inline
+pub fn i128_is_neg(a: I128) -> bool { a.hi < 0i64 }
+
+@inline
+pub fn i128_from_i64(n: i64) -> I128 {
+    I128 { lo: n.to_u64(), hi: if n < 0i64 { -1i64 } else { 0i64 } }
+}
+
+@inline
+pub fn i128_gte(a: I128, b: I128) -> bool {
+    if a.hi != b.hi { a.hi > b.hi } else { a.lo >= b.lo }
+}
+
+/// Checked signed 128-bit addition; returns `.None` on overflow outside `[-2^127, 2^127 - 1]`.
+@overflow(wrap)
+pub fn i128_checked_add(a: I128, b: I128) -> Option<I128> {
+    let (lo, c0) = std.u64.carrying_add(a.lo, b.lo, false)
+    let hi_u = a.hi.to_u64() + b.hi.to_u64() + (if c0 { 1u64 } else { 0u64 })
+    let hi = hi_u.to_i64()
+    // Signed overflow iff a.hi and b.hi have the same sign, different from result hi
+    let a_neg = a.hi < 0i64
+    let b_neg = b.hi < 0i64
+    let r_neg = hi < 0i64
+    if a_neg == b_neg && r_neg != a_neg {
+        return .None
+    }
+    .Some(I128 { lo, hi })
+}
+
+/// Convert any integer `Val` to `I128`, returning `.None` if outside `[-2^127, 2^127 - 1]`.
+@overflow(wrap)
+pub fn i128_from_val(arena: VmArena, v: Val) -> Option<I128> {
+    if v.tag() == VAL_SMALL_INT {
+        return .Some(i128_from_i64(v.as_small_int()))
+    }
+    let bi = arena.bigints[v.handle().to_u64()]
+    i128_from_bigint(bi)
+}
+
+/// Convert a `BigInt` to `I128`, returning `.None` if outside `[-2^127, 2^127 - 1]`.
+@overflow(wrap)
+pub fn i128_from_bigint(bi: std.bigint.BigInt) -> Option<I128> {
+    if bi.is_zero() {
+        return .Some(i128_zero())
+    }
+    let abs_bi = bi.abs()
+    if !bi.is_neg() {
+        // Max positive is 2^127 - 1 (bit_len <= 127)
+        if abs_bi.bit_len() > 127u64 {
+            return .None
+        }
+        let lo = abs_bi.to_u64_wrapping()
+        let hi = abs_bi.shr(64u64).to_u64_wrapping().to_i64()
+        return .Some(I128 { lo, hi })
+    }
+    // Negative: min is -2^127 (abs <= 2^127)
+    let bits = abs_bi.bit_len()
+    if bits > 128u64 {
+        return .None
+    }
+    let lo_mag = abs_bi.to_u64_wrapping()
+    let hi_mag = abs_bi.shr(64u64).to_u64_wrapping()
+    if bits == 128u64 {
+        // Only -2^127 is valid (lo_mag == 0, hi_mag == 0x8000_0000_0000_0000)
+        if lo_mag != 0u64 || hi_mag != 0x8000_0000_0000_0000u64 {
+            return .None
+        }
+        return .Some(I128 { lo: 0u64, hi: -9_223_372_036_854_775_808i64 })
+    }
+    // Two's complement negation of (hi_mag, lo_mag)
+    let (lo, b0) = std.u64.borrowing_sub(0u64, lo_mag, false)
+    let (hi_u, _) = std.u64.borrowing_sub(0u64, hi_mag, b0)
+    .Some(I128 { lo, hi: hi_u.to_i64() })
+}
+
+/// Convert `I128` to a `BigInt`.
+pub fn i128_to_bigint(x: I128) -> std.bigint.BigInt {
+    if x.hi == 0i64 && x.lo <= 9_223_372_036_854_775_807u64 {
+        return std.bigint.BigInt.from_u64(x.lo)
+    }
+    if x.hi == -1i64 && x.lo >= 9_223_372_036_854_775_808u64 {
+        return std.bigint.BigInt.from_i64(x.lo.to_i64())
+    }
+    if x.hi >= 0i64 {
+        return std.bigint.BigInt.from_u64(x.hi.to_u64()).shl(64u64).add(std.bigint.BigInt.from_u64(x.lo))
+    }
+    // Negative: negate two's complement magnitude
+    let (lo_mag, b0) = std.u64.borrowing_sub(0u64, x.lo, false)
+    let (hi_mag, _) = std.u64.borrowing_sub(0u64, x.hi.to_u64(), b0)
+    std.bigint.BigInt.from_u64(hi_mag).shl(64u64).add(std.bigint.BigInt.from_u64(lo_mag)).neg()
+}
+
+/// Convert `I128` to a packed `Val` (inline SmallInt when it fits in 60 bits!).
+@overflow(wrap)
+pub fn i128_to_val(mut arena: VmArena, x: I128) -> Val {
+    if x.hi == 0i64 && x.lo <= SMALL_INT_MAX.to_u64() {
+        return Val.from_small_int(x.lo.to_i64())
+    }
+    if x.hi == -1i64 && x.lo >= SMALL_INT_MIN.to_u64() {
+        return Val.from_small_int(x.lo.to_i64())
+    }
+    arena.intern_bigint(i128_to_bigint(x))
+}
+
+/// Checked multiplication `I128 * BigInt -> Option<I128>`.
+pub fn i128_checked_mul_bigint(x: I128, k: std.bigint.BigInt) -> Option<I128> {
+    if i128_is_zero(x) || k.is_zero() {
+        return .Some(i128_zero())
+    }
+    let prod = i128_to_bigint(x).mul(k)
+    i128_from_bigint(prod)
+}
+
+@inline
+priv fn cmp_u8_slices(a: [u8], b: [u8]) -> i32 {
+    let min_l = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_l {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+/// Compare `(c1, t1)` against `(c2, t2)` lexicographically.
+@inline
+priv fn cmp_entry_key(
+    slab: [u8],
+    c1_off: u32, c1_len: u8, t1_off: u32, t1_len: u8,
+    c2: [u8], t2: [u8],
+) -> i32 {
+    let c1 = slab[c1_off.to_u64()..c1_off.to_u64() + c1_len.to_u64()]
+    let cc = cmp_u8_slices(c1, c2)
+    if cc != 0i32 { return cc }
+    let t1 = slab[t1_off.to_u64()..t1_off.to_u64() + t1_len.to_u64()]
+    cmp_u8_slices(t1, t2)
+}
+
+pub fn mk_empty_value(mut arena: VmArena) -> Val {
+    let id = arena.value_vals.len().to_u32()
+    arena.value_vals.push(ValueVal { off: 0u32, len: 0u32 })
+    Val.from_value(id)
+}
+
+/// Build a canonical `Value` from unsorted/raw `(cur_off, cur_len, tok_off, tok_len, qty)` entries
+/// (combining duplicates by addition with overflow checks and dropping zero entries).
+pub fn mk_canonical_value(mut arena: VmArena, entries: [ValueEntry]) -> Option<Val> {
+    if entries.len() == 0u64 {
+        return .Some(mk_empty_value(mut arena))
+    }
+    let work = Vec.with_capacity<ValueEntry>(entries.len())
+    for i in 0..entries.len() {
+        work.push(entries[i])
+    }
+    // Insertion sort (small typical sizes, zero allocation, deterministic)
+    let slab = arena.byte_slab.view_of()
+    for i in 1..work.len() {
+        let key = work[i]
+        let kc = slab[key.cur_off.to_u64()..key.cur_off.to_u64() + key.cur_len.to_u64()]
+        let kt = slab[key.tok_off.to_u64()..key.tok_off.to_u64() + key.tok_len.to_u64()]
+        let j = i
+        while j > 0u64 {
+            let prev = work[j - 1u64]
+            if cmp_entry_key(slab, prev.cur_off, prev.cur_len, prev.tok_off, prev.tok_len, kc, kt) > 0i32 {
+                work[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        work[j] = key
+    }
+    // Merge duplicates & drop zeros
+    let off = arena.value_entries.len().to_u32()
+    let count = 0u32
+    let idx = 0u64
+    while idx < work.len() {
+        let e = work[idx]
+        let sum = I128 { lo: e.qty_lo, hi: e.qty_hi }
+        let ec = arena.byte_slab.view_of()[e.cur_off.to_u64()..e.cur_off.to_u64() + e.cur_len.to_u64()]
+        let et = arena.byte_slab.view_of()[e.tok_off.to_u64()..e.tok_off.to_u64() + e.tok_len.to_u64()]
+        idx += 1u64
+        while idx < work.len() {
+            let nxt = work[idx]
+            if cmp_entry_key(arena.byte_slab.view_of(), nxt.cur_off, nxt.cur_len, nxt.tok_off, nxt.tok_len, ec, et) == 0i32 {
+                let .Some(s2) = i128_checked_add(sum, I128 { lo: nxt.qty_lo, hi: nxt.qty_hi }) else {
+                    return .None
+                }
+                sum = s2
+                idx += 1u64
+            } else {
+                break
+            }
+        }
+        if !i128_is_zero(sum) {
+            arena.value_entries.push(ValueEntry {
+                cur_off: e.cur_off,
+                tok_off: e.tok_off,
+                cur_len: e.cur_len,
+                tok_len: e.tok_len,
+                pad: 0u16,
+                qty_lo: sum.lo,
+                qty_hi: sum.hi,
+            })
+            count += 1u32
+        }
+    }
+    let id = arena.value_vals.len().to_u32()
+    arena.value_vals.push(ValueVal { off, len: count })
+    .Some(Val.from_value(id))
+}
+
+/// Binary search `lookupCoin(cur, tok, val) -> I128` in O(log n), zero allocations!
+pub fn value_lookup_coin(arena: VmArena, cur: [u8], tok: [u8], val_id: u32) -> I128 {
+    if cur.len() > 32u64 || tok.len() > 32u64 {
+        return i128_zero()
+    }
+    let vv = arena.value_vals.view_of()
+    let off = vv.off[val_id.to_u64()].to_u64()
+    let len = vv.len[val_id.to_u64()].to_u64()
+    if len == 0u64 {
+        return i128_zero()
+    }
+    let ev = arena.value_entries.view_of()
+    let slab = arena.byte_slab.view_of()
+    let lo = 0u64
+    let hi = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let idx = off + mid
+        let c = cmp_entry_key(slab, ev.cur_off[idx], ev.cur_len[idx], ev.tok_off[idx], ev.tok_len[idx], cur, tok)
+        if c == 0i32 {
+            return I128 { lo: ev.qty_lo[idx], hi: ev.qty_hi[idx] }
+        } else if c < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    i128_zero()
+}
+
+/// CIP-0153 `insertCoin(cur_val, tok_val, qty_val, val_id)`.
+pub fn value_insert_coin(
+    mut arena: VmArena,
+    cur_val: Val,
+    tok_val: Val,
+    qty_val: Val,
+    val_id: u32,
+) -> Option<Val> {
+    let cur_len = cur_val.hi28()
+    let tok_len = tok_val.hi28()
+    let .Some(qty) = i128_from_val(arena, qty_val) else {
+        // Spec Note 4: if qty == 0, always succeeds even if cur/tok > 32B.
+        // Here qty didn't fit in i128 so qty != 0 -> fail!
+        return .None
+    }
+    let deleting = i128_is_zero(qty)
+    if !deleting && (cur_len > 32u32 || tok_len > 32u32) {
+        return .None
+    }
+    let vv = arena.value_vals.view_of()
+    let old_off = vv.off[val_id.to_u64()].to_u64()
+    let old_len = vv.len[val_id.to_u64()].to_u64()
+    if deleting && (cur_len > 32u32 || tok_len > 32u32) {
+        // Cannot exist in a small value; return unaltered.
+        return .Some(Val.from_value(val_id))
+    }
+
+    let cur_off = cur_val.handle()
+    let tok_off = tok_val.handle()
+    let new_off = arena.value_entries.len().to_u32()
+    let count = 0u32
+    let inserted = false
+    for i in 0..old_len {
+        let idx = old_off + i
+        let ev = arena.value_entries.view_of()
+        let eo_c = ev.cur_off[idx]
+        let el_c = ev.cur_len[idx]
+        let eo_t = ev.tok_off[idx]
+        let el_t = ev.tok_len[idx]
+        let eq_lo = ev.qty_lo[idx]
+        let eq_hi = ev.qty_hi[idx]
+        let slab = arena.byte_slab.view_of()
+        let cur_s = slab[cur_off.to_u64()..cur_off.to_u64() + cur_len.to_u64()]
+        let tok_s = slab[tok_off.to_u64()..tok_off.to_u64() + tok_len.to_u64()]
+        let c = if inserted { -1i32 } else { cmp_entry_key(slab, eo_c, el_c, eo_t, el_t, cur_s, tok_s) }
+        if !inserted && c == 0i32 {
+            inserted = true
+            if !deleting {
+                arena.value_entries.push(ValueEntry {
+                    cur_off,
+                    tok_off,
+                    cur_len: cur_len.to_u8(),
+                    tok_len: tok_len.to_u8(),
+                    pad: 0u16,
+                    qty_lo: qty.lo,
+                    qty_hi: qty.hi,
+                })
+                count += 1u32
+            }
+        } else if !inserted && c > 0i32 {
+            inserted = true
+            if !deleting {
+                arena.value_entries.push(ValueEntry {
+                    cur_off,
+                    tok_off,
+                    cur_len: cur_len.to_u8(),
+                    tok_len: tok_len.to_u8(),
+                    pad: 0u16,
+                    qty_lo: qty.lo,
+                    qty_hi: qty.hi,
+                })
+                count += 1u32
+            }
+            arena.value_entries.push(ValueEntry {
+                cur_off: eo_c,
+                tok_off: eo_t,
+                cur_len: el_c,
+                tok_len: el_t,
+                pad: 0u16,
+                qty_lo: eq_lo,
+                qty_hi: eq_hi,
+            })
+            count += 1u32
+        } else {
+            arena.value_entries.push(ValueEntry {
+                cur_off: eo_c,
+                tok_off: eo_t,
+                cur_len: el_c,
+                tok_len: el_t,
+                pad: 0u16,
+                qty_lo: eq_lo,
+                qty_hi: eq_hi,
+            })
+            count += 1u32
+        }
+    }
+    if !inserted && !deleting {
+        arena.value_entries.push(ValueEntry {
+            cur_off,
+            tok_off,
+            cur_len: cur_len.to_u8(),
+            tok_len: tok_len.to_u8(),
+            pad: 0u16,
+            qty_lo: qty.lo,
+            qty_hi: qty.hi,
+        })
+        count += 1u32
+    }
+    let id = arena.value_vals.len().to_u32()
+    arena.value_vals.push(ValueVal { off: new_off, len: count })
+    .Some(Val.from_value(id))
+}
+
+/// CIP-0153 `unionValue(a, b)`: O(n + m) two-pointer merge with signed 128-bit overflow check.
+pub fn value_union(mut arena: VmArena, a_id: u32, b_id: u32) -> Option<Val> {
+    let a_off = arena.value_vals.view_of().off[a_id.to_u64()].to_u64()
+    let a_len = arena.value_vals.view_of().len[a_id.to_u64()].to_u64()
+    let b_off = arena.value_vals.view_of().off[b_id.to_u64()].to_u64()
+    let b_len = arena.value_vals.view_of().len[b_id.to_u64()].to_u64()
+
+    let new_off = arena.value_entries.len().to_u32()
+    let count = 0u32
+    let i = 0u64
+    let j = 0u64
+    while i < a_len && j < b_len {
+        let ai = a_off + i
+        let bj = b_off + j
+        let ev = arena.value_entries.view_of()
+        let ac_off = ev.cur_off[ai]
+        let ac_len = ev.cur_len[ai]
+        let at_off = ev.tok_off[ai]
+        let at_len = ev.tok_len[ai]
+        let aq = I128 { lo: ev.qty_lo[ai], hi: ev.qty_hi[ai] }
+
+        let bc_off = ev.cur_off[bj]
+        let bc_len = ev.cur_len[bj]
+        let bt_off = ev.tok_off[bj]
+        let bt_len = ev.tok_len[bj]
+        let bq = I128 { lo: ev.qty_lo[bj], hi: ev.qty_hi[bj] }
+
+        let slab = arena.byte_slab.view_of()
+        let bc_s = slab[bc_off.to_u64()..bc_off.to_u64() + bc_len.to_u64()]
+        let bt_s = slab[bt_off.to_u64()..bt_off.to_u64() + bt_len.to_u64()]
+        let c = cmp_entry_key(slab, ac_off, ac_len, at_off, at_len, bc_s, bt_s)
+        if c < 0i32 {
+            arena.value_entries.push(ValueEntry {
+                cur_off: ac_off, tok_off: at_off, cur_len: ac_len, tok_len: at_len,
+                pad: 0u16, qty_lo: aq.lo, qty_hi: aq.hi,
+            })
+            count += 1u32
+            i += 1u64
+        } else if c > 0i32 {
+            arena.value_entries.push(ValueEntry {
+                cur_off: bc_off, tok_off: bt_off, cur_len: bc_len, tok_len: bt_len,
+                pad: 0u16, qty_lo: bq.lo, qty_hi: bq.hi,
+            })
+            count += 1u32
+            j += 1u64
+        } else {
+            let .Some(sum) = i128_checked_add(aq, bq) else { return .None }
+            if !i128_is_zero(sum) {
+                arena.value_entries.push(ValueEntry {
+                    cur_off: ac_off, tok_off: at_off, cur_len: ac_len, tok_len: at_len,
+                    pad: 0u16, qty_lo: sum.lo, qty_hi: sum.hi,
+                })
+                count += 1u32
+            }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < a_len {
+        let ai = a_off + i
+        let ev = arena.value_entries.view_of()
+        let e = ValueEntry {
+            cur_off: ev.cur_off[ai], tok_off: ev.tok_off[ai],
+            cur_len: ev.cur_len[ai], tok_len: ev.tok_len[ai],
+            pad: 0u16, qty_lo: ev.qty_lo[ai], qty_hi: ev.qty_hi[ai],
+        }
+        arena.value_entries.push(e)
+        count += 1u32
+        i += 1u64
+    }
+    while j < b_len {
+        let bj = b_off + j
+        let ev = arena.value_entries.view_of()
+        let e = ValueEntry {
+            cur_off: ev.cur_off[bj], tok_off: ev.tok_off[bj],
+            cur_len: ev.cur_len[bj], tok_len: ev.tok_len[bj],
+            pad: 0u16, qty_lo: ev.qty_lo[bj], qty_hi: ev.qty_hi[bj],
+        }
+        arena.value_entries.push(e)
+        count += 1u32
+        j += 1u64
+    }
+    let id = arena.value_vals.len().to_u32()
+    arena.value_vals.push(ValueVal { off: new_off, len: count })
+    .Some(Val.from_value(id))
+}
+
+/// CIP-0153 `valueContains(v, w)`: errors (`.None`) if either contains negative qty;
+/// else true iff `v(c, t) >= w(c, t)` for all `(c, t)`.
+pub fn value_contains(arena: VmArena, v_id: u32, w_id: u32) -> Option<bool> {
+    let vv = arena.value_vals.view_of()
+    let v_off = vv.off[v_id.to_u64()].to_u64()
+    let v_len = vv.len[v_id.to_u64()].to_u64()
+    let w_off = vv.off[w_id.to_u64()].to_u64()
+    let w_len = vv.len[w_id.to_u64()].to_u64()
+    let ev = arena.value_entries.view_of()
+
+    // Spec Note 7: check no negative quantities in either v or w first!
+    for i in 0..v_len {
+        if ev.qty_hi[v_off + i] < 0i64 { return .None }
+    }
+    for j in 0..w_len {
+        if ev.qty_hi[w_off + j] < 0i64 { return .None }
+    }
+
+    let slab = arena.byte_slab.view_of()
+    let i = 0u64
+    let j = 0u64
+    while j < w_len {
+        if i >= v_len { return .Some(false) }
+        let vi = v_off + i
+        let wj = w_off + j
+        let wc_s = slab[ev.cur_off[wj].to_u64()..ev.cur_off[wj].to_u64() + ev.cur_len[wj].to_u64()]
+        let wt_s = slab[ev.tok_off[wj].to_u64()..ev.tok_off[wj].to_u64() + ev.tok_len[wj].to_u64()]
+        let c = cmp_entry_key(slab, ev.cur_off[vi], ev.cur_len[vi], ev.tok_off[vi], ev.tok_len[vi], wc_s, wt_s)
+        if c < 0i32 {
+            i += 1u64
+        } else if c > 0i32 {
+            // Entry present in w with positive qty, absent in v (v=0 < w)
+            return .Some(false)
+        } else {
+            let vq = I128 { lo: ev.qty_lo[vi], hi: ev.qty_hi[vi] }
+            let wq = I128 { lo: ev.qty_lo[wj], hi: ev.qty_hi[wj] }
+            if !i128_gte(vq, wq) {
+                return .Some(false)
+            }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    .Some(true)
+}
+
+/// CIP-0153 `scaleValue(k, v)`.
+pub fn value_scale(mut arena: VmArena, k: std.bigint.BigInt, val_id: u32) -> Option<Val> {
+    if k.is_zero() {
+        return .Some(mk_empty_value(mut arena))
+    }
+    let old_off = arena.value_vals.view_of().off[val_id.to_u64()].to_u64()
+    let old_len = arena.value_vals.view_of().len[val_id.to_u64()].to_u64()
+    let new_off = arena.value_entries.len().to_u32()
+    for i in 0..old_len {
+        let idx = old_off + i
+        let ev = arena.value_entries.view_of()
+        let cur_off = ev.cur_off[idx]
+        let tok_off = ev.tok_off[idx]
+        let cur_len = ev.cur_len[idx]
+        let tok_len = ev.tok_len[idx]
+        let q = I128 { lo: ev.qty_lo[idx], hi: ev.qty_hi[idx] }
+        let .Some(scaled) = i128_checked_mul_bigint(q, k) else {
+            return .None
+        }
+        arena.value_entries.push(ValueEntry {
+            cur_off, tok_off, cur_len, tok_len, pad: 0u16,
+            qty_lo: scaled.lo, qty_hi: scaled.hi,
+        })
+    }
+    let id = arena.value_vals.len().to_u32()
+    arena.value_vals.push(ValueVal { off: new_off, len: old_len.to_u32() })
+    .Some(Val.from_value(id))
+}
+
+/// CIP-0153 `valueData(v)`: fails if total token count > 40,000.
+pub fn value_to_data(mut arena: VmArena, val_id: u32) -> Option<Val> {
+    let off = arena.value_vals.view_of().off[val_id.to_u64()].to_u64()
+    let len = arena.value_vals.view_of().len[val_id.to_u64()].to_u64()
+    if len > 40_000u64 {
+        return .None
+    }
+    let outer = Vec.with_capacity<u32>(16)
+    let i = 0u64
+    while i < len {
+        let ev = arena.value_entries.view_of()
+        let c_off = ev.cur_off[off + i]
+        let c_len = ev.cur_len[off + i]
+        let inner = Vec.with_capacity<u32>(8)
+        while i < len {
+            let ev2 = arena.value_entries.view_of()
+            let nc_off = ev2.cur_off[off + i]
+            let nc_len = ev2.cur_len[off + i]
+            let slab = arena.byte_slab.view_of()
+            let c1 = slab[c_off.to_u64()..c_off.to_u64() + c_len.to_u64()]
+            let c2 = slab[nc_off.to_u64()..nc_off.to_u64() + nc_len.to_u64()]
+            if cmp_u8_slices(c1, c2) != 0i32 {
+                break
+            }
+            let t_off = ev2.tok_off[off + i]
+            let t_len = ev2.tok_len[off + i]
+            let qty = I128 { lo: ev2.qty_lo[off + i], hi: ev2.qty_hi[off + i] }
+            let tk_d = arena.mk_data_bytes_span(t_off, t_len.to_u32())
+            let q_bi = i128_to_bigint(qty)
+            let q_d = arena.mk_data_bigint(move q_bi)
+            inner.push(tk_d)
+            inner.push(q_d)
+            i += 1u64
+        }
+        let cur_d = arena.mk_data_bytes_span(c_off, c_len.to_u32())
+        let map_d = arena.mk_data_map(inner.view_of())
+        outer.push(cur_d)
+        outer.push(map_d)
+    }
+    let root = arena.mk_data_map(outer.view_of())
+    .Some(Val.from_data(root))
+}
+
+/// CIP-0153 `unValueData(d)`: strict inverse of `valueData`.
+/// Requires outer `Map` of `(B <=32B, Map of (B <=32B, I in [-2^127, 2^127-1] != 0))`,
+/// strictly ascending keys, non-empty inner maps.
+pub fn data_to_value(mut arena: VmArena, data_id: u32) -> Option<Val> {
+    let dv = arena.data_nodes.view_of()
+    let did = data_id.to_u64()
+    if dv.tag[did] != DATA_MAP {
+        return .None
+    }
+    let outer_off = dv.off[did].to_u64()
+    let outer_len = dv.len[did].to_u64()
+    let num_cur = outer_len / 2u64
+    let entries = Vec.with_capacity<ValueEntry>(num_cur * 2u64)
+
+    let has_prev_cur = false
+    let prev_cur_off = 0u32
+    let prev_cur_len = 0u8
+    for ci in 0..num_cur {
+        let cur_did = arena.data_children[outer_off + ci * 2u64].to_u64()
+        let map_did = arena.data_children[outer_off + ci * 2u64 + 1u64].to_u64()
+        let dv2 = arena.data_nodes.view_of()
+        if dv2.tag[cur_did] != DATA_BYTES || dv2.tag[map_did] != DATA_MAP {
+            return .None
+        }
+        let c_off = dv2.off[cur_did]
+        let c_len = dv2.len[cur_did]
+        if c_len > 32u32 {
+            return .None
+        }
+        if has_prev_cur {
+            let slab = arena.byte_slab.view_of()
+            let prev_s = slab[prev_cur_off.to_u64()..prev_cur_off.to_u64() + prev_cur_len.to_u64()]
+            let cur_s = slab[c_off.to_u64()..c_off.to_u64() + c_len.to_u64()]
+            if cmp_u8_slices(prev_s, cur_s) >= 0i32 {
+                return .None
+            }
+        }
+        has_prev_cur = true
+        prev_cur_off = c_off
+        prev_cur_len = c_len.to_u8()
+
+        let inner_off = dv2.off[map_did].to_u64()
+        let inner_len = dv2.len[map_did].to_u64()
+        let num_tok = inner_len / 2u64
+        if num_tok == 0u64 {
+            return .None
+        }
+        let has_prev_tok = false
+        let prev_tok_off = 0u32
+        let prev_tok_len = 0u8
+        for ti in 0..num_tok {
+            let tok_did = arena.data_children[inner_off + ti * 2u64].to_u64()
+            let qty_did = arena.data_children[inner_off + ti * 2u64 + 1u64].to_u64()
+            let dv3 = arena.data_nodes.view_of()
+            if dv3.tag[tok_did] != DATA_BYTES {
+                return .None
+            }
+            let t_off = dv3.off[tok_did]
+            let t_len = dv3.len[tok_did]
+            if t_len > 32u32 {
+                return .None
+            }
+            if has_prev_tok {
+                let slab = arena.byte_slab.view_of()
+                let pt_s = slab[prev_tok_off.to_u64()..prev_tok_off.to_u64() + prev_tok_len.to_u64()]
+                let ct_s = slab[t_off.to_u64()..t_off.to_u64() + t_len.to_u64()]
+                if cmp_u8_slices(pt_s, ct_s) >= 0i32 {
+                    return .None
+                }
+            }
+            has_prev_tok = true
+            prev_tok_off = t_off
+            prev_tok_len = t_len.to_u8()
+
+            let q_tag = dv3.tag[qty_did]
+            let qty: I128 = if q_tag == DATA_SMALL_INT {
+                i128_from_i64(dv3.payload[qty_did].to_i64())
+            } else if q_tag == DATA_BIG_INT {
+                let .Some(q128) = i128_from_bigint(arena.bigints[dv3.off[qty_did].to_u64()]) else {
+                    return .None
+                }
+                q128
+            } else {
+                return .None
+            }
+            if i128_is_zero(qty) {
+                return .None
+            }
+            entries.push(ValueEntry {
+                cur_off: c_off,
+                tok_off: t_off,
+                cur_len: c_len.to_u8(),
+                tok_len: t_len.to_u8(),
+                pad: 0u16,
+                qty_lo: qty.lo,
+                qty_hi: qty.hi,
+            })
+        }
+    }
+    let off = arena.value_entries.len().to_u32()
+    for i in 0..entries.len() {
+        arena.value_entries.push(entries[i])
+    }
+    let id = arena.value_vals.len().to_u32()
+    arena.value_vals.push(ValueVal { off, len: entries.len().to_u32() })
+    .Some(Val.from_value(id))
+}
+
+/// Batch 7 (CIP-0168) `policies(v)`: strictly ascending list of currency identifiers.
+pub fn value_policies(mut arena: VmArena, val_id: u32) -> Val {
+    let off = arena.value_vals.view_of().off[val_id.to_u64()].to_u64()
+    let len = arena.value_vals.view_of().len[val_id.to_u64()].to_u64()
+    let items = Vec.with_capacity<Val>(len)
+    let has_prev = false
+    let prev_off = 0u32
+    let prev_len = 0u8
+    for i in 0..len {
+        let ev = arena.value_entries.view_of()
+        let c_off = ev.cur_off[off + i]
+        let c_len = ev.cur_len[off + i]
+        let is_new = if !has_prev {
+            true
+        } else {
+            let slab = arena.byte_slab.view_of()
+            let s1 = slab[prev_off.to_u64()..prev_off.to_u64() + prev_len.to_u64()]
+            let s2 = slab[c_off.to_u64()..c_off.to_u64() + c_len.to_u64()]
+            cmp_u8_slices(s1, s2) != 0i32
+        }
+        if is_new {
+            items.push(Val.from_bytestring(c_off, c_len.to_u32()))
+            has_prev = true
+            prev_off = c_off
+            prev_len = c_len
+        }
+    }
+    arena.mk_list_from_vals(TY_BYTESTRING, items.view_of())
+}
+
+/// Batch 7 (CIP-0168) `keepPolicies` (`keep = true`) and `dropPolicies` (`keep = false`).
+/// Fails (`.None`) if policy list has > 256 entries.
+pub fn value_filter_policies(mut arena: VmArena, list_id: u32, val_id: u32, keep: bool) -> Option<Val> {
+    let list_len = arena.list_vals.view_of().len[list_id.to_u64()].to_u64()
+    if list_len > 256u64 {
+        return .None
+    }
+    // Collect policy spans from list
+    let pols = Vec.with_capacity<Val>(list_len)
+    let cell = arena.list_vals.view_of().head[list_id.to_u64()]
+    while cell != NONE_IDX {
+        pols.push(arena.list_cells.view_of().val[cell.to_u64()])
+        cell = arena.list_cells.view_of().next[cell.to_u64()]
+    }
+
+    let off = arena.value_vals.view_of().off[val_id.to_u64()].to_u64()
+    let len = arena.value_vals.view_of().len[val_id.to_u64()].to_u64()
+    let new_off = arena.value_entries.len().to_u32()
+    let count = 0u32
+    for i in 0..len {
+        let ev = arena.value_entries.view_of()
+        let c_off = ev.cur_off[off + i]
+        let c_len = ev.cur_len[off + i]
+        let t_off = ev.tok_off[off + i]
+        let t_len = ev.tok_len[off + i]
+        let q_lo = ev.qty_lo[off + i]
+        let q_hi = ev.qty_hi[off + i]
+        let slab = arena.byte_slab.view_of()
+        let cs = slab[c_off.to_u64()..c_off.to_u64() + c_len.to_u64()]
+        let found = for p in 0..pols.len() {
+            let pv = pols[p]
+            if pv.hi28() == c_len.to_u32() {
+                let ps = slab[pv.handle().to_u64()..pv.handle().to_u64() + pv.hi28().to_u64()]
+                if cmp_u8_slices(cs, ps) == 0i32 {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if found == keep {
+            arena.value_entries.push(ValueEntry {
+                cur_off: c_off, tok_off: t_off, cur_len: c_len, tok_len: t_len,
+                pad: 0u16, qty_lo: q_lo, qty_hi: q_hi,
+            })
+            count += 1u32
+        }
+    }
+    let id = arena.value_vals.len().to_u32()
+    arena.value_vals.push(ValueVal { off: new_off, len: count })
+    .Some(Val.from_value(id))
+}

@@ -190,8 +190,12 @@ priv fn flat_decode_type_tags(tags: [u8], mut pos: u64, mut types: TypePool) -> 
         3 => TY_UNIT
         4 => TY_BOOL
         8 => TY_DATA
+        9 => TY_BLS_G1
+        10 => TY_BLS_G2
+        11 => TY_BLS_ML
+        13 => TY_VALUE
         7 => {
-            // Type application: [7, 5, T] = list(T), [7, 7, 6, T1, T2] = pair(T1, T2)
+            // Type application: [7, 5, T] = list(T), [7, 12, T] = array(T), [7, 7, 6, T1, T2] = pair(T1, T2)
             if pos >= tags.len() {
                 fail .UnexpectedEof
             }
@@ -200,6 +204,10 @@ priv fn flat_decode_type_tags(tags: [u8], mut pos: u64, mut types: TypePool) -> 
                 pos += 1
                 let elem = flat_decode_type_tags(tags, mut pos, mut types)?
                 types.intern_list(elem)
+            } else if next == 12u8 {
+                pos += 1
+                let elem = flat_decode_type_tags(tags, mut pos, mut types)?
+                types.intern_array(elem)
             } else if next == 7u8 {
                 pos += 1
                 if pos >= tags.len() || tags[pos] != 6u8 {
@@ -256,6 +264,54 @@ priv fn br_read_const(mut br: BitReader, data: [u8], ty: u32, mut arena: VmArena
             let fst = br_read_const(mut br, data, fst_ty, mut arena)?
             let snd = br_read_const(mut br, data, snd_ty, mut arena)?
             arena.mk_pair(fst_ty, snd_ty, fst, snd)
+        }
+        8 | 9 | 10 => {
+            // Appendix C.3.4: BLS12-381 constants cannot be deserialized directly from Flat.
+            fail .InvalidTypeTag(kind)
+        }
+        11 => {
+            // array(T): same list encoding as list(T)
+            let elem_ty = arena.types.elem_of(ty)
+            let items = Vec.with_capacity<Val>(8)
+            while br_read_bit(mut br, data)? {
+                items.push(br_read_const(mut br, data, elem_ty, mut arena)?)
+            }
+            arena.mk_array_from_vals(elem_ty, items.view_of())
+        }
+        12 => {
+            // value: [(cur: bs, [(tok: bs, qty: int)])]
+            let entries = Vec.with_capacity<ValueEntry>(8)
+            while br_read_bit(mut br, data)? {
+                let cur_bs = br_read_bytes(mut br, data)?
+                if cur_bs.len() > 32u64 {
+                    fail .Overflow
+                }
+                let cur_v = arena.intern_bytes(cur_bs.view_of())
+                while br_read_bit(mut br, data)? {
+                    let tok_bs = br_read_bytes(mut br, data)?
+                    if tok_bs.len() > 32u64 {
+                        fail .Overflow
+                    }
+                    let tok_v = arena.intern_bytes(tok_bs.view_of())
+                    let qty_v = br_read_int_val(mut br, data, mut arena)?
+                    let .Some(qty) = i128_from_val(arena, qty_v) else {
+                        fail .Overflow
+                    }
+                    entries.push(ValueEntry {
+                        cur_off: cur_v.handle(),
+                        tok_off: tok_v.handle(),
+                        cur_len: cur_v.hi28().to_u8(),
+                        tok_len: tok_v.hi28().to_u8(),
+                        pad: 0u16,
+                        qty_lo: qty.lo,
+                        qty_hi: qty.hi,
+                    })
+                }
+            }
+            let .Some(val) = mk_canonical_value(mut arena, entries.view_of()) else {
+                fail .Overflow
+            }
+            val
         }
         _ => fail .InvalidTypeTag(kind)
     }
@@ -498,6 +554,15 @@ priv fn bw_emit_type_tags(types: TypePool, ty: u32, mut tags: Vec<u8>) {
             bw_emit_type_tags(types, types.pair_fst(ty), mut tags)
             bw_emit_type_tags(types, types.pair_snd(ty), mut tags)
         }
+        8 => tags.push(9u8)
+        9 => tags.push(10u8)
+        10 => tags.push(11u8)
+        11 => {
+            tags.push(7u8)
+            tags.push(12u8)
+            bw_emit_type_tags(types, types.elem_of(ty), mut tags)
+        }
+        12 => tags.push(13u8)
         _ => {}
     }
 }
@@ -531,6 +596,64 @@ priv fn bw_write_const(mut bw: BitWriter, arena: VmArena, ty: u32, v: Val) {
             let idx = v.handle().to_u64()
             bw_write_const(mut bw, arena, pv.fst_ty[idx], pv.fst[idx])
             bw_write_const(mut bw, arena, pv.snd_ty[idx], pv.snd[idx])
+        }
+        11 => {
+            let elem_ty = arena.types.elem_of(ty)
+            let av = arena.array_vals.view_of()
+            let idx = v.handle().to_u64()
+            let off = av.off[idx].to_u64()
+            let len = av.len[idx].to_u64()
+            for i in 0..len {
+                bw_write_bit(mut bw, true)
+                bw_write_const(mut bw, arena, elem_ty, arena.val_slab[off + i])
+            }
+            bw_write_bit(mut bw, false)
+        }
+        12 => {
+            // value: [(cur, [(tok, qty)])]
+            let vv = arena.value_vals.view_of()
+            let ev = arena.value_entries.view_of()
+            let slab = arena.byte_slab.view_of()
+            let vid = v.handle().to_u64()
+            let off = vv.off[vid].to_u64()
+            let len = vv.len[vid].to_u64()
+            let i = 0u64
+            while i < len {
+                bw_write_bit(mut bw, true)
+                let c_off = ev.cur_off[off + i].to_u64()
+                let c_len = ev.cur_len[off + i].to_u64()
+                let cur_s = slab[c_off..c_off + c_len]
+                bw_write_bytes(mut bw, cur_s)
+                while i < len {
+                    let nc_off = ev.cur_off[off + i].to_u64()
+                    let nc_len = ev.cur_len[off + i].to_u64()
+                    let nc_s = slab[nc_off..nc_off + nc_len]
+                    let same = nc_len == c_len
+                    if same {
+                        for k2 in 0..c_len {
+                            if cur_s[k2] != nc_s[k2] {
+                                same = false
+                                break
+                            }
+                        }
+                    }
+                    if !same { break }
+                    bw_write_bit(mut bw, true)
+                    let t_off = ev.tok_off[off + i].to_u64()
+                    let t_len = ev.tok_len[off + i].to_u64()
+                    bw_write_bytes(mut bw, slab[t_off..t_off + t_len])
+                    let bi = i128_to_bigint(I128 { lo: ev.qty_lo[off + i], hi: ev.qty_hi[off + i] })
+                    let zz = if !bi.is_neg() {
+                        bi.shl(1u64)
+                    } else {
+                        bi.neg().sub(std.bigint.BigInt.one()).shl(1u64).add(std.bigint.BigInt.one())
+                    }
+                    bw_write_nat_bigint(mut bw, zz)
+                    i += 1u64
+                }
+                bw_write_bit(mut bw, false)
+            }
+            bw_write_bit(mut bw, false)
         }
         _ => {}
     }

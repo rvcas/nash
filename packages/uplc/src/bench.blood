@@ -96,3 +96,51 @@ pub fn bench_flat_decode_and_compile(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+priv const BENCH_VALUE_OPS: str = """
+(program 1.1.0
+  [(lam v1
+    [(lam v2
+      [(lam u
+        [(builtin lookupCoin) (con bytestring #aa) (con bytestring #01)
+          [(builtin unionValue) u v2]])
+       [(builtin unionValue) v1 v2]])
+     (con value [(#aa, [(#01, 500), (#02, 250)]), (#cc, [(#03, 999)])])])
+   (con value [(#aa, [(#01, 1000)]), (#bb, [(#02, 100)])])])
+"""
+
+priv const BENCH_SECP256K1_SCHNORR: str = """
+(program 1.1.0
+  [(builtin verifySchnorrSecp256k1Signature)
+    (con bytestring #f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9)
+    (con bytestring #0000000000000000000000000000000000000000000000000000000000000000)
+    (con bytestring #e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0)])
+"""
+
+priv const BENCH_BLS12_381_PAIRING: str = """
+(program 1.1.0
+  [(lam g1
+    [(lam g2
+      [(builtin bls12_381_finalVerify)
+        [(builtin bls12_381_millerLoop) g1 g2]
+        [(builtin bls12_381_millerLoop) g1 g2]])
+     [(builtin bls12_381_G2_uncompress)
+       (con bytestring #93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8)]])
+   [(builtin bls12_381_G1_uncompress)
+     (con bytestring #97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb)]])
+"""
+
+/// Benchmark: Data-oriented Value union + binary-search lookupCoin (Batch 6/7).
+pub fn bench_value_ops(mut b: std.perf.Bencher) -> u64 {
+    bench_eval_loop(mut b, BENCH_VALUE_OPS, true)
+}
+
+/// Benchmark: Pure-Blood BIP-340 secp256k1 Schnorr verification (Batch 3).
+pub fn bench_secp256k1_schnorr(mut b: std.perf.Bencher) -> u64 {
+    bench_eval_loop(mut b, BENCH_SECP256K1_SCHNORR, true)
+}
+
+/// Benchmark: Pure-Blood BLS12-381 G1/G2 uncompress + 2x Miller loop + finalVerify (Batch 4).
+pub fn bench_bls12_381_pairing(mut b: std.perf.Bencher) -> u64 {
+    bench_eval_loop(mut b, BENCH_BLS12_381_PAIRING, true)
+}

@@ -119,6 +119,40 @@ pub struct Frame {
     pub payload: u64,
 }
 
+/// Built-in array header carrying element `TypeId` and contiguous `(off, len)` range in `val_slab`.
+@derive(Copy, std.SoA)
+pub struct ArrayVal {
+    pub elem_ty: u32,
+    pub off: u32,
+    pub len: u32,
+}
+
+/// Inline signed 128-bit integer (`[-2^127, 2^127 - 1]`) for Cardano `Value` quantities (16 bytes, Copy).
+@derive(Copy, Eq)
+pub struct I128 {
+    pub lo: u64,
+    pub hi: i64,
+}
+
+/// Canonical entry in a Plutus `Value` (sorted lexicographically by `(cur, tok)`, nonzero `qty`).
+@derive(Copy, std.SoA)
+pub struct ValueEntry {
+    pub cur_off: u32,
+    pub tok_off: u32,
+    pub cur_len: u8,
+    pub tok_len: u8,
+    pub pad: u16,
+    pub qty_lo: u64,
+    pub qty_hi: i64,
+}
+
+/// Built-in `Value` header referencing a contiguous sorted slice in `value_entries`.
+@derive(Copy, std.SoA)
+pub struct ValueVal {
+    pub off: u32,
+    pub len: u32,
+}
+
 /// Snapshot of pool lengths after program constants are loaded, enabling O(1) zero-alloc VM resets.
 pub struct ArenaMark {
     pub byte_len: u64,
@@ -131,6 +165,12 @@ pub struct ArenaMark {
     pub list_cell_len: u64,
     pub pair_len: u64,
     pub constr_len: u64,
+    pub array_len: u64,
+    pub value_val_len: u64,
+    pub value_entry_len: u64,
+    pub bls_g1_len: u64,
+    pub bls_g2_len: u64,
+    pub bls_ml_len: u64,
 }
 
 /// Unified Data-Oriented VM Arena holding all contiguous pools and SoA slabs.
@@ -148,6 +188,12 @@ pub struct VmArena {
     pub list_cells: ListCell.SoA,
     pub pair_vals: PairVal.SoA,
     pub constr_vals: ConstrVal.SoA,
+    pub array_vals: ArrayVal.SoA,
+    pub value_vals: ValueVal.SoA,
+    pub value_entries: ValueEntry.SoA,
+    pub bls_g1: Vec<BlsG1>,
+    pub bls_g2: Vec<BlsG2>,
+    pub bls_ml: Vec<BlsMlResult>,
     pub builtin_partials: BuiltinPartial.SoA,
     pub constr_acc: Vec<Val>,
     pub logs: Vec<str>,
@@ -171,6 +217,12 @@ pub fn VmArena.new() -> VmArena {
         list_cells: ListCell.SoA.with_capacity(512),
         pair_vals: PairVal.SoA.with_capacity(128),
         constr_vals: ConstrVal.SoA.with_capacity(128),
+        array_vals: ArrayVal.SoA.with_capacity(64),
+        value_vals: ValueVal.SoA.with_capacity(64),
+        value_entries: ValueEntry.SoA.with_capacity(256),
+        bls_g1: Vec.with_capacity<BlsG1>(32),
+        bls_g2: Vec.with_capacity<BlsG2>(32),
+        bls_ml: Vec.with_capacity<BlsMlResult>(16),
         builtin_partials: BuiltinPartial.SoA.with_capacity(256),
         constr_acc: Vec.with_capacity<Val>(64),
         logs: Vec.with_capacity<str>(16),
@@ -189,6 +241,12 @@ pub fn VmArena.mark(a: VmArena) -> ArenaMark {
         list_cell_len: a.list_cells.len(),
         pair_len: a.pair_vals.len(),
         constr_len: a.constr_vals.len(),
+        array_len: a.array_vals.len(),
+        value_val_len: a.value_vals.len(),
+        value_entry_len: a.value_entries.len(),
+        bls_g1_len: a.bls_g1.len(),
+        bls_g2_len: a.bls_g2.len(),
+        bls_ml_len: a.bls_ml.len(),
     }
 }
 
@@ -209,6 +267,12 @@ pub fn VmArena.reset_to(mut a: VmArena, m: ArenaMark) {
     a.list_cells.truncate(m.list_cell_len)
     a.pair_vals.truncate(m.pair_len)
     a.constr_vals.truncate(m.constr_len)
+    a.array_vals.truncate(m.array_len)
+    a.value_vals.truncate(m.value_val_len)
+    a.value_entries.truncate(m.value_entry_len)
+    a.bls_g1.truncate(m.bls_g1_len)
+    a.bls_g2.truncate(m.bls_g2_len)
+    a.bls_ml.truncate(m.bls_ml_len)
 }
 
 /// Push a new De Bruijn binding onto `parent_env` using Myers skip-pointer maintenance.
@@ -619,6 +683,36 @@ pub fn VmArena.data_equals(a: VmArena, lhs: u32, rhs: u32) -> bool {
     true
 }
 
+/// Build an `Array` value from a slice of elements stored contiguously in `val_slab`.
+pub fn VmArena.mk_array_from_vals(mut a: VmArena, elem_ty: u32, items: [Val]) -> Val {
+    let off = a.val_slab.len().to_u32()
+    let len = items.len().to_u32()
+    for i in 0..items.len() {
+        a.val_slab.push(items[i])
+    }
+    let id = a.array_vals.len().to_u32()
+    a.array_vals.push(ArrayVal { elem_ty, off, len })
+    Val.from_array(id)
+}
+
+pub fn VmArena.intern_bls_g1(mut a: VmArena, move pt: BlsG1) -> Val {
+    let id = a.bls_g1.len().to_u32()
+    a.bls_g1.push(move pt)
+    Val.from_bls_g1(id)
+}
+
+pub fn VmArena.intern_bls_g2(mut a: VmArena, move pt: BlsG2) -> Val {
+    let id = a.bls_g2.len().to_u32()
+    a.bls_g2.push(move pt)
+    Val.from_bls_g2(id)
+}
+
+pub fn VmArena.intern_bls_ml(mut a: VmArena, move ml: BlsMlResult) -> Val {
+    let id = a.bls_ml.len().to_u32()
+    a.bls_ml.push(move ml)
+    Val.from_bls_ml(id)
+}
+
 /// Infer (and intern if needed) the `TypeId` of a constant `Val`.
 pub fn VmArena.intern_val_type(mut a: VmArena, v: Val) -> Option<u32> {
     match v.tag() {
@@ -638,6 +732,18 @@ pub fn VmArena.intern_val_type(mut a: VmArena, v: Val) -> Option<u32> {
             let fst = pv.fst_ty[idx]
             let snd = pv.snd_ty[idx]
             .Some(a.types.intern_pair(fst, snd))
+        }
+        14 => {
+            let elem = a.array_vals.view_of().elem_ty[v.handle().to_u64()]
+            .Some(a.types.intern_array(elem))
+        }
+        15 => {
+            let sub = v.hi28()
+            if sub == EXT_VALUE { .Some(TY_VALUE) }
+            else if sub == EXT_BLS_G1 { .Some(TY_BLS_G1) }
+            else if sub == EXT_BLS_G2 { .Some(TY_BLS_G2) }
+            else if sub == EXT_BLS_ML { .Some(TY_BLS_ML) }
+            else { .None }
         }
         _ => .None
     }

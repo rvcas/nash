@@ -158,13 +158,14 @@ priv fn linear(intercept: i64, slope: i64, x: i64) -> i64 {
     intercept + slope * x
 }
 
-/// Compute Plutus V3 ExBudget cost for Batch 1 & Batch 2 built-in functions (tags 0..=51).
+/// Compute Plutus V3/V4 ExBudget cost for all 106 built-in functions (Batches 1–7, tags 0..=105).
 pub fn builtin_cost(
     arena: VmArena,
     fun: u8,
     a0: Val,
     a1: Val,
     a2: Val,
+    a3: Val,
 ) -> ExBudget {
     match fun {
         // addInteger / subtractInteger: max_size
@@ -301,6 +302,162 @@ pub fn builtin_cost(
         51 => {
             let s = data_ex_mem(arena, a0.handle())
             ExBudget { cpu: linear(955_506, 213_312, s), mem: linear(0, 2, s) }
+        }
+        // Batch 3: secp256k1
+        52 => ExBudget { cpu: 43_199_743, mem: 10 }
+        53 => {
+            let msg = bs_ex_mem(a1)
+            ExBudget { cpu: linear(43_546_721, 32_947, msg), mem: 10 }
+        }
+        // Batch 4: BLS12-381 G1/G2/Pairing & hashes & int<->bs
+        54 => ExBudget { cpu: 962_335, mem: 18 }
+        55 => ExBudget { cpu: 267_929, mem: 18 }
+        56 => {
+            let s = int_ex_mem(arena, a0)
+            ExBudget { cpu: linear(76_433_006, 886_868, s), mem: 18 }
+        }
+        57 => ExBudget { cpu: 442_008, mem: 1 }
+        58 => {
+            let m = bs_ex_mem(a0)
+            ExBudget { cpu: linear(52_538_055, 37_560, m), mem: 18 }
+        }
+        59 => ExBudget { cpu: 2_782_267, mem: 6 }
+        60 => ExBudget { cpu: 52_948_122, mem: 18 }
+        61 => ExBudget { cpu: 1_995_836, mem: 36 }
+        62 => ExBudget { cpu: 284_546, mem: 36 }
+        63 => {
+            let s = int_ex_mem(arena, a0)
+            ExBudget { cpu: linear(158_221_314, 2_654_918, s), mem: 36 }
+        }
+        64 => ExBudget { cpu: 901_022, mem: 1 }
+        65 => {
+            let m = bs_ex_mem(a0)
+            ExBudget { cpu: linear(166_917_843, 43_079, m), mem: 36 }
+        }
+        66 => ExBudget { cpu: 3_227_919, mem: 12 }
+        67 => ExBudget { cpu: 74_698_472, mem: 36 }
+        68 => ExBudget { cpu: 254_006_273, mem: 72 }
+        69 => ExBudget { cpu: 2_174_038, mem: 72 }
+        70 => ExBudget { cpu: 333_849_714, mem: 1 }
+        71 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(1_952_829, 64_566, x), mem: 4 }
+        }
+        72 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(207_616, 8_310, x), mem: 4 }
+        }
+        73 => {
+            let z = int_ex_mem(arena, a2)
+            ExBudget { cpu: linear(1_293_828, 28_716, z), mem: max_i64(1, z) }
+        }
+        74 => {
+            let y = bs_ex_mem(a1)
+            ExBudget { cpu: linear(1_006_041, 436_230, y), mem: max_i64(1, y) }
+        }
+        // Batch 5: Bitwise & RIPEMD-160
+        75 | 76 | 77 => {
+            let x = bs_ex_mem(a1)
+            let y = bs_ex_mem(a2)
+            ExBudget { cpu: linear(100_181, 726, x + y), mem: max_i64(x, y) }
+        }
+        78 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(107_878, 680, x), mem: x }
+        }
+        79 => ExBudget { cpu: 95_550, mem: 1 }
+        80 => {
+            let n = arena.list_vals.view_of().len[a1.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(281_145, 18_848, n), mem: bs_ex_mem(a0) }
+        }
+        81 => {
+            let sz = if a0.tag() == VAL_SMALL_INT { max_i64(0, a0.as_small_int()) / 8i64 + 1i64 } else { 1i64 }
+            ExBudget { cpu: linear(180_194, 159, sz), mem: sz }
+        }
+        82 | 83 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(158_519, 1_142, x), mem: x }
+        }
+        84 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(107_490, 3_298, x), mem: 1 }
+        }
+        85 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(106_057, 655, x), mem: 1 }
+        }
+        86 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(1_964_219, 24_520, x), mem: 3 }
+        }
+        // Batch 6: expModInteger, dropList, array, MSM, Value
+        87 => {
+            let e = int_ex_mem(arena, a1)
+            let m = int_ex_mem(arena, a2)
+            ExBudget { cpu: linear(607_153, 23_169, e * m), mem: m }
+        }
+        88 => {
+            let k = if a0.tag() == VAL_SMALL_INT { max_i64(0, a0.as_small_int()) } else { 1i64 }
+            ExBudget { cpu: linear(116_711, 1_957, k), mem: 4 }
+        }
+        89 => ExBudget { cpu: 23_188, mem: 10 }
+        90 => {
+            let n = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(100_000, 1_500, n), mem: linear(7, 1, n) }
+        }
+        91 => ExBudget { cpu: 23_201, mem: 32 }
+        92 => {
+            let n = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(321_837_444, 25_087_669, n), mem: 18 }
+        }
+        93 => {
+            let n = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(617_887_431, 67_302_824, n), mem: 36 }
+        }
+        94 => {
+            let n = arena.value_vals.view_of().len[a3.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(200_000, 1_000, n), mem: linear(32, 1, n) }
+        }
+        95 => {
+            let n = arena.value_vals.view_of().len[a2.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(100_000, 500, n), mem: 1 }
+        }
+        96 => {
+            let n = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
+                + arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(200_000, 2_000, n), mem: linear(32, 2, n) }
+        }
+        97 => {
+            let n = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
+                + arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(150_000, 1_000, n), mem: 1 }
+        }
+        98 => {
+            let n = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(200_000, 5_000, n), mem: linear(32, 8, n) }
+        }
+        99 => {
+            let s = data_ex_mem(arena, a0.handle())
+            ExBudget { cpu: linear(200_000, 5_000, s), mem: linear(32, 2, s) }
+        }
+        100 => {
+            let n = arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(150_000, 2_000, n), mem: linear(32, 1, n) }
+        }
+        // Batch 7: multiIndexArray, policies, assetCount, keepPolicies, dropPolicies
+        101 => {
+            let n = arena.list_vals.view_of().len[a1.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(50_000, 2_500, n), mem: linear(32, 1, n) }
+        }
+        102 => {
+            let n = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(50_000, 1_500, n), mem: linear(32, 2, n) }
+        }
+        103 => ExBudget { cpu: 25_000, mem: 1 }
+        104 | 105 => {
+            let p = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            let n = arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
+            ExBudget { cpu: linear(100_000, 1_500, p + n), mem: linear(32, 1, n) }
         }
         _ => ExBudget { cpu: 100_000, mem: 32 }
     }

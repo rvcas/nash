@@ -266,7 +266,8 @@ test "sop constr and case with multi-field dispatch" {
     """
     assert eval_differential(sop, .V3).0 == "42"
     assert eval_expect_err("(program 1.1.0 (case (constr 3) (con integer 1) (con integer 2)))", .V3) == .CaseBranchOutOfBounds(3u64)
-    assert eval_expect_err("(program 1.1.0 (case (con integer 0) (con integer 1)))", .V3) == .CaseOnNonConstr
+    // Non-caseable constant (bytestring) raises CaseOnNonConstr
+    assert eval_expect_err("(program 1.1.0 (case (con bytestring #01) (con integer 1)))", .V3) == .CaseOnNonConstr
 }
 
 test "z-combinator fibonacci and factorial with exact budget parity" {
@@ -318,6 +319,387 @@ test "z-combinator fibonacci and factorial with exact budget parity" {
         assert r1 is .Err(EvalError.OutOfBudget)
         assert r2 is .Err(EvalError.OutOfBudget)
     }
+}
+
+test "batch 3 secp256k1 ecdsa and bip340 schnorr builtins" {
+    // BIP-340 Schnorr Test Vector 0
+    let schnorr_ok = """
+    (program 1.1.0
+      [(builtin verifySchnorrSecp256k1Signature)
+        (con bytestring #f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9)
+        (con bytestring #0000000000000000000000000000000000000000000000000000000000000000)
+        (con bytestring #e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0)])
+    """
+    assert eval_differential(schnorr_ok, .V3).0 == "True"
+
+    let schnorr_bad = """
+    (program 1.1.0
+      [(builtin verifySchnorrSecp256k1Signature)
+        (con bytestring #f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9)
+        (con bytestring #01)
+        (con bytestring #e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0)])
+    """
+    assert eval_differential(schnorr_bad, .V3).0 == "False"
+
+    assert eval_expect_err(
+        "(program 1.1.0 [(builtin verifySchnorrSecp256k1Signature) (con bytestring #01) (con bytestring #02) (con bytestring #03)])",
+        .V3,
+    ) == .InvalidSignatureLength
+
+    // ECDSA low-S valid (d=1, k=1, z=1 -> Q=02||GX, r=GX, s=GX+1)
+    let ecdsa_ok = """
+    (program 1.1.0
+      [(builtin verifyEcdsaSecp256k1Signature)
+        (con bytestring #0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)
+        (con bytestring #0000000000000000000000000000000000000000000000000000000000000001)
+        (con bytestring #79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179879be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81799)])
+    """
+    assert eval_differential(ecdsa_ok, .V3).0 == "True"
+
+    // ECDSA wrong msg_hash length -> InvalidSignatureLength
+    assert eval_expect_err(
+        "(program 1.1.0 [(builtin verifyEcdsaSecp256k1Signature) (con bytestring #0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798) (con bytestring #01) (con bytestring #79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179879be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81799)])",
+        .V3,
+    ) == .InvalidSignatureLength
+}
+
+test "batch 4 hashes and integer/bytestring conversions" {
+    assert eval_differential("(program 1.1.0 [(builtin keccak_256) (con bytestring #)])", .V3).0
+        == "#c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    assert eval_differential("(program 1.1.0 [(builtin blake2b_224) (con bytestring #)])", .V3).0
+        == "#836cc68931c2e4e3e838602eca1902591d216837bafddfe6f0c8cb07"
+
+    // Spec examples: 0x123456 with width 5 in LE and BE
+    assert eval_differential("(program 1.1.0 [(builtin integerToByteString) (con bool False) (con integer 5) (con integer 1193046)])", .V3).0
+        == "#5634120000"
+    assert eval_differential("(program 1.1.0 [(builtin integerToByteString) (con bool True) (con integer 5) (con integer 1193046)])", .V3).0
+        == "#0000123456"
+    // Minimal width (w = 0)
+    assert eval_differential("(program 1.1.0 [(builtin integerToByteString) (con bool True) (con integer 0) (con integer 0)])", .V3).0
+        == "#"
+    assert eval_differential("(program 1.1.0 [(builtin integerToByteString) (con bool True) (con integer 4) (con integer 0)])", .V3).0
+        == "#00000000"
+    assert eval_differential("(program 1.1.0 [(builtin integerToByteString) (con bool False) (con integer 0) (con integer 1193046)])", .V3).0
+        == "#563412"
+
+    // byteStringToInteger (BE & LE, small & BigInt roundtrip)
+    assert eval_differential("(program 1.1.0 [(builtin byteStringToInteger) (con bool True) (con bytestring #0000123456)])", .V3).0
+        == "1193046"
+    assert eval_differential("(program 1.1.0 [(builtin byteStringToInteger) (con bool False) (con bytestring #5634120000)])", .V3).0
+        == "1193046"
+    assert eval_differential("(program 1.1.0 [(builtin byteStringToInteger) (con bool True) (con bytestring #)])", .V3).0
+        == "0"
+
+    let big_rt = """
+    (program 1.1.0
+      [(builtin byteStringToInteger) (con bool True)
+        [(builtin integerToByteString) (con bool True) (con integer 32) (con integer 1234567890123456789012345678901234567890)]])
+    """
+    assert eval_differential(big_rt, .V3).0 == "1234567890123456789012345678901234567890"
+
+    let big_le_rt = """
+    (program 1.1.0
+      [(builtin byteStringToInteger) (con bool False)
+        [(builtin integerToByteString) (con bool False) (con integer 0) (con integer 1234567890123456789012345678901234567890)]])
+    """
+    assert eval_differential(big_le_rt, .V3).0 == "1234567890123456789012345678901234567890"
+
+    // Errors: negative n, width too small, width > 8192
+    assert eval_expect_err("(program 1.1.0 [(builtin integerToByteString) (con bool True) (con integer 0) (con integer -1)])", .V3)
+        == .IntegerToByteStringError
+    assert eval_expect_err("(program 1.1.0 [(builtin integerToByteString) (con bool True) (con integer 1) (con integer 256)])", .V3)
+        == .IntegerToByteStringError
+    assert eval_expect_err("(program 1.1.0 [(builtin integerToByteString) (con bool True) (con integer 8193) (con integer 0)])", .V3)
+        == .IntegerToByteStringError
+}
+
+test "batch 4 and 6 bls12-381 pairing, hashToGroup, and multiScalarMul" {
+    // Full pairing bilinearity & group ops in UPLC:
+    // e(7*G1, 13*G2) == e(91*G1, G2) and e(3*G1, G2) * e(4*G1, G2) == e(7*G1, G2)
+    let bls_pairing = """
+    (program 1.1.0
+      [(lam g1
+        [(lam g2
+          [(builtin bls12_381_finalVerify)
+            [(builtin bls12_381_mulMlResult)
+              [(builtin bls12_381_millerLoop) [(builtin bls12_381_G1_scalarMul) (con integer 3) g1] g2]
+              [(builtin bls12_381_millerLoop) [(builtin bls12_381_G1_scalarMul) (con integer 4) g1] g2]]
+            [(builtin bls12_381_millerLoop)
+              [(builtin bls12_381_G1_add)
+                [(builtin bls12_381_G1_scalarMul) (con integer 10) g1]
+                [(builtin bls12_381_G1_neg) [(builtin bls12_381_G1_scalarMul) (con integer 3) g1]]]
+              g2]])
+         [(builtin bls12_381_G2_uncompress)
+           (con bytestring #93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8)]])
+       [(builtin bls12_381_G1_uncompress)
+         (con bytestring #97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb)]])
+    """
+    assert eval_differential(bls_pairing, .V3).0 == "True"
+
+    // G1 & G2 hashToGroup + compress/uncompress roundtrip + G1 multiScalarMul
+    let bls_msm = """
+    (program 1.1.0
+      [(lam p1
+        [(lam p2
+          [(builtin bls12_381_G1_equal)
+            [(builtin bls12_381_G1_multiScalarMul)
+              (con (list integer) [5, -2, 999])
+              [(force (builtin mkCons)) p1
+                [(force (builtin mkCons)) p2 (con (list bls12_381_G1_element) [])]]]
+            [(builtin bls12_381_G1_add)
+              [(builtin bls12_381_G1_scalarMul) (con integer 5) p1]
+              [(builtin bls12_381_G1_scalarMul) (con integer -2) p2]]])
+         [(builtin bls12_381_G1_hashToGroup) (con bytestring #62) (con bytestring #445354)]])
+       [(builtin bls12_381_G1_hashToGroup) (con bytestring #61) (con bytestring #445354)]])
+    """
+    assert eval_differential(bls_msm, .V3).0 == "True"
+
+    // G1 & G2 compress roundtrip, G2 add/neg/scalarMul/equal/hashToGroup/multiScalarMul
+    let bls_g2_all = """
+    (program 1.1.0
+      [(lam q1
+        [(lam q2
+          [(builtin bls12_381_G2_equal)
+            [(builtin bls12_381_G2_multiScalarMul)
+              (con (list integer) [3, -1])
+              [(force (builtin mkCons)) q1
+                [(force (builtin mkCons)) q2 (con (list bls12_381_G2_element) [])]]]
+            [(builtin bls12_381_G2_add)
+              [(builtin bls12_381_G2_scalarMul) (con integer 3)
+                [(builtin bls12_381_G2_uncompress) [(builtin bls12_381_G2_compress) q1]]]
+              [(builtin bls12_381_G2_neg) q2]]])
+         [(builtin bls12_381_G2_hashToGroup) (con bytestring #62) (con bytestring #445354)]])
+       [(builtin bls12_381_G2_hashToGroup) (con bytestring #61) (con bytestring #445354)]])
+    """
+    assert eval_differential(bls_g2_all, .V3).0 == "True"
+
+    // G1 compress roundtrip on generator
+    let bls_g1_comp = """
+    (program 1.1.0
+      [(builtin bls12_381_G1_compress)
+        [(builtin bls12_381_G1_uncompress)
+          (con bytestring #97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb)]])
+    """
+    assert eval_differential(bls_g1_comp, .V3).0
+        == "#97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+
+    // Invalid compressed point -> BlsError; DST > 255 bytes -> BlsError
+    assert eval_expect_err(
+        "(program 1.1.0 [(builtin bls12_381_G1_uncompress) (con bytestring #010203)])",
+        .V3,
+    ) == .BlsError
+    assert eval_expect_err(
+        "(program 1.1.0 [(builtin bls12_381_G1_hashToGroup) (con bytestring #01) [(builtin replicateByte) (con integer 256) (con integer 65)]])",
+        .V3,
+    ) == .BlsError
+}
+
+test "batch 5 bitwise operations and ripemd-160" {
+    // and / or / xor with pad=False (truncate right) and pad=True (extend right)
+    assert eval_differential("(program 1.1.0 [(builtin andByteString) (con bool False) (con bytestring #aa) (con bytestring #ff55)])", .V3).0 == "#aa"
+    assert eval_differential("(program 1.1.0 [(builtin andByteString) (con bool True) (con bytestring #aa) (con bytestring #ff55)])", .V3).0 == "#aa55"
+    assert eval_differential("(program 1.1.0 [(builtin orByteString) (con bool False) (con bytestring #0f) (con bytestring #f055)])", .V3).0 == "#ff"
+    assert eval_differential("(program 1.1.0 [(builtin orByteString) (con bool True) (con bytestring #0f) (con bytestring #f055)])", .V3).0 == "#ff55"
+    assert eval_differential("(program 1.1.0 [(builtin xorByteString) (con bool True) (con bytestring #aa) (con bytestring #ff55)])", .V3).0 == "#5555"
+
+    assert eval_differential("(program 1.1.0 [(builtin complementByteString) (con bytestring #00ff55)])", .V3).0 == "#ff00aa"
+
+    // readBit (bit 0 = LSB of rightmost byte, bit 15 = MSB of leftmost byte of 2-byte bs)
+    assert eval_differential("(program 1.1.0 [(builtin readBit) (con bytestring #8001) (con integer 0)])", .V3).0 == "True"
+    assert eval_differential("(program 1.1.0 [(builtin readBit) (con bytestring #8001) (con integer 1)])", .V3).0 == "False"
+    assert eval_differential("(program 1.1.0 [(builtin readBit) (con bytestring #8001) (con integer 15)])", .V3).0 == "True"
+    assert eval_expect_err("(program 1.1.0 [(builtin readBit) (con bytestring #8001) (con integer 16)])", .V3) == .BitIndexOutOfBounds
+    assert eval_expect_err("(program 1.1.0 [(builtin readBit) (con bytestring #8001) (con integer -1)])", .V3) == .BitIndexOutOfBounds
+
+    // writeBits
+    assert eval_differential("(program 1.1.0 [(builtin writeBits) (con bytestring #0000) (con (list integer) [0, 8, 15, 0]) (con bool True)])", .V3).0 == "#8101"
+    assert eval_differential("(program 1.1.0 [(builtin writeBits) (con bytestring #ffff) (con (list integer) [0, 15]) (con bool False)])", .V3).0 == "#7ffe"
+    assert eval_expect_err("(program 1.1.0 [(builtin writeBits) (con bytestring #00) (con (list integer) [8]) (con bool True)])", .V3) == .BitIndexOutOfBounds
+
+    // replicateByte
+    assert eval_differential("(program 1.1.0 [(builtin replicateByte) (con integer 4) (con integer 171)])", .V3).0 == "#abababab"
+    assert eval_differential("(program 1.1.0 [(builtin replicateByte) (con integer 0) (con integer 0)])", .V3).0 == "#"
+    assert eval_expect_err("(program 1.1.0 [(builtin replicateByte) (con integer 8193) (con integer 0)])", .V3) == .InvalidByteValue
+
+    // shiftByteString (left +, right -, overshift)
+    assert eval_differential("(program 1.1.0 [(builtin shiftByteString) (con bytestring #0081) (con integer 1)])", .V3).0 == "#0102"
+    assert eval_differential("(program 1.1.0 [(builtin shiftByteString) (con bytestring #0102) (con integer -1)])", .V3).0 == "#0081"
+    assert eval_differential("(program 1.1.0 [(builtin shiftByteString) (con bytestring #ff) (con integer 8)])", .V3).0 == "#00"
+    assert eval_differential("(program 1.1.0 [(builtin shiftByteString) (con bytestring #ff) (con integer -8)])", .V3).0 == "#00"
+
+    // rotateByteString (positive, negative, wrap-around)
+    assert eval_differential("(program 1.1.0 [(builtin rotateByteString) (con bytestring #8000) (con integer 1)])", .V3).0 == "#0001"
+    assert eval_differential("(program 1.1.0 [(builtin rotateByteString) (con bytestring #0001) (con integer -1)])", .V3).0 == "#8000"
+    assert eval_differential("(program 1.1.0 [(builtin rotateByteString) (con bytestring #1234) (con integer 24)])", .V3).0 == "#3412"
+
+    // countSetBits & findFirstSetBit
+    assert eval_differential("(program 1.1.0 [(builtin countSetBits) (con bytestring #ff0f01)])", .V3).0 == "13"
+    assert eval_differential("(program 1.1.0 [(builtin findFirstSetBit) (con bytestring #0200)])", .V3).0 == "9"
+    assert eval_differential("(program 1.1.0 [(builtin findFirstSetBit) (con bytestring #0000)])", .V3).0 == "-1"
+    assert eval_differential("(program 1.1.0 [(builtin findFirstSetBit) (con bytestring #)])", .V3).0 == "-1"
+
+    // ripemd_160
+    assert eval_differential("(program 1.1.0 [(builtin ripemd_160) (con bytestring #)])", .V3).0
+        == "#9c1185a5c5e9fc54612808977ee8f548b2258d31"
+    assert eval_differential("(program 1.1.0 [(builtin ripemd_160) (con bytestring #616263)])", .V3).0
+        == "#8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+}
+
+test "batch 6 and 7 expModInteger, dropList, arrays, and values" {
+    // expModInteger
+    assert eval_differential("(program 1.1.0 [(builtin expModInteger) (con integer 2) (con integer 10) (con integer 1000)])", .V3).0 == "24"
+    assert eval_differential("(program 1.1.0 [(builtin expModInteger) (con integer 0) (con integer 0) (con integer 5)])", .V3).0 == "1"
+    assert eval_differential("(program 1.1.0 [(builtin expModInteger) (con integer 5) (con integer -3) (con integer 1)])", .V3).0 == "0"
+    // Negative exponent modular inverse: 3^(-1) mod 7 = 5, 3^(-2) mod 7 = 4
+    assert eval_differential("(program 1.1.0 [(builtin expModInteger) (con integer 3) (con integer -1) (con integer 7)])", .V3).0 == "5"
+    assert eval_differential("(program 1.1.0 [(builtin expModInteger) (con integer 3) (con integer -2) (con integer 7)])", .V3).0 == "4"
+    assert eval_expect_err("(program 1.1.0 [(builtin expModInteger) (con integer 2) (con integer -1) (con integer 4)])", .V3) == .ExpModNotInvertible
+    assert eval_expect_err("(program 1.1.0 [(builtin expModInteger) (con integer 2) (con integer 3) (con integer 0)])", .V3) == .InvalidModulus
+
+    // dropList
+    assert eval_differential("(program 1.1.0 [(force (builtin dropList)) (con integer 2) (con (list integer) [10, 20, 30, 40])])", .V3).0 == "[30, 40]"
+    assert eval_differential("(program 1.1.0 [(force (builtin dropList)) (con integer -5) (con (list integer) [10, 20])])", .V3).0 == "[10, 20]"
+    assert eval_differential("(program 1.1.0 [(force (builtin dropList)) (con integer 10) (con (list integer) [10, 20])])", .V3).0 == "[]"
+
+    // listToArray, lengthOfArray, indexArray, multiIndexArray
+    let arr_prog = """
+    (program 1.1.0
+      [(lam a
+        [(builtin addInteger)
+          [(force (builtin lengthOfArray)) a]
+          [(force (builtin indexArray)) a (con integer 2)]])
+       [(force (builtin listToArray)) (con (list integer) [10, 20, 39])]])
+    """
+    assert eval_differential(arr_prog, .V3).0 == "42"
+    assert eval_expect_err(
+        "(program 1.1.0 [(force (builtin indexArray)) (con (array integer) [1, 2]) (con integer 2)])",
+        .V3,
+    ) == .ArrayIndexOutOfBounds
+
+    // Batch 7 multiIndexArray (duplicates + reordering + empty)
+    assert eval_differential(
+        "(program 1.1.0 [(force (builtin multiIndexArray)) (con (array integer) [10, 20, 30]) (con (list integer) [2, 0, 2])])",
+        .V3,
+    ).0 == "[30, 10, 30]"
+    assert eval_differential(
+        "(program 1.1.0 [(force (builtin multiIndexArray)) (con (array integer) []) (con (list integer) [])])",
+        .V3,
+    ).0 == "[]"
+
+    // Flat binary roundtrip for Array and Value constants
+    provide { PureCrypto } {
+        let src = "(program 1.1.0 (con (array integer) [10, 20, 30]))"
+        let a1 = VmArena.new()
+        let ast = parse_program(src, mut a1)?
+        let flat = flat_encode(ast, mut a1)?
+        let a2 = VmArena.new()
+        let res = eval_flat(flat.view_of(), mut a2, ExBudget.default_tx())?
+        assert format_val(a2, res.value) == "[10, 20, 30]"
+    }
+
+    // Batch 6 & 7 Value operations: insertCoin, lookupCoin, unionValue, valueContains, scaleValue,
+    // valueData, unValueData, policies, assetCount, keepPolicies, dropPolicies
+    let val_prog = """
+    (program 1.1.0
+      [(lam v1
+        [(lam v2
+          [(lam u
+            [(builtin addInteger)
+              [(builtin lookupCoin) (con bytestring #aa) (con bytestring #01) u]
+              [(builtin addInteger)
+                [(builtin assetCount) u]
+                [(builtin lookupCoin) (con bytestring #bb) (con bytestring #02)
+                  [(builtin scaleValue) (con integer 3)
+                    [(builtin dropPolicies) (con (list bytestring) [#aa]) u]]]]])
+           [(builtin unionValue) v1 v2]])
+         [(builtin insertCoin) (con bytestring #bb) (con bytestring #02) (con integer 10)
+           [(builtin insertCoin) (con bytestring #aa) (con bytestring #01) (con integer 5) (con value [])]]])
+       [(builtin insertCoin) (con bytestring #aa) (con bytestring #01) (con integer 5) (con value [])]])
+    """
+    // u has (#aa, #01) -> 10, (#bb, #02) -> 10; assetCount = 2; drop #aa then scale *3 -> 30; total = 10 + 2 + 30 = 42!
+    assert eval_differential(val_prog, .V3).0 == "42"
+
+    // valueData <-> unValueData roundtrip + policies + keepPolicies + valueContains
+    let val_data_rt = """
+    (program 1.1.0
+      [(lam v
+        [(lam v_rt
+          [(builtin valueContains) v_rt
+            [(builtin keepPolicies) [(builtin policies) v] v]])
+         [(builtin unValueData) [(builtin valueData) v]]])
+       (con value [(#aa, [(#01, 100)]), (#bb, [(#02, 50)])])])
+    """
+    assert eval_differential(val_data_rt, .V3).0 == "True"
+
+    // valueContains errors if either value has negative quantity
+    assert eval_expect_err(
+        "(program 1.1.0 [(builtin valueContains) (con value [(#aa, [(#01, -1)])]) (con value [])])",
+        .V3,
+    ) == .ValueError
+
+    // Flat binary roundtrip for Value constant
+    provide { PureCrypto } {
+        let src = "(program 1.1.0 [(builtin lookupCoin) (con bytestring #aa) (con bytestring #01) (con value [(#aa, [(#01, 777)])])])"
+        let a1 = VmArena.new()
+        let ast = parse_program(src, mut a1)?
+        let flat = flat_encode(ast, mut a1)?
+        let a2 = VmArena.new()
+        let res = eval_flat(flat.view_of(), mut a2, ExBudget.default_tx())?
+        assert format_val(a2, res.value) == "777"
+    }
+}
+
+test "casing on built-in constants (table 4.8) and version gating" {
+    // unit: maxBranch = 1
+    assert eval_differential("(program 1.1.0 (case (con unit ()) (con integer 42)))", .V3).0 == "42"
+    assert eval_expect_err("(program 1.1.0 (case (con unit ()) (con integer 1) (con integer 2)))", .V3) == .CaseInvalidBranchCount
+
+    // bool: False -> 0, True -> 1, maxBranch = 2
+    assert eval_differential("(program 1.1.0 (case (con bool False) (con integer 10) (con integer 20)))", .V3).0 == "10"
+    assert eval_differential("(program 1.1.0 (case (con bool True) (con integer 10) (con integer 20)))", .V3).0 == "20"
+    assert eval_differential("(program 1.1.0 (case (con bool False) (con integer 99)))", .V3).0 == "99"
+    assert eval_expect_err("(program 1.1.0 (case (con bool True) (con integer 99)))", .V3) == .CaseBranchOutOfBounds(1u64)
+    assert eval_expect_err("(program 1.1.0 (case (con bool False) (con integer 1) (con integer 2) (con integer 3)))", .V3) == .CaseInvalidBranchCount
+
+    // integer: k >= 0 -> branch k, maxBranch = inf
+    assert eval_differential("(program 1.1.0 (case (con integer 2) (con integer 10) (con integer 20) (con integer 42)))", .V3).0 == "42"
+    assert eval_expect_err("(program 1.1.0 (case (con integer -1) (con integer 10)))", .V3) == .CaseBranchOutOfBounds(0u64)
+    assert eval_expect_err("(program 1.1.0 (case (con integer 3) (con integer 10) (con integer 20)))", .V3) == .CaseBranchOutOfBounds(3u64)
+
+    // list: cons -> branch 0 applied to (head, tail); nil -> branch 1; maxBranch = 2
+    let case_list_cons = """
+    (program 1.1.0
+      (case (con (list integer) [10, 32])
+        (lam h (lam t [(builtin addInteger) h [(force (builtin headList)) t]]))
+        (con integer 0)))
+    """
+    assert eval_differential(case_list_cons, .V3).0 == "42"
+    assert eval_differential("(program 1.1.0 (case (con (list integer) []) (lam h (lam t h)) (con integer 77)))", .V3).0 == "77"
+    assert eval_expect_err("(program 1.1.0 (case (con (list integer) []) (lam h (lam t h)) (con integer 1) (con integer 2)))", .V3) == .CaseInvalidBranchCount
+
+    // pair: (a, b) -> branch 0 applied to (a, b); maxBranch = 1
+    let case_pair = """
+    (program 1.1.0
+      (case (con (pair integer integer) (19, 23))
+        (lam a (lam b [(builtin addInteger) a b]))))
+    """
+    assert eval_differential(case_pair, .V3).0 == "42"
+    assert eval_expect_err("(program 1.1.0 (case (con (pair integer integer) (1, 2)) (lam a (lam b a)) (con integer 0)))", .V3) == .CaseInvalidBranchCount
+
+    // data: UPLC >= 1.2.0 only! Constr k l -> branch k applied to l: list(data)
+    let case_data_ok = """
+    (program 1.2.0
+      (case (con data (Constr 1 [I 12, I 30]))
+        (lam xs (con integer 0))
+        (lam xs [(builtin addInteger)
+          [(builtin unIData) [(force (builtin headList)) xs]]
+          [(builtin unIData) [(force (builtin headList)) [(force (builtin tailList)) xs]]]])))
+    """
+    assert eval_differential(case_data_ok, .V4).0 == "42"
+    // Non-Constr data in 1.2.0 fails with CaseOnNonConstr
+    assert eval_expect_err("(program 1.2.0 (case (con data (I 0)) (lam xs (con integer 1))))", .V4) == .CaseOnNonConstr
+    // Casing on Data in UPLC 1.1.0 is rejected!
+    assert eval_expect_err("(program 1.1.0 (case (con data (Constr 0 [])) (lam xs (con integer 1))))", .V3) == .CaseOnNonConstr
 }
 
 @budget(max_heap_allocs: 0)

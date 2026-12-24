@@ -38,6 +38,14 @@ pub const VAL_DELAY: u8 = 10u8
 pub const VAL_CONSTR: u8 = 11u8
 pub const VAL_BUILTIN0: u8 = 12u8
 pub const VAL_BUILTIN_PARTIAL: u8 = 13u8
+pub const VAL_ARRAY: u8 = 14u8
+pub const VAL_EXT: u8 = 15u8
+
+/// Sub-tags in upper 28 bits of `VAL_EXT` (keeps `Val` strictly 64 bits across all Plutus types!).
+pub const EXT_VALUE: u32 = 0u32
+pub const EXT_BLS_G1: u32 = 1u32
+pub const EXT_BLS_G2: u32 = 2u32
+pub const EXT_BLS_ML: u32 = 3u32
 
 /// Inclusive bounds for inline 60-bit signed integers: [-2^59, 2^59 - 1].
 pub const SMALL_INT_MIN: i64 = -576_460_752_303_423_488i64
@@ -118,6 +126,31 @@ pub fn Val.from_pair(idx: u32) -> Val {
 }
 
 @inline
+pub fn Val.from_array(idx: u32) -> Val {
+    Val { bits: (idx.to_u64() << 4u64) | VAL_ARRAY.to_u64() }
+}
+
+@inline
+pub fn Val.from_value(idx: u32) -> Val {
+    Val { bits: (EXT_VALUE.to_u64() << 36u64) | (idx.to_u64() << 4u64) | VAL_EXT.to_u64() }
+}
+
+@inline
+pub fn Val.from_bls_g1(idx: u32) -> Val {
+    Val { bits: (EXT_BLS_G1.to_u64() << 36u64) | (idx.to_u64() << 4u64) | VAL_EXT.to_u64() }
+}
+
+@inline
+pub fn Val.from_bls_g2(idx: u32) -> Val {
+    Val { bits: (EXT_BLS_G2.to_u64() << 36u64) | (idx.to_u64() << 4u64) | VAL_EXT.to_u64() }
+}
+
+@inline
+pub fn Val.from_bls_ml(idx: u32) -> Val {
+    Val { bits: (EXT_BLS_ML.to_u64() << 36u64) | (idx.to_u64() << 4u64) | VAL_EXT.to_u64() }
+}
+
+@inline
 pub fn Val.from_lam(body_pc: u32, env_id: u32) -> Val {
     Val { bits: (env_id.to_u64() << 36u64) | (body_pc.to_u64() << 4u64) | VAL_LAM.to_u64() }
 }
@@ -152,7 +185,7 @@ pub fn Val.handle(v: Val) -> u32 {
     ((v.bits >> 4u64) & 0xFFFF_FFFFu64).to_u32()
 }
 
-/// Extract the 28-bit upper field (slice length or env_id) in bits 36..64.
+/// Extract the 28-bit upper field (slice length, env_id, or EXT sub-tag) in bits 36..64.
 @inline
 pub fn Val.hi28(v: Val) -> u32 {
     (v.bits >> 36u64).to_u32()
@@ -177,6 +210,11 @@ pub fn Val.builtin0_args(v: Val) -> u8 {
 pub fn Val.is_int(v: Val) -> bool {
     let t = v.tag()
     t == VAL_SMALL_INT || t == VAL_BIG_INT
+}
+
+@inline
+pub fn Val.is_ext(v: Val, sub: u32) -> bool {
+    v.tag() == VAL_EXT && v.hi28() == sub
 }
 
 test "val packed 64-bit roundtrips" {
