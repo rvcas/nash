@@ -1,5 +1,56 @@
 namespace nash
 
+/// Nash programming language compiler & UPLC 1.2 VM toolchain.
+@derive(cli.Command)
+@cli.Command(name: "nash", version: "0.1.0")
+pub enum NashCli {
+    /// Typecheck and effect-check a .nash file or project directory.
+    Check {
+        /// Path to a .nash file or project directory containing nash.json.
+        @cli.Command(positional: true)
+        path: str,
+        /// Emit release UPLC (strip dev traces) when computing semantic hashes.
+        release: bool,
+        /// Print alpha-normalized semantic BLAKE2b-256 and Flat BLAKE2b-224 hashes.
+        semantic_hash: bool,
+        /// Disable the Slotted E-Graph optimizer.
+        no_opt: bool,
+        /// Override optimization profile from nash.json.
+        @cli.Command(short: "O")
+        optimize: Option<OptimizeProfile>,
+    },
+    /// Compile all `script` declarations to UPLC 1.2 Flat binaries.
+    Build {
+        /// Path to a .nash file or project directory containing nash.json.
+        @cli.Command(positional: true)
+        path: str,
+        /// Strip automatic dev traces for production on-chain output.
+        release: bool,
+        /// Disable the Slotted E-Graph optimizer.
+        no_opt: bool,
+        /// Bypass the on-disk .nash/store.db SQLite cache.
+        no_cache: bool,
+        /// Cost-model extraction profile.
+        @cli.Command(short: "O")
+        optimize: Option<OptimizeProfile>,
+    },
+    /// Compile and execute all `test` blocks on the embedded Plutus V4 UPLC VM.
+    Test {
+        /// Path to a .nash file or project directory containing nash.json.
+        @cli.Command(positional: true)
+        path: str,
+        /// Run tests in release mode (traces stripped).
+        release: bool,
+        /// Disable the Slotted E-Graph optimizer.
+        no_opt: bool,
+        /// Bypass the on-disk .nash/store.db SQLite cache.
+        no_cache: bool,
+        /// Cost-model extraction profile.
+        @cli.Command(short: "O")
+        optimize: Option<OptimizeProfile>,
+    },
+}
+
 priv fn println(msg: str) needs { std.sys.Stdio } {
     let line = std.bytes.of_str("${msg}\n")
     let _ = std.sys.Stdio.write_out(line) catch {
@@ -7,6 +58,23 @@ priv fn println(msg: str) needs { std.sys.Stdio } {
             std.sys.Stdio.eprintln("nash: stdout write error")
         }
     }
+}
+
+priv fn make_opts(release: bool, no_opt: bool, profile_opt: Option<OptimizeProfile>, default_profile: OptimizeProfile) -> CodegenOpts {
+    let opts = if release && no_opt {
+        CodegenOpts.release_unoptimized()
+    } else if release {
+        CodegenOpts.release_balanced()
+    } else {
+        let d = CodegenOpts.dev()
+        if no_opt { d.enable_egraph = false }
+        d
+    }
+    opts.profile = match profile_opt {
+        .Some(p) => p
+        .None => default_profile
+    }
+    opts
 }
 
 /// Load a project directory containing `nash.json` + `<src>/*.nash` modules.
@@ -61,6 +129,13 @@ priv fn open_project_store(dir: str, in_memory: bool) -> ContentStore needs { st
     ContentStore.open(db_path)?
 }
 
+priv fn read_single_file(path: str) -> str needs { std.sys.Fs } fails { CompileError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${path}"))
+        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${path}"))
+    }
+}
+
 priv fn print_build_artifacts(arts: [CompiledArtifact]) needs { std.sys.Stdio } {
     for k in 0..arts.len() {
         let st = arts[k].opt_stats
@@ -72,7 +147,7 @@ priv fn print_build_artifacts(arts: [CompiledArtifact]) needs { std.sys.Stdio } 
     }
 }
 
-priv fn print_test_results(results: [TestRunResult]) needs { std.sys.Stdio } {
+priv fn print_test_results(results: [TestRunResult]) -> u8 needs { std.sys.Stdio } {
     let passed: u64 = 0u64
     for k in 0..results.len() {
         let r = results[k]
@@ -87,196 +162,87 @@ priv fn print_test_results(results: [TestRunResult]) needs { std.sys.Stdio } {
         }
     }
     println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+    if passed == results.len() { 0u8 } else { 1u8 }
 }
 
-/// CLI entry point:
-/// - `nash check <file.nash | project_dir> [--semantic-hash]`
-/// - `nash build <file.nash | project_dir> [--release] [--no-opt] [--optimize balanced|budget|size]`
-/// - `nash test <file.nash | project_dir> [--release] [--no-opt]`
-pub fn main() needs { std.sys.Host } {
-    let argv = std.os.args()
-    if argv.len() < 2u64 {
-        println("usage: nash <check|build|test> <file.nash|dir> [--release] [--no-opt] [--semantic-hash] [--optimize balanced|budget|size]")
-        return
-    }
-    let cmd = argv[0].clone()
-    let path = argv[1].clone()
-    let release = false
-    let no_opt = false
-    let no_cache = false
-    let show_sem_hash = false
-    let profile_override = ""
-    let i: u64 = 2u64
-    while i < argv.len() {
-        if argv[i] == "--release" {
-            release = true
-        } else if argv[i] == "--no-opt" {
-            no_opt = true
-        } else if argv[i] == "--no-cache" {
-            no_cache = true
-        } else if argv[i] == "--semantic-hash" {
-            show_sem_hash = true
-        } else if argv[i] == "--optimize" && i + 1u64 < argv.len() {
-            profile_override = argv[i + 1u64].clone()
-            i += 1u64
-        }
-        i += 1u64
-    }
-
-    let is_single_file = path.ends_with(".nash")
-    let opts = if release && no_opt {
-        CodegenOpts.release_unoptimized()
-    } else if release {
-        CodegenOpts.release_balanced()
+priv fn report_err(d: Diag) -> u8 needs { std.sys.Stdio } {
+    if d.span.line > 1u32 || d.span.col > 1u32 {
+        println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
     } else {
-        let d = CodegenOpts.dev()
-        if no_opt { d.enable_egraph = false }
-        d
+        println("error: ${d.msg}")
     }
+    1u8
+}
 
-    if is_single_file {
-        let src = std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { .. } => {
-                println("error: failed to read ${path}")
-                return
-            }
-            std.Malformed { .. } => {
-                println("error: invalid UTF-8 in ${path}")
-                return
-            }
-        }
-        if profile_override != "" {
-            opts.profile = parse_optimize_profile(profile_override) catch {
-                CompileError.Error(d) => {
-                    println("error: ${d.msg}")
-                    return
-                }
-            }
-        }
-        if cmd == "check" {
-            if show_sem_hash {
-                let arts = compile_source_scripts(src, opts) catch {
-                    CompileError.Error(d) => {
-                        println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-                        return
+priv fn run_cli(cmd: NashCli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match cmd {
+        .Check { path, release, semantic_hash, no_opt, optimize } => {
+            if path.ends_with(".nash") {
+                let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
+                let opts = make_opts(release, no_opt, optimize, .Balanced)
+                if semantic_hash {
+                    let arts = compile_source_scripts(src, opts) catch { CompileError.Error(d) => return report_err(d) }
+                    for k in 0..arts.len() {
+                        println("script ${arts[k].name}: semantic=${arts[k].semantic_hash} flat_blake2b224=${arts[k].flat_hash}")
                     }
+                    return 0u8
                 }
+                let _ = check_source(src) catch { CompileError.Error(d) => return report_err(d) }
+                println("ok: ${path}")
+                return 0u8
+            }
+            let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
+            let opts = make_opts(release, no_opt, optimize, cfg.optimize)
+            if semantic_hash {
+                let arts = compile_sources_scripts(units, opts) catch { CompileError.Error(d) => return report_err(d) }
                 for k in 0..arts.len() {
                     println("script ${arts[k].name}: semantic=${arts[k].semantic_hash} flat_blake2b224=${arts[k].flat_hash}")
                 }
-                return
+                return 0u8
             }
-            let _ = check_source(src) catch {
-                CompileError.Error(d) => {
-                    println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-                    return
-                }
-            }
+            let _ = check_sources(units) catch { CompileError.Error(d) => return report_err(d) }
             println("ok: ${path}")
-            return
+            0u8
         }
-        if cmd == "build" {
-            let arts = compile_source_scripts(src, opts) catch {
-                CompileError.Error(d) => {
-                    println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-                    return
-                }
+
+        .Build { path, release, no_opt, no_cache, optimize } => {
+            if path.ends_with(".nash") {
+                let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
+                let opts = make_opts(release, no_opt, optimize, .Balanced)
+                let arts = compile_source_scripts(src, opts) catch { CompileError.Error(d) => return report_err(d) }
+                print_build_artifacts(arts)
+                return 0u8
+            }
+            let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
+            let opts = make_opts(release, no_opt, optimize, cfg.optimize)
+            let store = open_project_store(path, no_cache) catch { CompileError.Error(d) => return report_err(d) }
+            defer { store.close() }
+            let arts = compile_sources_scripts_cached(units, opts, mut store) catch { CompileError.Error(d) => return report_err(d) }
+            let _ = store.prune_scripts(256i64) catch {
+                CompileError.Error(d) => println("warning: store prune failed: ${d.msg}")
             }
             print_build_artifacts(arts)
-            return
+            0u8
         }
-        if cmd == "test" {
-            let results = run_source_tests(src, opts) catch {
-                CompileError.Error(d) => {
-                    println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-                    return
-                }
+
+        .Test { path, release, no_opt, no_cache, optimize } => {
+            if path.ends_with(".nash") {
+                let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
+                let opts = make_opts(release, no_opt, optimize, .Balanced)
+                let results = run_source_tests(src, opts) catch { CompileError.Error(d) => return report_err(d) }
+                return print_test_results(results)
             }
+            let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
+            let opts = make_opts(release, no_opt, optimize, cfg.optimize)
+            let store = open_project_store(path, no_cache) catch { CompileError.Error(d) => return report_err(d) }
+            defer { store.close() }
+            let results = run_sources_tests_cached(units, opts, mut store) catch { CompileError.Error(d) => return report_err(d) }
             print_test_results(results)
-            return
         }
-        println("unknown command '${cmd}'; expected check, build, or test")
-        return
     }
+}
 
-    // Project directory mode (`nash.json` + `.nash/store.db` bsqlite content-addressed cache!)
-    let (cfg, units) = load_project_dir(path) catch {
-        CompileError.Error(d) => {
-            println("error: ${d.msg}")
-            return
-        }
-    }
-    opts.profile = cfg.optimize
-    if profile_override != "" {
-        opts.profile = parse_optimize_profile(profile_override) catch {
-            CompileError.Error(d) => {
-                println("error: ${d.msg}")
-                return
-            }
-        }
-    }
-
-    if cmd == "check" {
-        if show_sem_hash {
-            let arts = compile_sources_scripts(units, opts) catch {
-                CompileError.Error(d) => {
-                    println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-                    return
-                }
-            }
-            for k in 0..arts.len() {
-                println("script ${arts[k].name}: semantic=${arts[k].semantic_hash} flat_blake2b224=${arts[k].flat_hash}")
-            }
-            return
-        }
-        let _ = check_sources(units) catch {
-            CompileError.Error(d) => {
-                println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-                return
-            }
-        }
-        println("ok: ${path}")
-        return
-    }
-
-    if cmd == "build" {
-        let store = open_project_store(path, no_cache) catch {
-            CompileError.Error(d) => {
-                println("error: ${d.msg}")
-                return
-            }
-        }
-        let arts = compile_sources_scripts_cached(units, opts, mut store) catch {
-            CompileError.Error(d) => {
-                store.close()
-                println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-                return
-            }
-        }
-        let _ = store.prune_scripts(256i64) catch { CompileError.Error(d) => println("warning: store prune failed: ${d.msg}") }
-        store.close()
-        print_build_artifacts(arts)
-        return
-    }
-
-    if cmd == "test" {
-        let store = open_project_store(path, no_cache) catch {
-            CompileError.Error(d) => {
-                println("error: ${d.msg}")
-                return
-            }
-        }
-        let results = run_sources_tests_cached(units, opts, mut store) catch {
-            CompileError.Error(d) => {
-                store.close()
-                println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-                return
-            }
-        }
-        store.close()
-        print_test_results(results)
-        return
-    }
-
-    println("unknown command '${cmd}'; expected check, build, or test")
+/// CLI entry point powered by Blood's built-in `@derive(cli.Command)` + `cli.run`.
+pub fn main() -> u8 needs { std.sys.Host } {
+    cli.run<NashCli>(|cmd| run_cli(cmd))
 }

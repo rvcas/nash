@@ -1,7 +1,7 @@
 namespace nash
 
 /// Cost-model extraction profile for the optimizer.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, cli.Value)
 pub enum OptimizeProfile {
     Balanced,
     Budget,
