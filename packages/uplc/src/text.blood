@@ -171,6 +171,94 @@ priv fn tp_read_hex_bytes(mut p: TextParser, src: [u8]) -> Vec<u8> fails { Parse
     out
 }
 
+priv fn tp_read_0x_hex_bytes(mut p: TextParser, src: [u8]) -> Vec<u8> fails { ParseError } {
+    tp_expect(mut p, src, 48u8)? // '0'
+    if p.pos >= src.len() || (src[p.pos] != 120u8 && src[p.pos] != 88u8) {
+        fail .ExpectedToken("0x hex prefix", p.pos)
+    }
+    p.pos += 1
+    let out = Vec.with_capacity<u8>(96)
+    while p.pos < src.len() {
+        let .Some(hi) = hex_val(src[p.pos]) else { break }
+        if p.pos + 1 >= src.len() {
+            fail .InvalidHex(p.pos)
+        }
+        let .Some(lo) = hex_val(src[p.pos + 1]) else {
+            fail .InvalidHex(p.pos + 1)
+        }
+        out.push((hi << 4u8) | lo)
+        p.pos += 2
+    }
+    out
+}
+
+priv fn push_utf8_scalar(mut out: Vec<u8>, cp: u32, pos: u64) fails { ParseError } {
+    if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail .InvalidEscape(pos)
+    }
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn match_ascii_esc(src: [u8], pos: u64, lit_s: str) -> bool {
+    let lit: [u8] = lit_s
+    if pos + lit.len() > src.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if src[pos + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tp_try_ascii_ctrl_escape(mut p: TextParser, src: [u8]) -> Option<u8> {
+    let start = p.pos
+    // 3-char ASCII control names first (so SOH/SO, NUL, DEL, etc. match greedily)
+    let names3: [(str, u8); 20] = [
+        ("NUL", 0u8), ("SOH", 1u8), ("STX", 2u8), ("ETX", 3u8),
+        ("EOT", 4u8), ("ENQ", 5u8), ("ACK", 6u8), ("BEL", 7u8),
+        ("DLE", 16u8), ("DC1", 17u8), ("DC2", 18u8), ("DC3", 19u8),
+        ("DC4", 20u8), ("NAK", 21u8), ("SYN", 22u8), ("ETB", 23u8),
+        ("CAN", 24u8), ("SUB", 26u8), ("ESC", 27u8), ("DEL", 127u8),
+    ]
+    for i in 0..20 {
+        let (lit, code) = names3[i]
+        if match_ascii_esc(src, start, lit) {
+            p.pos = start + 3u64
+            return .Some(code)
+        }
+    }
+    let names2: [(str, u8); 14] = [
+        ("BS", 8u8), ("HT", 9u8), ("LF", 10u8), ("VT", 11u8),
+        ("FF", 12u8), ("CR", 13u8), ("SO", 14u8), ("SI", 15u8),
+        ("EM", 25u8), ("FS", 28u8), ("GS", 29u8), ("RS", 30u8),
+        ("US", 31u8), ("SP", 32u8),
+    ]
+    for i in 0..14 {
+        let (lit, code) = names2[i]
+        if match_ascii_esc(src, start, lit) {
+            p.pos = start + 2u64
+            return .Some(code)
+        }
+    }
+    .None
+}
+
 priv fn tp_read_string(mut p: TextParser, src: [u8]) -> Vec<u8> fails { ParseError } {
     tp_expect(mut p, src, 34u8)? // '"'
     let out = Vec.with_capacity<u8>(32)
@@ -181,21 +269,109 @@ priv fn tp_read_string(mut p: TextParser, src: [u8]) -> Vec<u8> fails { ParseErr
             return out
         }
         if c == 92u8 {
-            // Escape sequence
+            // Haskell-2010 / UPLC escape sequence
             if p.pos >= src.len() {
                 fail .UnexpectedEof
             }
+            let esc_pos = p.pos
             let e = src[p.pos]
+            // String gap: \ <whitespace>+ \
+            if e == 32u8 || e == 9u8 || e == 10u8 || e == 13u8 || e == 11u8 || e == 12u8 {
+                while p.pos < src.len() {
+                    let w = src[p.pos]
+                    if w == 32u8 || w == 9u8 || w == 10u8 || w == 13u8 || w == 11u8 || w == 12u8 {
+                        p.pos += 1
+                    } else {
+                        break
+                    }
+                }
+                if p.pos >= src.len() || src[p.pos] != 92u8 {
+                    fail .InvalidEscape(esc_pos)
+                }
+                p.pos += 1
+                continue
+            }
+            // Numeric decimal escape: \<digits>
+            if e >= 48u8 && e <= 57u8 {
+                let acc = 0u64
+                while p.pos < src.len() && src[p.pos] >= 48u8 && src[p.pos] <= 57u8 {
+                    acc = acc * 10u64 + (src[p.pos] - 48u8).to_u64()
+                    if acc > 0x10FFFFu64 {
+                        fail .InvalidEscape(esc_pos)
+                    }
+                    p.pos += 1
+                }
+                push_utf8_scalar(mut out, acc.to_u32(), esc_pos)?
+                continue
+            }
+            // Control char: \^@ .. \^_
+            if e == 94u8 {
+                p.pos += 1
+                if p.pos >= src.len() {
+                    fail .UnexpectedEof
+                }
+                let cc = src[p.pos]
+                if cc < 64u8 || cc > 95u8 {
+                    fail .InvalidEscape(esc_pos)
+                }
+                p.pos += 1
+                out.push(cc - 64u8)
+                continue
+            }
+            // Named ASCII control escapes (\NUL, \DEL, \SP, ...)
+            if tp_try_ascii_ctrl_escape(mut p, src) is .Some(ctrl) {
+                out.push(ctrl)
+                continue
+            }
             p.pos += 1
             match e {
+                97 => out.push(7u8)   // \a
+                98 => out.push(8u8)   // \b
+                102 => out.push(12u8) // \f
                 110 => out.push(10u8) // \n
                 114 => out.push(13u8) // \r
                 116 => out.push(9u8)  // \t
+                118 => out.push(11u8) // \v
                 92 => out.push(92u8)  // \\
                 34 => out.push(34u8)  // \"
                 39 => out.push(39u8)  // \'
-                48 => out.push(0u8)   // \0
-                _ => fail .InvalidEscape(p.pos - 1)
+                38 => {}              // \& empty escape
+                111 => {
+                    // \o<octal digits>
+                    let acc = 0u64
+                    let count = 0u64
+                    while p.pos < src.len() && src[p.pos] >= 48u8 && src[p.pos] <= 55u8 {
+                        acc = (acc << 3u64) | (src[p.pos] - 48u8).to_u64()
+                        if acc > 0x10FFFFu64 {
+                            fail .InvalidEscape(esc_pos)
+                        }
+                        p.pos += 1
+                        count += 1
+                    }
+                    if count == 0u64 {
+                        fail .InvalidEscape(esc_pos)
+                    }
+                    push_utf8_scalar(mut out, acc.to_u32(), esc_pos)?
+                }
+                120 => {
+                    // \x<hex digits>
+                    let acc = 0u64
+                    let count = 0u64
+                    while p.pos < src.len() {
+                        let .Some(hv) = hex_val(src[p.pos]) else { break }
+                        acc = (acc << 4u64) | hv.to_u64()
+                        if acc > 0x10FFFFu64 {
+                            fail .InvalidEscape(esc_pos)
+                        }
+                        p.pos += 1
+                        count += 1
+                    }
+                    if count == 0u64 {
+                        fail .InvalidEscape(esc_pos)
+                    }
+                    push_utf8_scalar(mut out, acc.to_u32(), esc_pos)?
+                }
+                _ => fail .InvalidEscape(esc_pos)
             }
         } else {
             out.push(c)
@@ -422,15 +598,15 @@ priv fn tp_read_const(mut p: TextParser, src: [u8], ty: u32, mut arena: VmArena)
         }
         8 => {
             // bls12_381_G1_element literal: 0x<96 hex chars> (48 bytes compressed)
-            let bs = tp_read_hex_bytes(mut p, src)?
+            let bs = tp_read_0x_hex_bytes(mut p, src)?
             let .Some(pt) = bls_g1_uncompress(bs.view_of()) else {
                 fail .ExpectedToken("valid compressed BLS12-381 G1 point", p.pos)
             }
             arena.intern_bls_g1(move pt)
         }
         9 => {
-            // bls12_381_G2_element literal: #<192 hex chars> (96 bytes compressed)
-            let bs = tp_read_hex_bytes(mut p, src)?
+            // bls12_381_G2_element literal: 0x<192 hex chars> (96 bytes compressed)
+            let bs = tp_read_0x_hex_bytes(mut p, src)?
             let .Some(pt) = bls_g2_uncompress(bs.view_of()) else {
                 fail .ExpectedToken("valid compressed BLS12-381 G2 point", p.pos)
             }
@@ -460,9 +636,12 @@ priv fn tp_read_const(mut p: TextParser, src: [u8], ty: u32, mut arena: VmArena)
             arena.mk_array_from_vals(elem_ty, items.view_of())
         }
         12 => {
-            // value: [(#cur, [(#tok, qty), ...]), ...]
+            // value: [(#cur, [(#tok, qty), ...]), ...] — strictly canonical in textual UPLC
             tp_expect(mut p, src, 91u8)? // '['
             let entries = Vec.with_capacity<ValueEntry>(8)
+            let has_prev_cur = false
+            let prev_cur_off = 0u32
+            let prev_cur_len = 0u32
             loop {
                 let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
                 if nc == 93u8 {
@@ -475,8 +654,22 @@ priv fn tp_read_const(mut p: TextParser, src: [u8], ty: u32, mut arena: VmArena)
                     fail .ExpectedToken("currency id <= 32 bytes", p.pos)
                 }
                 let cur_v = arena.intern_bytes(cur_bs.view_of())
+                if has_prev_cur {
+                    let prev_s = arena.byte_slab[prev_cur_off.to_u64()..prev_cur_off.to_u64() + prev_cur_len.to_u64()]
+                    let cur_s = arena.byte_slab[cur_v.handle().to_u64()..cur_v.handle().to_u64() + cur_v.hi28().to_u64()]
+                    if cmp_bytes(prev_s, cur_s) >= 0i32 {
+                        fail .ExpectedToken("strictly increasing currency IDs", p.pos)
+                    }
+                }
+                has_prev_cur = true
+                prev_cur_off = cur_v.handle()
+                prev_cur_len = cur_v.hi28()
                 tp_expect(mut p, src, 44u8)? // ','
                 tp_expect(mut p, src, 91u8)? // '['
+                let tok_count = 0u64
+                let has_prev_tok = false
+                let prev_tok_off = 0u32
+                let prev_tok_len = 0u32
                 loop {
                     let .Some(tc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
                     if tc == 93u8 {
@@ -489,13 +682,27 @@ priv fn tp_read_const(mut p: TextParser, src: [u8], ty: u32, mut arena: VmArena)
                         fail .ExpectedToken("token id <= 32 bytes", p.pos)
                     }
                     let tok_v = arena.intern_bytes(tok_bs.view_of())
+                    if has_prev_tok {
+                        let prev_t = arena.byte_slab[prev_tok_off.to_u64()..prev_tok_off.to_u64() + prev_tok_len.to_u64()]
+                        let cur_t = arena.byte_slab[tok_v.handle().to_u64()..tok_v.handle().to_u64() + tok_v.hi28().to_u64()]
+                        if cmp_bytes(prev_t, cur_t) >= 0i32 {
+                            fail .ExpectedToken("strictly increasing token IDs", p.pos)
+                        }
+                    }
+                    has_prev_tok = true
+                    prev_tok_off = tok_v.handle()
+                    prev_tok_len = tok_v.hi28()
                     tp_expect(mut p, src, 44u8)? // ','
                     let qs = tp_read_int_str(mut p, src)?
                     let qv = parse_int_val(qs, mut arena)?
                     let .Some(qty) = i128_from_val(arena, qv) else {
                         fail .ExpectedToken("128-bit quantity", p.pos)
                     }
+                    if qty.lo == 0u64 && qty.hi == 0i64 {
+                        fail .ExpectedToken("non-zero value quantity", p.pos)
+                    }
                     tp_expect(mut p, src, 41u8)? // ')'
+                    tok_count += 1
                     entries.push(ValueEntry {
                         cur_off: cur_v.handle(),
                         tok_off: tok_v.handle(),
@@ -514,6 +721,9 @@ priv fn tp_read_const(mut p: TextParser, src: [u8], ty: u32, mut arena: VmArena)
                     } else {
                         fail .UnexpectedChar(tsep, p.pos)
                     }
+                }
+                if tok_count == 0u64 {
+                    fail .ExpectedToken("non-empty token map", p.pos)
                 }
                 tp_expect(mut p, src, 41u8)? // ')'
                 let .Some(sep) = tp_peek(mut p, src) else { fail .UnexpectedEof }

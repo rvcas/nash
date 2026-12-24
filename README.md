@@ -19,6 +19,7 @@ A programming language targeting Untyped Plutus Core (UPLC), built in [Blood](ht
   - **Batch 6 (`87..=100`)**: `expModInteger`, `dropList`, `array` builtins, BLS12-381 G1/G2 `multiScalarMul`, CIP-0153 `Value` builtins.
   - **Batch 7 (`101..=105`)**: `multiIndexArray`, CIP-0168 `policies`, `assetCount`, `keepPolicies`, `dropPolicies`.
   - **SOP & Casing on Built-in Constants (Table 4.8)**: `constr`/`case` plus casing on `unit`, `bool`, `integer`, `list`, `pair`, and UPLC `1.2.0+` `data` (`Constr`).
+- **Dynamic Cardano Ledger Cost Models & Protocol Gating (`CostModel`)**: flat inline `[BuiltinCostModel; 106]` table (zero pointers, zero heap allocs, `CF_CONST` O(1) bypass, saturating `SatInt` arithmetic), supporting `CostModel.from_ledger_params` for V1 (351), V2 (351), and V3/V4 (369) positional ledger arrays with Plutus `maxBound` short-list fill, `SemanticsVariant` A–E overrides, and O(1) `PlutusVersion × ProtocolVersion` (Alonzo PV5 through Dijkstra PV12) builtin and `Data`-case gating.
 - **Pluggable Crypto Service (`uplc.Crypto`)**: 100% pure-Blood `PureCrypto` default layer (including pure-Blood RIPEMD-160, secp256k1, and Montgomery CIOS BLS12-381 — zero C FFI, native + WebAssembly portable), swappable with native FFI layers via Blood's `provide` effect system.
 
 ## Commands
@@ -26,24 +27,26 @@ A programming language targeting Untyped Plutus Core (UPLC), built in [Blood](ht
 ```sh
 blood check                     # Type & ownership verification
 blood lint packages/uplc/src/   # Zero-warning lint gate
-blood test                      # Conformance, differential raw-vs-opt IR, and zero-alloc tests
+blood test                      # Conformance, differential raw-vs-opt IR, CostModel, and zero-alloc tests
 blood bench                     # Microbenchmarks (-O3)
 ```
 
-## Benchmarks (Blood `0.0.21`, Linux x86-64-v3, `-O3`)
+## Conformance & Benchmarks (Blood `0.0.21`, Linux x86-64-v3, `-O3`)
 
-### Real-World 89 Plutus Mainnet Validator Suite (`plutigo/tests/bench/*.flat`, 20-iter medians, full ExBudget)
+- **Upstream `IntersectMBO/plutus` Conformance (`1.73.0.0`)**: **1,097 / 1,097** released V1–V4 tests pass (**791/791** exact `cpu` AND `mem` budget matches with **0 diffs**, **240/240** eval failures, **66/66** parse failures; the remaining 5 unreleased `dropList` counting-mode cases properly hit `.OutOfBudget` in restricting mode).
+
+### Real-World 89 Plutus Mainnet Validator Suite (`plutigo/tests/bench/*.flat`, 20-iter medians, full dynamic `CostModel` ExBudget)
 
 | Engine | Eval Sum | Eval Geomean | Decode+Compile | End-to-End Sum | E2E Geomean | Nash Script Wins (Eval / E2E) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Nash (`packages/uplc`, Blood)** | **32.51 ms** | **293.1 µs** | **19.91 ms** | **52.41 ms** | **501.1 µs** | — |
-| Plutigo (Go 1.26) | 52.63 ms | 483.2 µs | 23.24 ms | 75.88 ms | 731.3 µs | **89/89** (1.62×) / **89/89** (1.45×) |
-| Amaru `uplc-turbo` (Rust Bytecode) | 55.69 ms | 516.1 µs | 23.08 ms | 78.77 ms | 763.9 µs | **89/89** (1.71×) / **89/89** (1.50×) |
-| Amaru `uplc` (Rust AST CEK) | 80.43 ms | 736.5 µs | 17.91 ms | 98.34 ms | 931.9 µs | **89/89** (2.47×) / **89/89** (1.88×) |
-| Plutuz (Zig 0.15.2 `ReleaseFast`) | 77.52 ms | 693.2 µs | 31.33 ms | 108.85 ms | 1026.5 µs | **89/89** (2.38×) / **89/89** (2.08×) |
+| **Nash (`packages/uplc`, Blood)** | **33.35 ms** | **298.3 µs** | **20.12 ms** | **53.48 ms** | **507.9 µs** | — |
+| Plutigo (Go 1.26) | 52.63 ms | 483.2 µs | 23.24 ms | 75.88 ms | 731.3 µs | **89/89** (1.58×) / **89/89** (1.42×) |
+| Amaru `uplc-turbo` (Rust Bytecode) | 55.69 ms | 516.1 µs | 23.08 ms | 78.77 ms | 763.9 µs | **89/89** (1.67×) / **89/89** (1.47×) |
+| Amaru `uplc` (Rust AST CEK) | 80.43 ms | 736.5 µs | 17.91 ms | 98.34 ms | 931.9 µs | **89/89** (2.41×) / **89/89** (1.84×) |
+| Plutuz (Zig 0.15.2 `ReleaseFast`) | 77.52 ms | 693.2 µs | 31.33 ms | 108.85 ms | 1026.5 µs | **89/89** (2.32×) / **89/89** (2.04×) |
 
-- **89/89 scripts pass** with **0 `mem` diffs** against Plutigo and Haskell `uplc` `1.73.0.0`.
-- Nash's **End-to-End** total (**52.41 ms**, including Flat decode + De Bruijn scope check + CBOR `Data` decode + IR compile + VM eval) is faster than both Plutigo's (**52.63 ms**) and Amaru `uplc-turbo`'s (**55.69 ms**) **Eval-only** totals.
+- **89/89 mainnet validators pass** with **0 `cpu` diffs AND 0 `mem` diffs** against Plutigo and Haskell `uplc` `1.73.0.0`.
+- Nash's **End-to-End** total (**53.48 ms**, including Flat decode + De Bruijn scope check + CBOR `Data` decode + IR compile + dynamic-cost-model VM eval) is faster than Amaru `uplc-turbo`'s (**55.69 ms**) **Eval-only** total and essentially ties Plutigo's (**52.63 ms**) **Eval-only** total.
 
 ### Microbenchmarks (`blood bench`)
 

@@ -158,9 +158,9 @@ test "bytestring builtins including zero-copy slice and v1 vs v3 cons" {
     assert eval_differential("(program 1.1.0 [(builtin consByteString) (con integer 256) (con bytestring #01)])", .V2).0 == "#0001"
     assert eval_differential("(program 1.1.0 [(builtin consByteString) (con integer -1) (con bytestring #01)])", .V2).0 == "#ff01"
 
-    // Spec 4.3.1.2 sliceByteString: [max(0, s) .. min(n, s+k)]
+    // Spec 4.3.1.2 sliceByteString: take k (drop s bs) = [max(0, s) .. min(n, max(0, s) + k)]
     assert eval_differential("(program 1.1.0 [(builtin sliceByteString) (con integer 1) (con integer 2) (con bytestring #aabbccdd)])", .V3).0 == "#bbcc"
-    assert eval_differential("(program 1.1.0 [(builtin sliceByteString) (con integer -2) (con integer 4) (con bytestring #aabbccdd)])", .V3).0 == "#aabb"
+    assert eval_differential("(program 1.1.0 [(builtin sliceByteString) (con integer -2) (con integer 4) (con bytestring #aabbccdd)])", .V3).0 == "#aabbccdd"
     assert eval_differential("(program 1.1.0 [(builtin sliceByteString) (con integer 10) (con integer 2) (con bytestring #aabb)])", .V3).0 == "#"
 
     assert eval_differential("(program 1.1.0 [(builtin lengthOfByteString) (con bytestring #01020304)])", .V3).0 == "4"
@@ -820,4 +820,91 @@ test "warm data unpack and repack performs zero heap allocations" {
         assert second == 42i64
     }
 }
+
+test "dynamic ledger cost model loading and protocol version gating" {
+    // 1. Builtin availability across Plutus V1/V2/V3/V4 x Alonzo..Dijkstra
+    assert builtin_available(BI_ADD_INTEGER, .V1, PROTO_ALONZO)
+    assert !builtin_available(BI_SERIALISE_DATA, .V1, PROTO_PLOMIN)
+    assert builtin_available(BI_SERIALISE_DATA, .V1, PROTO_VAN_ROSSEM)
+    assert builtin_available(BI_SERIALISE_DATA, .V2, PROTO_VASIL)
+    assert !builtin_available(BI_VERIFY_ECDSA_SECP256K1_SIGNATURE, .V2, PROTO_VASIL)
+    assert builtin_available(BI_VERIFY_ECDSA_SECP256K1_SIGNATURE, .V2, PROTO_VALENTINE)
+    assert !builtin_available(BI_INTEGER_TO_BYTESTRING, .V2, PROTO_CHANG)
+    assert builtin_available(BI_INTEGER_TO_BYTESTRING, .V2, PROTO_PLOMIN)
+    assert !builtin_available(BI_AND_BYTESTRING, .V3, PROTO_CHANG)
+    assert builtin_available(BI_AND_BYTESTRING, .V3, PROTO_PLOMIN)
+    assert !builtin_available(BI_INSERT_COIN, .V3, PROTO_PLOMIN)
+    assert builtin_available(BI_INSERT_COIN, .V3, PROTO_VAN_ROSSEM)
+    assert !builtin_available(BI_MULTI_INDEX_ARRAY, .V3, PROTO_VAN_ROSSEM)
+    assert builtin_available(BI_MULTI_INDEX_ARRAY, .V3, PROTO_DIJKSTRA)
+    assert !builtin_available(BI_ADD_INTEGER, .V4, PROTO_VAN_ROSSEM)
+    assert builtin_available(BI_DROP_POLICIES, .V4, PROTO_DIJKSTRA)
+
+    // 2. Runtime protocol gating rejects unavailable builtin & pre-Dijkstra Data casing
+    provide { PureCrypto } {
+        let arena = VmArena.new()
+        let ast = parse_program("(program 1.1.0 [(builtin andByteString) (con bool False) (con bytestring #0f) (con bytestring #f0)])", mut arena)?
+        let ir = compile_ir(ast, true)
+        let cm_chang = CostModel.default_for(.V3, PROTO_CHANG)
+        let r_chang = try run_ir_with_model(ir, mut arena, ExBudget.default_tx(), cm_chang)
+        assert r_chang == .Err(.UnsupportedBuiltin(BI_AND_BYTESTRING))
+
+        let cm_plomin = CostModel.default_for(.V3, PROTO_PLOMIN)
+        let r_plomin = run_ir_with_model(ir, mut arena, ExBudget.default_tx(), cm_plomin)?
+        assert format_val(arena, r_plomin.value) == "#00"
+
+        // Casing on Data in UPLC 1.2.0 requires Dijkstra (PV12)
+        let ast_cd = parse_program("(program 1.2.0 (case (con data (Constr 0 [])) (lam xs (con integer 7))))", mut arena)?
+        let ir_cd = compile_ir(ast_cd, true)
+        let cm_vr = CostModel.default_for(.V3, PROTO_VAN_ROSSEM)
+        let r_vr = try run_ir_with_model(ir_cd, mut arena, ExBudget.default_tx(), cm_vr)
+        assert r_vr == .Err(.CaseOnNonConstr)
+
+        let cm_dijk = CostModel.default_for(.V3, PROTO_DIJKSTRA)
+        let r_dijk = run_ir_with_model(ir_cd, mut arena, ExBudget.default_tx(), cm_dijk)?
+        assert r_dijk.value.as_small_int() == 7i64
+    }
+
+    // 3. CostModel.from_ledger_params: custom params, short-list maxBound fill, negative machine rejection
+    let short_params: [i64; 4] = [500_000, 1000, 2, 1]
+    let cm_short = CostModel.from_ledger_params(.V3, PROTO_VAN_ROSSEM, short_params)?
+    assert cm_short.builtins[BI_ADD_INTEGER.to_u64()].cpu.p0 == 500_000i64
+    assert cm_short.builtins[BI_ADD_INTEGER.to_u64()].cpu.p1 == 1000i64
+    // Missing machine costs beyond short_params are filled with i64::MAX -> OutOfBudget on eval
+    provide { PureCrypto } {
+        let arena = VmArena.new()
+        let ast = parse_program("(program 1.1.0 [(builtin addInteger) (con integer 1) (con integer 2)])", mut arena)?
+        let ir = compile_ir(ast, true)
+        let res = try run_ir_with_model(ir, mut arena, ExBudget.default_tx(), cm_short)
+        assert res == .Err(.OutOfBudget)
+    }
+
+    // Negative machine cost rejected with .NegativeMachineCost
+    let neg_params: [i64; 369] = [100i64; 369]
+    neg_params[17] = -1i64 // cekApplyCost-exBudgetCPU in V3
+    let bad_cm = try CostModel.from_ledger_params(.V3, PROTO_VAN_ROSSEM, neg_params)
+    assert bad_cm is .Err(.NegativeMachineCost)
+}
+
+test "conformance edge cases: escapes, 0x bls, canonical value, shift/rotate i64 bounds" {
+    // Haskell string escapes (\83, \x75, \o143, \DEL, \&)
+    assert eval_differential("(program 1.0.0 (con string \"\\83\\x75\\o143\\&cess\"))", .V3).0 == "\"Success\""
+    // 0x BLS12-381 text literal accepted, # rejected
+    let ok_bls = eval_differential(
+        "(program 1.0.0 [(builtin bls12_381_G1_compress) (con bls12_381_G1_element 0xc00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)])",
+        .V3,
+    )
+    assert ok_bls.0 == "#c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    let a = VmArena.new()
+    let bad_bls = try parse_program("(program 1.0.0 (con bls12_381_G1_element #c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000))", mut a)
+    assert bad_bls.is_err()
+    // Non-canonical Value text literals rejected
+    assert (try parse_program("(program 1.0.0 (con value [(#, [(#, 0)])]))", mut a)).is_err()
+    assert (try parse_program("(program 1.0.0 (con value [(#aa, [])]))", mut a)).is_err()
+    assert (try parse_program("(program 1.0.0 (con value [(#bb, [(#01, 1)]), (#aa, [(#01, 1)])]))", mut a)).is_err()
+    // shiftByteString / rotateByteString reject |k| outside signed i64
+    assert eval_expect_err("(program 1.0.0 [(builtin shiftByteString) (con bytestring #aa) (con integer 9223372036854775808)])", .V3) == .BitIndexOutOfBounds
+    assert eval_expect_err("(program 1.0.0 [(builtin rotateByteString) (con bytestring #aa) (con integer -9223372036854775809)])", .V3) == .BitIndexOutOfBounds
+}
+
 

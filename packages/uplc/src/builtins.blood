@@ -383,11 +383,11 @@ priv fn eval_bytestring_to_integer(mut arena: VmArena, big_endian: bool, bs_val:
 }
 
 /// Evaluate a fully saturated built-in function (all 106 builtins, Batches 1–7, tags 0..=105).
-/// Charges exact ExBudget before executing the operation.
+/// Enforces PlutusVersion x ProtocolVersion availability and charges exact CostModel ExBudget.
 pub fn eval_builtin(
     mut arena: VmArena,
     fun: u8,
-    plutus_ver: PlutusVersion,
+    cm: CostModel,
     a0: Val,
     a1: Val,
     a2: Val,
@@ -397,6 +397,10 @@ pub fn eval_builtin(
     mut cpu_rem: i64,
     mut mem_rem: i64,
 ) -> Val needs { Crypto } fails { EvalError } {
+    if !builtin_available(fun, cm.plutus_ver, cm.proto_major) {
+        fail .UnsupportedBuiltin(fun)
+    }
+    let plutus_ver = cm.plutus_ver
     // Validate argument types needed for costing before computing ex_mem sizes.
     match fun {
         0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 81 => {
@@ -570,8 +574,8 @@ pub fn eval_builtin(
         _ => fail .UnsupportedBuiltin(fun)
     }
 
-    // Charge builtin ExBudget
-    let cost = builtin_cost(arena, fun, a0, a1, a2, a3)
+    // Charge builtin ExBudget from dynamic CostModel
+    let cost = builtin_cost_with_model(arena, cm, fun, a0, a1, a2, a3)
     cpu_rem -= cost.cpu
     mem_rem -= cost.mem
     if cpu_rem < 0i64 || mem_rem < 0i64 {
@@ -725,6 +729,7 @@ pub fn eval_builtin(
             Val.from_bytestring(new_off, (len1 + 1u64).to_u32())
         }
         // 12: sliceByteString(start, len, bs) — O(1) ZERO-COPY into immutable byte_slab!
+        // Spec: take k (drop s bs) = [lo .. min(bs_len, lo + k)] where lo = max(0, s).
         12 => {
             let bs_off = a2.handle()
             let bs_len = a2.hi28().to_i64()
@@ -732,7 +737,7 @@ pub fn eval_builtin(
                 a0.as_small_int()
             } else {
                 let bi = arena.bigints[a0.handle().to_u64()]
-                if bi.is_neg() { SMALL_INT_MIN } else { bs_len }
+                if bi.is_neg() { 0i64 } else { bs_len }
             }
             let k: i64 = if a1.tag() == VAL_SMALL_INT {
                 a1.as_small_int()
@@ -743,24 +748,10 @@ pub fn eval_builtin(
             if k <= 0i64 || s >= bs_len {
                 return Val.from_bytestring(bs_off, 0u32)
             }
-            // Spec 4.3.1.2: 0-indexed slice is [max(0, s) .. min(bs_len, s + k)]
             let lo = if s < 0i64 { 0i64 } else { s }
-            // Compute s + k safely using saturating logic if needed
-            let end_raw = if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
-                s + k
-            } else {
-                let sum = arena.val_to_bigint(a0).add(arena.val_to_bigint(a1))
-                let checked: Option<i64> = try sum.to_i64_checked()
-                match checked {
-                    .Some(v) => v
-                    .None => if sum.is_neg() { 0i64 } else { bs_len }
-                }
-            }
-            let hi = if end_raw > bs_len { bs_len } else { end_raw }
-            if lo >= hi {
-                return Val.from_bytestring(bs_off, 0u32)
-            }
-            Val.from_bytestring(bs_off + lo.to_u32(), (hi - lo).to_u32())
+            let avail = bs_len - lo
+            let take = if k < avail { k } else { avail }
+            Val.from_bytestring(bs_off + lo.to_u32(), take.to_u32())
         }
         // 13: lengthOfByteString
         13 => Val.from_small_int(a0.hi28().to_i64())
@@ -1144,6 +1135,17 @@ pub fn eval_builtin(
         }
         // 56: bls12_381_G1_scalarMul(scalar, pt)
         56 => {
+            if (cm.semantics == .D || cm.semantics == .E) && a0.tag() == VAL_BIG_INT {
+                let b = arena.bigints[a0.handle().to_u64()]
+                let ok = if b.is_neg() {
+                    b.neg().sub(std.bigint.BigInt.one()).bit_len() <= 4095u64
+                } else {
+                    b.bit_len() <= 4095u64
+                }
+                if !ok {
+                    fail .BlsError
+                }
+            }
             let s = arena.val_to_bigint(a0)
             let r = Crypto.bls_g1_scalar_mul(s, arena.bls_g1[a1.handle().to_u64()])
             arena.intern_bls_g1(move r)
@@ -1186,6 +1188,17 @@ pub fn eval_builtin(
         }
         // 63: bls12_381_G2_scalarMul(scalar, pt)
         63 => {
+            if (cm.semantics == .D || cm.semantics == .E) && a0.tag() == VAL_BIG_INT {
+                let b = arena.bigints[a0.handle().to_u64()]
+                let ok = if b.is_neg() {
+                    b.neg().sub(std.bigint.BigInt.one()).bit_len() <= 4095u64
+                } else {
+                    b.bit_len() <= 4095u64
+                }
+                if !ok {
+                    fail .BlsError
+                }
+            }
             let s = arena.val_to_bigint(a0)
             let r = Crypto.bls_g2_scalar_mul(s, arena.bls_g2[a1.handle().to_u64()])
             arena.intern_bls_g2(move r)
@@ -1370,19 +1383,19 @@ pub fn eval_builtin(
             }
             Val.from_bytestring(new_off, count.to_u32())
         }
-        // 82: shiftByteString(bs, k)
+        // 82: shiftByteString(bs, k) — k must fit in signed i64
         82 => {
-            let off = a0.handle().to_u64()
-            let len = a0.hi28().to_u64()
-            if len == 0u64 { return a0 }
-            let total_bits = (len * 8u64).to_i64()
             let k: i64 = if a1.tag() == VAL_SMALL_INT {
                 a1.as_small_int()
             } else {
-                let bi = arena.bigints[a1.handle().to_u64()]
-                if bi.is_neg() { -total_bits } else { total_bits }
+                let checked: Option<i64> = try arena.bigints[a1.handle().to_u64()].to_i64_checked()
+                let .Some(v) = checked else { fail .BitIndexOutOfBounds }
+                v
             }
-            if k == 0i64 { return a0 }
+            let off = a0.handle().to_u64()
+            let len = a0.hi28().to_u64()
+            if len == 0u64 || k == 0i64 { return a0 }
+            let total_bits = (len * 8u64).to_i64()
             let new_off = arena.byte_slab.len().to_u32()
             arena.byte_slab.reserve(len)
             if k >= total_bits || k <= -total_bits {
@@ -1432,25 +1445,22 @@ pub fn eval_builtin(
             }
             Val.from_bytestring(new_off, len.to_u32())
         }
-        // 83: rotateByteString(bs, k)
+        // 83: rotateByteString(bs, k) — k must fit in signed i64
         83 => {
+            let k: i64 = if a1.tag() == VAL_SMALL_INT {
+                a1.as_small_int()
+            } else {
+                let checked: Option<i64> = try arena.bigints[a1.handle().to_u64()].to_i64_checked()
+                let .Some(v) = checked else { fail .BitIndexOutOfBounds }
+                v
+            }
             let off = a0.handle().to_u64()
             let len = a0.hi28().to_u64()
             if len == 0u64 { return a0 }
             let total_bits = len * 8u64
-            let r: u64 = if a1.tag() == VAL_SMALL_INT {
-                let k = a1.as_small_int()
-                let tb = total_bits.to_i64()
-                let m = k % tb
-                if m < 0i64 { (m + tb).to_u64() } else { m.to_u64() }
-            } else {
-                let (_, rem) = bigint_div_mod(
-                    arena.val_to_bigint(a1),
-                    std.bigint.BigInt.from_u64(total_bits),
-                    true,
-                )?
-                rem.to_u64_wrapping()
-            }
+            let tb = total_bits.to_i64()
+            let m = k % tb
+            let r = if m < 0i64 { (m + tb).to_u64() } else { m.to_u64() }
             if r == 0u64 { return a0 }
             let byte_rot = r >> 3u64
             let bit_rot = (r & 7u64).to_u8()
@@ -1579,11 +1589,28 @@ pub fn eval_builtin(
             let n0 = lv.len[l0].to_u64()
             let n1 = lv.len[l1].to_u64()
             let n = if n0 < n1 { n0 } else { n1 }
+            let cv = arena.list_cells.view_of()
+            // Validate all scalars are within signed 4096-bit range [-2^4095, 2^4095 - 1]
+            let vc = lv.head[l0]
+            for _ in 0..n0 {
+                let sv = cv.val[vc.to_u64()]
+                if sv.tag() == VAL_BIG_INT {
+                    let b = arena.bigints[sv.handle().to_u64()]
+                    let ok = if b.is_neg() {
+                        b.neg().sub(std.bigint.BigInt.one()).bit_len() <= 4095u64
+                    } else {
+                        b.bit_len() <= 4095u64
+                    }
+                    if !ok {
+                        fail .BlsError
+                    }
+                }
+                vc = cv.next[vc.to_u64()]
+            }
             let scalars = Vec.with_capacity<std.bigint.BigInt>(n)
             let points = Vec.with_capacity<BlsG1>(n)
             let c0 = lv.head[l0]
             let c1 = lv.head[l1]
-            let cv = arena.list_cells.view_of()
             for _ in 0..n {
                 scalars.push(arena.val_to_bigint(cv.val[c0.to_u64()]))
                 let pt_val = cv.val[c1.to_u64()]
@@ -1605,11 +1632,27 @@ pub fn eval_builtin(
             let n0 = lv.len[l0].to_u64()
             let n1 = lv.len[l1].to_u64()
             let n = if n0 < n1 { n0 } else { n1 }
+            let cv = arena.list_cells.view_of()
+            let vc = lv.head[l0]
+            for _ in 0..n0 {
+                let sv = cv.val[vc.to_u64()]
+                if sv.tag() == VAL_BIG_INT {
+                    let b = arena.bigints[sv.handle().to_u64()]
+                    let ok = if b.is_neg() {
+                        b.neg().sub(std.bigint.BigInt.one()).bit_len() <= 4095u64
+                    } else {
+                        b.bit_len() <= 4095u64
+                    }
+                    if !ok {
+                        fail .BlsError
+                    }
+                }
+                vc = cv.next[vc.to_u64()]
+            }
             let scalars = Vec.with_capacity<std.bigint.BigInt>(n)
             let points = Vec.with_capacity<BlsG2>(n)
             let c0 = lv.head[l0]
             let c1 = lv.head[l1]
-            let cv = arena.list_cells.view_of()
             for _ in 0..n {
                 scalars.push(arena.val_to_bigint(cv.val[c0.to_u64()]))
                 let pt_val = cv.val[c1.to_u64()]

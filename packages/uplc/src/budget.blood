@@ -1,6 +1,6 @@
 namespace uplc
 
-/// Plutus execution budget in abstract CPU and Memory units.
+/// Execution budget in Cardano ExUnits (CPU picoseconds & Memory 64-bit words).
 @derive(Copy, Eq, Show)
 pub struct ExBudget {
     pub cpu: i64,
@@ -12,10 +12,60 @@ pub fn ExBudget.default_tx() -> ExBudget {
 }
 
 pub fn ExBudget.unlimited() -> ExBudget {
-    ExBudget { cpu: 9_000_000_000_000_000_000i64, mem: 9_000_000_000_000_000_000i64 }
+    ExBudget { cpu: 9_223_372_036_854_775_807i64, mem: 9_223_372_036_854_775_807i64 }
 }
 
-/// CEK machine step costs (exact Plutus V3 / V2 / V1 Cardano mainnet parameters).
+/// Cardano protocol major version constants for Plutus eras.
+pub const PROTO_UNRESTRICTED: u32 = 0u32
+pub const PROTO_ALONZO: u32 = 5u32
+pub const PROTO_VASIL: u32 = 7u32
+pub const PROTO_VALENTINE: u32 = 8u32
+pub const PROTO_CHANG: u32 = 9u32
+pub const PROTO_PLOMIN: u32 = 10u32
+pub const PROTO_VAN_ROSSEM: u32 = 11u32
+pub const PROTO_DIJKSTRA: u32 = 12u32
+
+/// Plutus Core builtin semantics variant (A..E), governing cost-model shapes and
+/// version-dependent builtin semantics.
+@derive(Copy, Eq, Show)
+pub enum SemanticsVariant {
+    A,
+    B,
+    C,
+    D,
+    E,
+}
+
+/// Resolve the Plutus builtin semantics variant for a `(PlutusVersion, proto_major)` pair.
+/// `proto_major == 0` selects the latest variant for that Plutus language (`D` for V1/V2, `E` for V3/V4).
+pub fn SemanticsVariant.for_version(ver: PlutusVersion, proto_major: u32) -> SemanticsVariant {
+    match ver {
+        .V1 | .V2 => {
+            if proto_major == 0u32 || proto_major >= PROTO_VAN_ROSSEM {
+                .D
+            } else if proto_major >= PROTO_CHANG {
+                .B
+            } else {
+                .A
+            }
+        }
+        .V3 | .V4 => {
+            if proto_major == 0u32 || proto_major >= PROTO_VAN_ROSSEM {
+                .E
+            } else {
+                .C
+            }
+        }
+    }
+}
+
+/// Error raised when constructing a `CostModel` from Cardano ledger parameters.
+@derive(Copy, Eq, Show)
+pub enum CostModelError {
+    NegativeMachineCost,
+}
+
+/// CEK machine step costs (one `ExBudget` per CEK transition kind).
 @derive(Eq, Show)
 pub struct MachineCosts {
     pub startup: ExBudget,
@@ -30,7 +80,6 @@ pub struct MachineCosts {
     pub case_cost: ExBudget,
 }
 
-/// Plutus V3 (Conway/Chang/Plomin) default machine step costs.
 pub fn MachineCosts.v3_default() -> MachineCosts {
     let step = ExBudget { cpu: 16_000i64, mem: 100i64 }
     MachineCosts {
@@ -47,28 +96,557 @@ pub fn MachineCosts.v3_default() -> MachineCosts {
     }
 }
 
-/// Plutus V1/V2 (Alonzo/Vasil) default machine step costs.
-pub fn MachineCosts.v1_v2_default() -> MachineCosts {
-    let step = ExBudget { cpu: 23_000i64, mem: 100i64 }
-    MachineCosts {
-        startup: ExBudget { cpu: 100i64, mem: 100i64 },
-        var_cost: step,
-        const_cost: step,
-        lam_cost: step,
-        delay_cost: step,
-        force_cost: step,
-        apply_cost: step,
-        builtin_cost: step,
-        constr_cost: step,
-        case_cost: step,
+pub fn MachineCosts.validate(mc: MachineCosts) fails { CostModelError } {
+    if mc.startup.cpu < 0i64 || mc.startup.mem < 0i64
+        || mc.var_cost.cpu < 0i64 || mc.var_cost.mem < 0i64
+        || mc.const_cost.cpu < 0i64 || mc.const_cost.mem < 0i64
+        || mc.lam_cost.cpu < 0i64 || mc.lam_cost.mem < 0i64
+        || mc.delay_cost.cpu < 0i64 || mc.delay_cost.mem < 0i64
+        || mc.force_cost.cpu < 0i64 || mc.force_cost.mem < 0i64
+        || mc.apply_cost.cpu < 0i64 || mc.apply_cost.mem < 0i64
+        || mc.builtin_cost.cpu < 0i64 || mc.builtin_cost.mem < 0i64
+        || mc.constr_cost.cpu < 0i64 || mc.constr_cost.mem < 0i64
+        || mc.case_cost.cpu < 0i64 || mc.case_cost.mem < 0i64
+    {
+        fail .NegativeMachineCost
     }
 }
 
-/// Costing size of an integer value in 64-bit words (Plutus ExMemory for Integer: max(1, ceil(bit_len / 64))).
+// ============================================================================
+// Data-Oriented Flat Cost Function Representation (zero heap pointers/boxing)
+// ============================================================================
+
+pub const CF_CONST: u8 = 0u8
+pub const CF_LINEAR_X: u8 = 1u8
+pub const CF_LINEAR_Y: u8 = 2u8
+pub const CF_LINEAR_Z: u8 = 3u8
+pub const CF_LINEAR_U: u8 = 4u8
+pub const CF_ADDED_XY: u8 = 5u8
+pub const CF_SUBTRACTED_XY: u8 = 6u8
+pub const CF_MULTIPLIED_XY: u8 = 7u8
+pub const CF_MIN_XY: u8 = 8u8
+pub const CF_MAX_XY: u8 = 9u8
+pub const CF_LINEAR_XY: u8 = 10u8
+pub const CF_LINEAR_YZ: u8 = 11u8
+pub const CF_LINEAR_MAX_YZ: u8 = 12u8
+pub const CF_LITERAL_Y_OR_LINEAR_Z: u8 = 13u8
+pub const CF_LINEAR_ON_DIAG: u8 = 14u8
+pub const CF_QUAD_X: u8 = 15u8
+pub const CF_QUAD_Y: u8 = 16u8
+pub const CF_QUAD_Z: u8 = 17u8
+pub const CF_INTERACTION_XY: u8 = 18u8
+pub const CF_EXP_MOD: u8 = 19u8
+pub const CF_CONST_ABOVE_DIAG_LINEAR_XY: u8 = 20u8
+pub const CF_CONST_ABOVE_DIAG_MUL_XY: u8 = 21u8
+pub const CF_ABOVE_BELOW_DIAG_MUL_XY: u8 = 22u8
+pub const CF_CONST_ABOVE_DIAG_QUAD_XY: u8 = 23u8
+pub const CF_ABOVE_BELOW_DIAG_QUAD_XY: u8 = 24u8
+pub const CF_DROP_LIST: u8 = 25u8
+
+/// Flat fixed-width costing function (zero pointers, zero dynamic dispatch).
+@derive(Eq)
+pub struct CostFunc {
+    pub kind: u8,
+    pub p0: i64,
+    pub p1: i64,
+    pub p2: i64,
+    pub p3: i64,
+    pub p4: i64,
+    pub p5: i64,
+    pub p6: i64,
+    pub p7: i64,
+}
+
+@inline
+pub fn cf_const(c: i64) -> CostFunc {
+    CostFunc { kind: CF_CONST, p0: c, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0 }
+}
+
+@inline
+pub fn cf_linear(kind: u8, p0: i64, p1: i64) -> CostFunc {
+    CostFunc { kind, p0, p1, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0 }
+}
+
+@inline
+pub fn cf_3(kind: u8, p0: i64, p1: i64, p2: i64) -> CostFunc {
+    CostFunc { kind, p0, p1, p2, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0 }
+}
+
+@inline
+pub fn cf_4(kind: u8, p0: i64, p1: i64, p2: i64, p3: i64) -> CostFunc {
+    CostFunc { kind, p0, p1, p2, p3, p4: 0, p5: 0, p6: 0, p7: 0 }
+}
+
+@inline
+pub fn cf_quad_xy(
+    kind: u8,
+    c00: i64,
+    c10: i64,
+    c01: i64,
+    c20: i64,
+    c11: i64,
+    c02: i64,
+    minimum: i64,
+    constant: i64,
+) -> CostFunc {
+    CostFunc { kind, p0: c00, p1: c10, p2: c01, p3: c20, p4: c11, p5: c02, p6: minimum, p7: constant }
+}
+
+/// CPU + Memory costing pair for one built-in function.
+@derive(Eq)
+pub struct BuiltinCostModel {
+    pub cpu: CostFunc,
+    pub mem: CostFunc,
+}
+
+/// Complete Cardano execution cost model (zero-alloc inline 106-builtin flat table).
+pub struct CostModel {
+    pub machine: MachineCosts,
+    pub builtins: [BuiltinCostModel; 106],
+    pub plutus_ver: PlutusVersion,
+    pub proto_major: u32,
+    pub semantics: SemanticsVariant,
+}
+
+// ============================================================================
+// Saturating i64 Cost Arithmetic (matching Plutus `SatInt`)
+// ============================================================================
+
+priv const I64_MAX: i64 = 9_223_372_036_854_775_807i64
+priv const I64_MIN: i64 = -9_223_372_036_854_775_807i64 - 1i64
+
+@inline
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn sat_add(x: i64, y: i64) -> i64 {
+    if y > 0i64 && x > I64_MAX - y {
+        return I64_MAX
+    }
+    if y < 0i64 && x < I64_MIN - y {
+        return I64_MIN
+    }
+    x + y
+}
+
+@inline
+priv fn sat_mul(x: i64, y: i64) -> i64 {
+    if x == 0i64 || y == 0i64 {
+        return 0i64
+    }
+    // Fast path: |x|, |y| <= 2^31 - 1 guarantees |x * y| < 2^62 < I64_MAX (avoids 64-bit idiv!)
+    if x >= -2_147_483_647i64 && x <= 2_147_483_647i64
+        && y >= -2_147_483_647i64 && y <= 2_147_483_647i64
+    {
+        return x * y
+    }
+    if (x == I64_MIN && y == -1i64) || (y == I64_MIN && x == -1i64) {
+        return I64_MAX
+    }
+    let ax = if x == I64_MIN { I64_MAX } else if x < 0i64 { -x } else { x }
+    let ay = if y == I64_MIN { I64_MAX } else if y < 0i64 { -y } else { y }
+    if ax > I64_MAX / ay {
+        return if (x < 0i64) != (y < 0i64) { I64_MIN } else { I64_MAX }
+    }
+    x * y
+}
+
+@inline
+priv fn sat_linear(intercept: i64, slope: i64, x: i64) -> i64 {
+    sat_add(intercept, sat_mul(slope, x))
+}
+
+@inline
+priv fn sat_quad(c0: i64, c1: i64, c2: i64, x: i64) -> i64 {
+    sat_add(sat_add(c0, sat_mul(c1, x)), sat_mul(c2, sat_mul(x, x)))
+}
+
+priv fn eval_quad_xy(cf: CostFunc, x: i64, y: i64) -> i64 {
+    // Fast path when x, y, and coefficients cannot overflow i64 (99.99% of calls)
+    let lim = 1_000_000i64
+    if x >= 0i64 && y >= 0i64 && x <= lim && y <= lim
+        && cf.p0 >= -lim && cf.p0 <= lim
+        && cf.p1 >= -lim && cf.p1 <= lim
+        && cf.p2 >= -lim && cf.p2 <= lim
+        && cf.p3 >= -lim && cf.p3 <= lim
+        && cf.p4 >= -lim && cf.p4 <= lim
+        && cf.p5 >= -lim && cf.p5 <= lim
+    {
+        let val = cf.p0
+            + cf.p1 * x
+            + cf.p2 * y
+            + cf.p3 * x * x
+            + cf.p4 * x * y
+            + cf.p5 * y * y
+        return max_i64(val, cf.p6)
+    }
+    // Exact BigInt fallback to avoid premature saturation on cancellation terms
+    let bx = std.bigint.BigInt.from_i64(x)
+    let by = std.bigint.BigInt.from_i64(y)
+    let acc = std.bigint.BigInt.from_i64(cf.p0)
+        .add(std.bigint.BigInt.from_i64(cf.p1).mul(bx))
+        .add(std.bigint.BigInt.from_i64(cf.p2).mul(by))
+        .add(std.bigint.BigInt.from_i64(cf.p3).mul(bx).mul(bx))
+        .add(std.bigint.BigInt.from_i64(cf.p4).mul(bx).mul(by))
+        .add(std.bigint.BigInt.from_i64(cf.p5).mul(by).mul(by))
+    let clamped = match try acc.to_i64_checked() {
+        .Ok(v) => v
+        .Err(_) => if acc.is_neg() { I64_MIN } else { I64_MAX }
+    }
+    max_i64(clamped, cf.p6)
+}
+
+priv fn eval_exp_mod(cf: CostFunc, aa: i64, ee: i64, mm: i64) -> i64 {
+    if aa < 0i64 || ee < 0i64 || mm < 0i64 || cf.p0 < 0i64 || cf.p1 < 0i64 || cf.p2 < 0i64 {
+        return I64_MAX
+    }
+    let t11 = sat_mul(sat_mul(cf.p1, ee), mm)
+    let t12 = sat_mul(sat_mul(sat_mul(cf.p2, ee), mm), mm)
+    let cost0 = sat_add(sat_add(cf.p0, t11), t12)
+    if aa <= mm {
+        cost0
+    } else {
+        sat_add(cost0, cost0 / 2i64)
+    }
+}
+
+/// Evaluate a flat `CostFunc` on up to 4 argument memory sizes `(x, y, z, u)`.
+@inline
+pub fn CostFunc.eval(cf: CostFunc, x: i64, y: i64, z: i64, u: i64) -> i64 {
+    match cf.kind {
+        0 => cf.p0
+        1 | 25 => sat_linear(cf.p0, cf.p1, x)
+        2 => sat_linear(cf.p0, cf.p1, y)
+        3 => sat_linear(cf.p0, cf.p1, z)
+        4 => sat_linear(cf.p0, cf.p1, u)
+        5 => sat_linear(cf.p0, cf.p1, sat_add(x, y))
+        6 => sat_linear(cf.p0, cf.p1, max_i64(x - y, cf.p2))
+        7 => sat_linear(cf.p0, cf.p1, sat_mul(x, y))
+        8 => sat_linear(cf.p0, cf.p1, min_i64(x, y))
+        9 => sat_linear(cf.p0, cf.p1, max_i64(x, y))
+        10 => sat_add(sat_add(cf.p0, sat_mul(cf.p1, x)), sat_mul(cf.p2, y))
+        11 => sat_add(sat_add(cf.p0, sat_mul(cf.p1, y)), sat_mul(cf.p2, z))
+        12 => sat_linear(cf.p0, cf.p1, max_i64(y, z))
+        13 => if y == 0i64 { sat_linear(cf.p0, cf.p1, z) } else { y }
+        14 => if x == y { sat_linear(cf.p0, cf.p1, x) } else { cf.p2 }
+        15 => sat_quad(cf.p0, cf.p1, cf.p2, x)
+        16 => sat_quad(cf.p0, cf.p1, cf.p2, y)
+        17 => sat_quad(cf.p0, cf.p1, cf.p2, z)
+        18 => sat_add(
+            sat_add(cf.p0, sat_mul(cf.p2, y)),
+            sat_add(sat_mul(cf.p1, x), sat_mul(cf.p3, sat_mul(x, y))),
+        )
+        19 => eval_exp_mod(cf, x, y, z)
+        20 => if x < y { cf.p3 } else { sat_add(sat_add(cf.p0, sat_mul(cf.p1, x)), sat_mul(cf.p2, y)) }
+        21 => if x < y { cf.p2 } else { sat_linear(cf.p0, cf.p1, sat_mul(x, y)) }
+        22 => {
+            let hi = max_i64(x, y)
+            let lo = min_i64(x, y)
+            sat_linear(cf.p0, cf.p1, sat_mul(hi, lo))
+        }
+        23 => if x < y { cf.p7 } else { eval_quad_xy(cf, x, y) }
+        24 => {
+            let hi = max_i64(x, y)
+            let lo = min_i64(x, y)
+            eval_quad_xy(cf, hi, lo)
+        }
+        _ => cf.p0
+    }
+}
+
+// ============================================================================
+// PlutusVersion x ProtocolVersion Availability Matrix
+// ============================================================================
+
+/// Returns true iff builtin `fun` (tag `0..=105`) is enabled for `(ver, proto_major)`.
+/// Mirrors `PlutusLedgerApi.Common.Versions` (Cardano Alonzo..Dijkstra).
+/// `proto_major == 0` disables protocol gating (all 106 builtins enabled).
+@inline
+pub fn builtin_available(fun: u8, ver: PlutusVersion, proto_major: u32) -> bool {
+    if fun > MAX_BUILTIN_TAG {
+        return false
+    }
+    if proto_major == 0u32 {
+        return true
+    }
+    let min_pv: u32 = match ver {
+        .V1 => {
+            if fun <= 50u8 { PROTO_ALONZO }
+            else if fun <= 100u8 { PROTO_VAN_ROSSEM }
+            else { PROTO_DIJKSTRA }
+        }
+        .V2 => {
+            if fun <= 51u8 { PROTO_VASIL }
+            else if fun <= 53u8 { PROTO_VALENTINE }
+            else if fun == 73u8 || fun == 74u8 { PROTO_PLOMIN }
+            else if fun <= 100u8 { PROTO_VAN_ROSSEM }
+            else { PROTO_DIJKSTRA }
+        }
+        .V3 => {
+            if fun <= 74u8 { PROTO_CHANG }
+            else if fun <= 86u8 { PROTO_PLOMIN }
+            else if fun <= 100u8 { PROTO_VAN_ROSSEM }
+            else { PROTO_DIJKSTRA }
+        }
+        .V4 => PROTO_DIJKSTRA
+    }
+    proto_major >= min_pv
+}
+
+// ============================================================================
+// CostModel Construction (Defaults + Cardano Ledger `[i64]` Parameter Loader)
+// ============================================================================
+
+/// Apply SemanticsVariant A/B/D/E overrides onto `builtins` (matching Plutus Core 1.73.0.0).
+priv fn apply_semantics_overrides(
+    mut builtins: [BuiltinCostModel; 106],
+    ver: PlutusVersion,
+    sem: SemanticsVariant,
+) {
+    match sem {
+        .A => {
+            if ver == .V1 || ver == .V2 {
+                let ids: [u64; 4] = [
+                    BI_DIVIDE_INTEGER.to_u64(),
+                    BI_QUOTIENT_INTEGER.to_u64(),
+                    BI_REMAINDER_INTEGER.to_u64(),
+                    BI_MOD_INTEGER.to_u64(),
+                ]
+                for i in 0..4 {
+                    builtins[ids[i]] = BuiltinCostModel {
+                        cpu: cf_3(CF_CONST_ABOVE_DIAG_MUL_XY, 453_240, 220, 196_500),
+                        mem: cf_3(CF_SUBTRACTED_XY, 0, 1, 1),
+                    }
+                }
+                builtins[BI_MULTIPLY_INTEGER.to_u64()] = BuiltinCostModel {
+                    cpu: cf_linear(CF_ADDED_XY, 69_522, 11_687),
+                    mem: cf_linear(CF_ADDED_XY, 0, 1),
+                }
+                builtins[BI_VERIFY_ED25519_SIGNATURE.to_u64()] = BuiltinCostModel {
+                    cpu: cf_linear(CF_LINEAR_Z, 57_996_947, 18_975),
+                    mem: cf_const(10),
+                }
+            }
+        }
+        .B => {
+            let ids: [u64; 4] = [
+                BI_DIVIDE_INTEGER.to_u64(),
+                BI_QUOTIENT_INTEGER.to_u64(),
+                BI_REMAINDER_INTEGER.to_u64(),
+                BI_MOD_INTEGER.to_u64(),
+            ]
+            for i in 0..4 {
+                builtins[ids[i]] = BuiltinCostModel {
+                    cpu: cf_3(CF_CONST_ABOVE_DIAG_MUL_XY, 228_465, 122, 85_848),
+                    mem: cf_3(CF_SUBTRACTED_XY, 0, 1, 1),
+                }
+            }
+            builtins[BI_VERIFY_ED25519_SIGNATURE.to_u64()] = BuiltinCostModel {
+                cpu: cf_linear(CF_LINEAR_Y, 53_384_111, 14_333),
+                mem: cf_const(10),
+            }
+        }
+        .C => {}
+        .D => {
+            builtins[BI_EQUALS_BYTESTRING.to_u64()] = BuiltinCostModel {
+                cpu: cf_3(CF_LINEAR_ON_DIAG, 28_755, 75, 30_623),
+                mem: cf_const(1),
+            }
+            builtins[BI_VERIFY_ED25519_SIGNATURE.to_u64()] = BuiltinCostModel {
+                cpu: cf_linear(CF_LINEAR_Y, 53_384_111, 14_333),
+                mem: cf_const(10),
+            }
+            builtins[BI_DIVIDE_INTEGER.to_u64()] = BuiltinCostModel {
+                cpu: cf_3(CF_ABOVE_BELOW_DIAG_MUL_XY, 228_465, 122, 85_848),
+                mem: cf_3(CF_SUBTRACTED_XY, 0, 1, 1),
+            }
+            builtins[BI_QUOTIENT_INTEGER.to_u64()] = BuiltinCostModel {
+                cpu: cf_3(CF_CONST_ABOVE_DIAG_MUL_XY, 228_465, 122, 85_848),
+                mem: cf_3(CF_SUBTRACTED_XY, 0, 1, 1),
+            }
+            builtins[BI_REMAINDER_INTEGER.to_u64()] = BuiltinCostModel {
+                cpu: cf_3(CF_CONST_ABOVE_DIAG_MUL_XY, 228_465, 122, 85_848),
+                mem: cf_linear(CF_LINEAR_Y, 0, 1),
+            }
+            builtins[BI_MOD_INTEGER.to_u64()] = BuiltinCostModel {
+                cpu: cf_3(CF_ABOVE_BELOW_DIAG_MUL_XY, 228_465, 122, 85_848),
+                mem: cf_linear(CF_LINEAR_Y, 0, 1),
+            }
+        }
+        .E => {
+            builtins[BI_EQUALS_BYTESTRING.to_u64()] = BuiltinCostModel {
+                cpu: cf_3(CF_LINEAR_ON_DIAG, 28_755, 75, 30_623),
+                mem: cf_const(1),
+            }
+            builtins[BI_DIVIDE_INTEGER.to_u64()] = BuiltinCostModel {
+                cpu: cf_quad_xy(CF_ABOVE_BELOW_DIAG_QUAD_XY, 123_203, 1_716, 7_305, 57, 960, -900, 85_848, 85_848),
+                mem: cf_3(CF_SUBTRACTED_XY, 0, 1, 1),
+            }
+            builtins[BI_QUOTIENT_INTEGER.to_u64()] = BuiltinCostModel {
+                cpu: cf_quad_xy(CF_CONST_ABOVE_DIAG_QUAD_XY, 123_203, 1_716, 7_305, 57, 960, -900, 85_848, 85_848),
+                mem: cf_3(CF_SUBTRACTED_XY, 0, 1, 1),
+            }
+            builtins[BI_REMAINDER_INTEGER.to_u64()] = BuiltinCostModel {
+                cpu: cf_quad_xy(CF_CONST_ABOVE_DIAG_QUAD_XY, 123_203, 1_716, 7_305, 57, 960, -900, 85_848, 85_848),
+                mem: cf_linear(CF_LINEAR_Y, 0, 1),
+            }
+            builtins[BI_MOD_INTEGER.to_u64()] = BuiltinCostModel {
+                cpu: cf_quad_xy(CF_ABOVE_BELOW_DIAG_QUAD_XY, 123_203, 1_716, 7_305, 57, 960, -900, 85_848, 85_848),
+                mem: cf_linear(CF_LINEAR_Y, 0, 1),
+            }
+        }
+    }
+}
+
+/// Build the default Cardano `CostModel` for `(ver, proto_major)` (zero heap allocations).
+pub fn CostModel.default_for(ver: PlutusVersion, proto_major: u32) -> CostModel {
+    let sem = SemanticsVariant.for_version(ver, proto_major)
+    let builtins = default_builtin_cost_table()
+    apply_semantics_overrides(mut builtins, ver, sem)
+    CostModel {
+        machine: MachineCosts.v3_default(),
+        builtins,
+        plutus_ver: ver,
+        proto_major,
+        semantics: sem,
+    }
+}
+
+/// Convenience default V3 cost model (Van Rossem / PV11 semantics, unrestricted protocol gating).
+pub fn CostModel.v3_default() -> CostModel {
+    CostModel.default_for(.V3, PROTO_UNRESTRICTED)
+}
+
+/// Apply one ledger parameter value in-place to a `CostFunc` according to its semantic role.
+priv fn apply_cf_role(mut out: CostFunc, role: u8, val: i64) {
+    match role {
+        0 => out.p0 = val // bare default param (c / intercept / c0)
+        1 => out.p0 = val // intercept
+        2 => out.p1 = val // slope
+        3 => out.p1 = val // slope1
+        4 => out.p2 = val // slope2
+        5 => {
+            // minimum: p6 for quad_xy, p2 for subtracted_xy
+            if out.kind == CF_CONST_ABOVE_DIAG_QUAD_XY || out.kind == CF_ABOVE_BELOW_DIAG_QUAD_XY {
+                out.p6 = val
+            } else {
+                out.p2 = val
+            }
+        }
+        6 => {
+            // constant: p7 for quad_xy, p3 for linear_xy_diag, p2 for diag_mul / linear_on_diag
+            if out.kind == CF_CONST_ABOVE_DIAG_QUAD_XY || out.kind == CF_ABOVE_BELOW_DIAG_QUAD_XY {
+                out.p7 = val
+            } else if out.kind == CF_CONST_ABOVE_DIAG_LINEAR_XY {
+                out.p3 = val
+            } else {
+                out.p2 = val
+            }
+        }
+        7 => out.p0 = val  // c0
+        8 => out.p1 = val  // c1
+        9 => out.p2 = val  // c2
+        10 => out.p0 = val // c00
+        11 => out.p1 = val // c10
+        12 => out.p2 = val // c01
+        13 => out.p3 = val // c20
+        14 => {
+            // c11: p3 for WithInteractionInXAndY, p4 for quad_xy
+            if out.kind == CF_INTERACTION_XY {
+                out.p3 = val
+            } else {
+                out.p4 = val
+            }
+        }
+        15 => out.p5 = val // c02
+        16 => out.p0 = val // coefficient00 (ExpMod)
+        17 => out.p1 = val // coefficient11 (ExpMod)
+        18 => out.p2 = val // coefficient12 (ExpMod)
+        _ => {}
+    }
+}
+
+/// Apply one packed ledger parameter descriptor `desc` with value `val` onto `cm`.
+priv fn apply_ledger_desc(mut cm: CostModel, desc: u32, val: i64) {
+    let is_mach = (desc >> 24u32) != 0u32
+    let idx = ((desc >> 16u32) & 0xFFu32).to_u64()
+    let is_mem = ((desc >> 8u32) & 1u32) != 0u32
+    let role = (desc & 0xFFu32).to_u8()
+    if is_mach {
+        match idx {
+            0 => if is_mem { cm.machine.startup.mem = val } else { cm.machine.startup.cpu = val }
+            1 => if is_mem { cm.machine.var_cost.mem = val } else { cm.machine.var_cost.cpu = val }
+            2 => if is_mem { cm.machine.const_cost.mem = val } else { cm.machine.const_cost.cpu = val }
+            3 => if is_mem { cm.machine.lam_cost.mem = val } else { cm.machine.lam_cost.cpu = val }
+            4 => if is_mem { cm.machine.delay_cost.mem = val } else { cm.machine.delay_cost.cpu = val }
+            5 => if is_mem { cm.machine.force_cost.mem = val } else { cm.machine.force_cost.cpu = val }
+            6 => if is_mem { cm.machine.apply_cost.mem = val } else { cm.machine.apply_cost.cpu = val }
+            7 => if is_mem { cm.machine.builtin_cost.mem = val } else { cm.machine.builtin_cost.cpu = val }
+            8 => if is_mem { cm.machine.constr_cost.mem = val } else { cm.machine.constr_cost.cpu = val }
+            9 => if is_mem { cm.machine.case_cost.mem = val } else { cm.machine.case_cost.cpu = val }
+            _ => {}
+        }
+    } else if idx < 106u64 {
+        if is_mem {
+            apply_cf_role(mut cm.builtins[idx].mem, role, val)
+        } else {
+            apply_cf_role(mut cm.builtins[idx].cpu, role, val)
+        }
+    }
+}
+
+/// Construct a `CostModel` from a positional Cardano ledger `[i64]` parameter array.
+/// Matches `PlutusLedgerApi.Common.ParamName.tagWithParamNames`: missing parameters
+/// beyond `params.len()` are filled with `i64::MAX`, extra trailing values are ignored,
+/// and negative machine step costs are rejected with `.NegativeMachineCost`.
+pub fn CostModel.from_ledger_params(
+    ver: PlutusVersion,
+    proto_major: u32,
+    params: [i64],
+) -> CostModel fails { CostModelError } {
+    let cm = CostModel.default_for(ver, proto_major)
+    match ver {
+        .V1 => {
+            let descs = ledger_param_descriptors_v1()
+            for i in 0..351 {
+                let v = if i < params.len() { params[i] } else { I64_MAX }
+                apply_ledger_desc(mut cm, descs[i], v)
+            }
+        }
+        .V2 => {
+            let descs = ledger_param_descriptors_v2()
+            for i in 0..351 {
+                let v = if i < params.len() { params[i] } else { I64_MAX }
+                apply_ledger_desc(mut cm, descs[i], v)
+            }
+        }
+        .V3 | .V4 => {
+            let descs = ledger_param_descriptors_v3()
+            for i in 0..369 {
+                let v = if i < params.len() { params[i] } else { I64_MAX }
+                apply_ledger_desc(mut cm, descs[i], v)
+            }
+        }
+    }
+    cm.machine.validate()?
+    cm
+}
+
+// ============================================================================
+// Argument Memory-Usage Metrics (`ExMemory`)
+// ============================================================================
+
+/// Costing size of an integer in 64-bit words (Plutus ExMemory: max(1, ceil(bit_len / 64))).
 @inline
 pub fn int_ex_mem(arena: VmArena, v: Val) -> i64 {
     if v.tag() == VAL_SMALL_INT {
-        // Any 60-bit signed int fits in 1 64-bit word!
         1i64
     } else {
         let bits = arena.bigints[v.handle().to_u64()].bit_len()
@@ -80,7 +658,7 @@ pub fn int_ex_mem(arena: VmArena, v: Val) -> i64 {
     }
 }
 
-/// Costing size of a ByteString in 8-byte words (Plutus ExMemory: max(1, ceil(len / 8)) for len>0 else 1).
+/// Costing size of a ByteString in 8-byte words (`max(1, ceil(len / 8))`).
 @inline
 pub fn bs_ex_mem(v: Val) -> i64 {
     let len = v.hi28().to_u64()
@@ -91,18 +669,45 @@ pub fn bs_ex_mem(v: Val) -> i64 {
     }
 }
 
-/// Costing size of a UTF-8 String (character count, min 1).
+/// `NumBytesCostedAsNumWords`: `0` for `n == 0`, else `((|n| - 1) >> 3) + 1`, saturated to `i64::MAX`.
+pub fn num_bytes_as_words(arena: VmArena, v: Val) -> i64 {
+    if v.tag() == VAL_SMALL_INT {
+        let n = v.as_small_int()
+        if n == 0i64 {
+            return 0i64
+        }
+        let abs_n = if n < 0i64 { (-n).to_u64() } else { n.to_u64() }
+        (((abs_n - 1u64) >> 3u64) + 1u64).to_i64()
+    } else {
+        let bi = arena.bigints[v.handle().to_u64()]
+        if bi.is_zero() {
+            return 0i64
+        }
+        let mag = bi.abs().sub(std.bigint.BigInt.one()).shr(3u64).add(std.bigint.BigInt.one())
+        match try mag.to_i64_checked() {
+            .Ok(w) => w
+            .Err(_) => I64_MAX
+        }
+    }
+}
+
+/// Costing size of a UTF-8 String under SemanticsVariant A/B/C (Unicode code point count).
 @inline
 pub fn str_ex_mem(arena: VmArena, v: Val) -> i64 {
     let bytes = arena.str_bytes_of(v)
     let chars = 0i64
     for i in 0..bytes.len() {
-        // Count UTF-8 leading bytes (not 10xxxxxx continuation bytes)
         if (bytes[i] & 0xC0u8) != 0x80u8 {
             chars += 1i64
         }
     }
     chars
+}
+
+/// Costing size of a UTF-8 String under SemanticsVariant D/E (`byte_len / 4`).
+@inline
+pub fn text_byte_ex_mem(v: Val) -> i64 {
+    (v.hi28() >> 2u32).to_i64()
 }
 
 /// Costing size of a Plutus `Data` tree (zero-alloc leaf fast path + iterative sum).
@@ -130,7 +735,7 @@ pub fn data_ex_mem(arena: VmArena, root: u32) -> i64 {
     while !stack.is_empty() {
         let id = stack.pop() catch { NotFound => break }
         let idx = id.to_u64()
-        total += 4i64 // Plutus Data node base overhead = 4 words
+        total += 4i64
         match dv.tag[idx] {
             0 | 1 | 2 => {
                 let off = dv.off[idx].to_u64()
@@ -139,9 +744,7 @@ pub fn data_ex_mem(arena: VmArena, root: u32) -> i64 {
                     stack.push(cv[off + i])
                 }
             }
-            3 => {
-                total += 1i64
-            }
+            3 => total += 1i64
             4 => {
                 let bits = arena.bigints[dv.off[idx].to_u64()].bit_len()
                 let words = if bits == 0u64 { 1i64 } else { ((bits + 63u64) / 64u64).to_i64() }
@@ -158,322 +761,283 @@ pub fn data_ex_mem(arena: VmArena, root: u32) -> i64 {
     total
 }
 
-@inline
-priv fn max_i64(a: i64, b: i64) -> i64 {
-    if a > b { a } else { b }
+/// Count total Plutus `Data` AST nodes in a tree (1 per Constr/Map/List/I/B node; used by `unValueData`).
+pub fn data_node_count(arena: VmArena, root: u32) -> i64 {
+    let dv = arena.data_nodes.view_of()
+    let rtag = dv.tag[root.to_u64()]
+    if rtag >= DATA_SMALL_INT {
+        return 1i64
+    }
+    let cv = arena.data_children.view_of()
+    let stack = Vec.with_capacity<u32>(32)
+    stack.push(root)
+    let count = 0i64
+    while !stack.is_empty() {
+        let id = stack.pop() catch { NotFound => break }
+        let idx = id.to_u64()
+        count += 1i64
+        match dv.tag[idx] {
+            0 | 1 | 2 => {
+                let off = dv.off[idx].to_u64()
+                let len = dv.len[idx].to_u64()
+                for i in 0..len {
+                    stack.push(cv[off + i])
+                }
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 @inline
-priv fn min_i64(a: i64, b: i64) -> i64 {
-    if a < b { a } else { b }
+priv fn bit_len_u64(n: u64) -> i64 {
+    if n == 0u64 {
+        0i64
+    } else {
+        (64u64 - std.u64.leading_zeros(n)).to_i64()
+    }
 }
 
-@inline
-priv fn linear(intercept: i64, slope: i64, x: i64) -> i64 {
-    intercept + slope * x
+/// Compute `(total_entries, distinct_policies, max_tokens_per_policy)` for a canonical `Value`.
+priv fn value_shape(arena: VmArena, val_id: u32) -> (i64, u64, u64) {
+    let vv = arena.value_vals.view_of()
+    let vid = val_id.to_u64()
+    let off = vv.off[vid].to_u64()
+    let len = vv.len[vid].to_u64()
+    if len == 0u64 {
+        return (0i64, 0u64, 0u64)
+    }
+    let ev = arena.value_entries.view_of()
+    let bs = arena.byte_slab.view_of()
+    let outer = 1u64
+    let cur_run = 1u64
+    let max_inner = 1u64
+    let prev_off = ev.cur_off[off].to_u64()
+    let prev_len = ev.cur_len[off].to_u64()
+    for i in 1..len {
+        let idx = off + i
+        let c_off = ev.cur_off[idx].to_u64()
+        let c_len = ev.cur_len[idx].to_u64()
+        let same = if c_len != prev_len {
+            false
+        } else {
+            for j in 0..c_len {
+                if bs[prev_off + j] != bs[c_off + j] {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        if same {
+            cur_run += 1u64
+            if cur_run > max_inner {
+                max_inner = cur_run
+            }
+        } else {
+            outer += 1u64
+            cur_run = 1u64
+            prev_off = c_off
+            prev_len = c_len
+        }
+    }
+    (len.to_i64(), outer, max_inner)
 }
 
-/// Compute Plutus V3/V4 ExBudget cost for all 106 built-in functions (Batches 1–7, tags 0..=105).
-pub fn builtin_cost(
+/// Evaluate exact ExBudget cost for built-in `fun` (`0..=105`) using `cm: CostModel`.
+pub fn builtin_cost_with_model(
     arena: VmArena,
+    cm: CostModel,
     fun: u8,
     a0: Val,
     a1: Val,
     a2: Val,
     a3: Val,
 ) -> ExBudget {
+    let fidx = fun.to_u64()
+    if cm.builtins[fidx].cpu.kind == CF_CONST && cm.builtins[fidx].mem.kind == CF_CONST {
+        return ExBudget {
+            cpu: cm.builtins[fidx].cpu.p0,
+            mem: cm.builtins[fidx].mem.p0,
+        }
+    }
+    let x = 0i64
+    let y = 0i64
+    let z = 0i64
+    let u = 0i64
     match fun {
-        // addInteger / subtractInteger: max_size
-        0 | 1 => {
-            let s = max_i64(int_ex_mem(arena, a0), int_ex_mem(arena, a1))
-            ExBudget { cpu: linear(100_788, 420, s), mem: linear(1, 1, s) }
+        // 2-arg integer builtins
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {
+            x = int_ex_mem(arena, a0)
+            y = int_ex_mem(arena, a1)
         }
-        // multiplyInteger: multiplied_sizes / added_sizes
-        2 => {
-            let x = int_ex_mem(arena, a0)
-            let y = int_ex_mem(arena, a1)
-            ExBudget { cpu: linear(90_434, 519, x + y), mem: x + y }
+        // 2-arg bytestring builtins (append/eq/lt/le + bls G1/G2 hashToGroup)
+        10 | 15 | 16 | 17 | 58 | 65 => {
+            x = bs_ex_mem(a0)
+            y = bs_ex_mem(a1)
         }
-        // divideInteger / quotientInteger / remainderInteger / modInteger
-        3 | 4 | 5 | 6 => {
-            let x = int_ex_mem(arena, a0)
-            let y = int_ex_mem(arena, a1)
-            let cpu = if x >= y {
-                85_848 + 123_203 * x - 1_716 * y + 239 * x * y
-            } else {
-                85_848
-            }
-            let mem = if fun == 5 || fun == 6 { y } else { max_i64(1, x - y) }
-            ExBudget { cpu: max_i64(85_848, cpu), mem }
-        }
-        // equalsInteger / lessThanInteger / lessThanEqualsInteger: min_size
-        7 | 8 | 9 => {
-            let s = min_i64(int_ex_mem(arena, a0), int_ex_mem(arena, a1))
-            ExBudget { cpu: linear(51_775, 558, s), mem: 1 }
-        }
-        // appendByteString: added_sizes
-        10 => {
-            let s = bs_ex_mem(a0) + bs_ex_mem(a1)
-            ExBudget { cpu: linear(1_000, 571, s), mem: linear(0, 1, s) }
-        }
-        // consByteString: linear_in_y
+        // consByteString(int, bs)
         11 => {
-            let y = bs_ex_mem(a1)
-            ExBudget { cpu: linear(72_850, 511, y), mem: linear(1, 1, y) }
+            x = int_ex_mem(arena, a0)
+            y = bs_ex_mem(a1)
         }
-        // sliceByteString: linear_in_z (len)
+        // sliceByteString(start, len, bs)
         12 => {
-            let z = bs_ex_mem(a2)
-            ExBudget { cpu: linear(20_467, 1, z), mem: linear(4, 0, z) }
+            z = bs_ex_mem(a2)
         }
-        // lengthOfByteString
-        13 => ExBudget { cpu: 22_100, mem: 10 }
-        // indexByteString
-        14 => ExBudget { cpu: 13_169, mem: 4 }
-        // equalsByteString: linear_on_diagonal
-        15 => {
-            let x = bs_ex_mem(a0)
-            let y = bs_ex_mem(a1)
-            let cpu = if x == y { linear(24_548, 294, x) } else { 24_548 }
-            ExBudget { cpu, mem: 1 }
+        // 1-arg bytestring builtins (hashes, bls uncompress 60/67, decodeUtf8, complement, countSetBits, findFirstSetBit, ripemd)
+        18 | 19 | 20 | 25 | 60 | 67 | 71 | 72 | 78 | 84 | 85 | 86 => {
+            x = bs_ex_mem(a0)
         }
-        // lessThanByteString / lessThanEqualsByteString
-        16 | 17 => {
-            let s = min_i64(bs_ex_mem(a0), bs_ex_mem(a1))
-            ExBudget { cpu: linear(28_999, 74, s), mem: 1 }
-        }
-        // sha2_256
-        18 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(270_652, 22_588, x), mem: 4 }
-        }
-        // sha3_256
-        19 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(1_457_325, 64_566, x), mem: 4 }
-        }
-        // blake2b_256
-        20 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(201_305, 8_356, x), mem: 4 }
-        }
-        // verifyEd25519Signature
+        // verifyEd25519Signature(pk, msg, sig)
         21 => {
-            let msg = bs_ex_mem(a1)
-            ExBudget { cpu: linear(5_338_411, 14_333, msg), mem: 10 }
+            y = bs_ex_mem(a1)
+            z = bs_ex_mem(a2)
         }
-        // appendString
-        22 => {
-            let s = str_ex_mem(arena, a0) + str_ex_mem(arena, a1)
-            ExBudget { cpu: linear(1_000, 59_957, s), mem: linear(4, 1, s) }
-        }
-        // equalsString
-        23 => {
-            let x = str_ex_mem(arena, a0)
-            let y = str_ex_mem(arena, a1)
-            let cpu = if x == y { linear(39_184, 1_000, x) } else { 39_184 }
-            ExBudget { cpu, mem: 1 }
+        // appendString / equalsString
+        22 | 23 => {
+            if cm.semantics == .D || cm.semantics == .E {
+                x = text_byte_ex_mem(a0)
+                y = text_byte_ex_mem(a1)
+            } else {
+                x = str_ex_mem(arena, a0)
+                y = str_ex_mem(arena, a1)
+            }
         }
         // encodeUtf8
         24 => {
-            let x = str_ex_mem(arena, a0)
-            ExBudget { cpu: linear(1_000, 42_921, x), mem: linear(4, 2, x) }
+            x = if cm.semantics == .D || cm.semantics == .E {
+                text_byte_ex_mem(a0)
+            } else {
+                str_ex_mem(arena, a0)
+            }
         }
-        // decodeUtf8
-        25 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(91_189, 769, x), mem: linear(4, 2, x) }
-        }
-        // ifThenElse / chooseUnit / trace / fstPair / sndPair / chooseList / mkCons / headList / tailList / nullList / chooseData
-        26 => ExBudget { cpu: 76_049, mem: 1 }
-        27 => ExBudget { cpu: 61_462, mem: 4 }
-        28 => ExBudget { cpu: 59_498, mem: 32 }
-        29 | 30 => ExBudget { cpu: 141_992, mem: 32 }
-        31 => ExBudget { cpu: 132_994, mem: 32 }
-        32 => ExBudget { cpu: 72_362, mem: 32 }
-        33 => ExBudget { cpu: 43_249, mem: 32 }
-        34 => ExBudget { cpu: 41_182, mem: 32 }
-        35 => ExBudget { cpu: 60_091, mem: 32 }
-        36 => ExBudget { cpu: 195_378, mem: 32 }
-        // Data constructors & destructors (37..50)
-        37 => ExBudget { cpu: 22_151, mem: 32 }
-        38 => ExBudget { cpu: 68_246, mem: 32 }
-        39 => ExBudget { cpu: 33_852, mem: 32 }
-        40 => ExBudget { cpu: 15_299, mem: 32 }
-        41 => ExBudget { cpu: 15_994, mem: 32 }
-        42 => ExBudget { cpu: 24_588, mem: 32 }
-        43 => ExBudget { cpu: 24_588, mem: 32 }
-        44 => ExBudget { cpu: 25_933, mem: 32 }
-        45 => ExBudget { cpu: 20_744, mem: 32 }
-        46 => ExBudget { cpu: 20_142, mem: 32 }
-        // equalsData: min_size of Data trees
+        // equalsData
         47 => {
-            let s = min_i64(data_ex_mem(arena, a0.handle()), data_ex_mem(arena, a1.handle()))
-            ExBudget { cpu: linear(898_148, 27_279, s), mem: 1 }
+            x = data_ex_mem(arena, a0.handle())
+            y = data_ex_mem(arena, a1.handle())
         }
-        48 => ExBudget { cpu: 11_546, mem: 32 }
-        49 | 50 => ExBudget { cpu: 15_000, mem: 32 }
         // serialiseData
         51 => {
-            let s = data_ex_mem(arena, a0.handle())
-            ExBudget { cpu: linear(955_506, 213_312, s), mem: linear(0, 2, s) }
+            x = data_ex_mem(arena, a0.handle())
         }
-        // Batch 3: secp256k1
-        52 => ExBudget { cpu: 43_199_743, mem: 10 }
-        53 => {
-            let msg = bs_ex_mem(a1)
-            ExBudget { cpu: linear(43_546_721, 32_947, msg), mem: 10 }
-        }
-        // Batch 4: BLS12-381 G1/G2/Pairing & hashes & int<->bs
-        54 => ExBudget { cpu: 962_335, mem: 18 }
-        55 => ExBudget { cpu: 267_929, mem: 18 }
-        56 => {
-            let s = int_ex_mem(arena, a0)
-            ExBudget { cpu: linear(76_433_006, 886_868, s), mem: 18 }
-        }
-        57 => ExBudget { cpu: 442_008, mem: 1 }
-        58 => {
-            let m = bs_ex_mem(a0)
-            ExBudget { cpu: linear(52_538_055, 37_560, m), mem: 18 }
-        }
-        59 => ExBudget { cpu: 2_782_267, mem: 6 }
-        60 => ExBudget { cpu: 52_948_122, mem: 18 }
-        61 => ExBudget { cpu: 1_995_836, mem: 36 }
-        62 => ExBudget { cpu: 284_546, mem: 36 }
-        63 => {
-            let s = int_ex_mem(arena, a0)
-            ExBudget { cpu: linear(158_221_314, 2_654_918, s), mem: 36 }
-        }
-        64 => ExBudget { cpu: 901_022, mem: 1 }
-        65 => {
-            let m = bs_ex_mem(a0)
-            ExBudget { cpu: linear(166_917_843, 43_079, m), mem: 36 }
-        }
-        66 => ExBudget { cpu: 3_227_919, mem: 12 }
-        67 => ExBudget { cpu: 74_698_472, mem: 36 }
-        68 => ExBudget { cpu: 254_006_273, mem: 72 }
-        69 => ExBudget { cpu: 2_174_038, mem: 72 }
-        70 => ExBudget { cpu: 333_849_714, mem: 1 }
-        71 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(1_952_829, 64_566, x), mem: 4 }
-        }
-        72 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(207_616, 8_310, x), mem: 4 }
-        }
-        73 => {
-            let z = int_ex_mem(arena, a2)
-            ExBudget { cpu: linear(1_293_828, 28_716, z), mem: max_i64(1, z) }
-        }
-        74 => {
-            let y = bs_ex_mem(a1)
-            ExBudget { cpu: linear(1_006_041, 436_230, y), mem: max_i64(1, y) }
-        }
-        // Batch 5: Bitwise & RIPEMD-160
-        75 | 76 | 77 => {
-            let x = bs_ex_mem(a1)
-            let y = bs_ex_mem(a2)
-            ExBudget { cpu: linear(100_181, 726, x + y), mem: max_i64(x, y) }
-        }
-        78 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(107_878, 680, x), mem: x }
-        }
-        79 => ExBudget { cpu: 95_550, mem: 1 }
-        80 => {
-            let n = arena.list_vals.view_of().len[a1.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(281_145, 18_848, n), mem: bs_ex_mem(a0) }
-        }
-        81 => {
-            let sz = if a0.tag() == VAL_SMALL_INT { max_i64(0, a0.as_small_int()) / 8i64 + 1i64 } else { 1i64 }
-            ExBudget { cpu: linear(180_194, 159, sz), mem: sz }
-        }
-        82 | 83 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(158_519, 1_142, x), mem: x }
-        }
-        84 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(107_490, 3_298, x), mem: 1 }
-        }
-        85 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(106_057, 655, x), mem: 1 }
-        }
-        86 => {
-            let x = bs_ex_mem(a0)
-            ExBudget { cpu: linear(1_964_219, 24_520, x), mem: 3 }
-        }
-        // Batch 6: expModInteger, dropList, array, MSM, Value
-        87 => {
-            let e = int_ex_mem(arena, a1)
-            let m = int_ex_mem(arena, a2)
-            ExBudget { cpu: linear(607_153, 23_169, e * m), mem: m }
-        }
-        88 => {
-            let k = if a0.tag() == VAL_SMALL_INT { max_i64(0, a0.as_small_int()) } else { 1i64 }
-            ExBudget { cpu: linear(116_711, 1_957, k), mem: 4 }
-        }
-        89 => ExBudget { cpu: 23_188, mem: 10 }
-        90 => {
-            let n = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(100_000, 1_500, n), mem: linear(7, 1, n) }
-        }
-        91 => ExBudget { cpu: 23_201, mem: 32 }
-        92 => {
-            let n = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(321_837_444, 25_087_669, n), mem: 18 }
-        }
-        93 => {
-            let n = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(617_887_431, 67_302_824, n), mem: 36 }
-        }
-        94 => {
-            let n = arena.value_vals.view_of().len[a3.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(200_000, 1_000, n), mem: linear(32, 1, n) }
-        }
-        95 => {
-            let n = arena.value_vals.view_of().len[a2.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(100_000, 500, n), mem: 1 }
-        }
-        96 => {
-            let n = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
-                + arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(200_000, 2_000, n), mem: linear(32, 2, n) }
-        }
-        97 => {
-            let n = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
-                + arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(150_000, 1_000, n), mem: 1 }
-        }
-        98 => {
-            let n = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(200_000, 5_000, n), mem: linear(32, 8, n) }
-        }
+        // unValueData: node count of Data tree
         99 => {
-            let s = data_ex_mem(arena, a0.handle())
-            ExBudget { cpu: linear(200_000, 5_000, s), mem: linear(32, 2, s) }
+            x = data_node_count(arena, a0.handle())
         }
+        // verifySchnorrSecp256k1Signature(vk, msg, sig)
+        53 => {
+            y = bs_ex_mem(a1)
+        }
+        // bls12_381_G1/G2_scalarMul(scalar, point)
+        56 | 63 => {
+            x = int_ex_mem(arena, a0)
+        }
+        // integerToByteString(endian, width, n)
+        73 => {
+            y = num_bytes_as_words(arena, a1)
+            z = int_ex_mem(arena, a2)
+        }
+        // byteStringToInteger(endian, bs)
+        74 => {
+            y = bs_ex_mem(a1)
+        }
+        // andByteString / orByteString / xorByteString(pad, bs1, bs2)
+        75 | 76 | 77 => {
+            y = bs_ex_mem(a1)
+            z = bs_ex_mem(a2)
+        }
+        // writeBits(bs, indices, bit)
+        80 => {
+            x = bs_ex_mem(a0)
+            y = arena.list_vals.view_of().len[a1.handle().to_u64()].to_i64()
+        }
+        // replicateByte(count, byte)
+        81 => {
+            x = num_bytes_as_words(arena, a0)
+        }
+        // shiftByteString / rotateByteString(bs, k)
+        82 | 83 => {
+            x = bs_ex_mem(a0)
+        }
+        // expModInteger(base, exp, mod)
+        87 => {
+            x = int_ex_mem(arena, a0)
+            y = int_ex_mem(arena, a1)
+            z = int_ex_mem(arena, a2)
+        }
+        // dropList(n, xs): x = |n| saturated to i64::MAX
+        88 => {
+            x = if a0.tag() == VAL_SMALL_INT {
+                let n = a0.as_small_int()
+                if n < 0i64 { -n } else { n }
+            } else {
+                let bi = arena.bigints[a0.handle().to_u64()]
+                match try bi.to_i64_checked() {
+                    .Ok(n) if n != I64_MIN => if n < 0i64 { -n } else { n }
+                    _ => I64_MAX
+                }
+            }
+        }
+        // listToArray(xs)
+        90 => {
+            x = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
+        }
+        // bls12_381_G1/G2_multiScalarMul(scalars, points)
+        92 | 93 => {
+            x = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            y = arena.list_vals.view_of().len[a1.handle().to_u64()].to_i64()
+        }
+        // insertCoin(policy, tok, amt, val)
+        94 => {
+            let (_, outer, max_inner) = value_shape(arena, a3.handle())
+            u = bit_len_u64(outer) + bit_len_u64(max_inner)
+        }
+        // lookupCoin(policy, tok, val)
+        95 => {
+            let (_, outer, max_inner) = value_shape(arena, a2.handle())
+            z = bit_len_u64(outer) + bit_len_u64(max_inner)
+        }
+        // unionValue / valueContains(a, b)
+        96 | 97 => {
+            x = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            y = arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
+        }
+        // valueData(v)
+        98 => {
+            x = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
+        }
+        // scaleValue(factor, v)
         100 => {
-            let n = arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(150_000, 2_000, n), mem: linear(32, 1, n) }
+            x = int_ex_mem(arena, a0)
+            y = arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
         }
-        // Batch 7: multiIndexArray, policies, assetCount, keepPolicies, dropPolicies
+        // multiIndexArray(arr, indices)
         101 => {
-            let n = arena.list_vals.view_of().len[a1.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(50_000, 2_500, n), mem: linear(32, 1, n) }
+            x = arena.array_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            y = arena.list_vals.view_of().len[a1.handle().to_u64()].to_i64()
         }
+        // policies(v): x = distinct policy count
         102 => {
-            let n = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(50_000, 1_500, n), mem: linear(32, 2, n) }
+            let (_, outer, _) = value_shape(arena, a0.handle())
+            x = outer.to_i64()
         }
-        103 => ExBudget { cpu: 25_000, mem: 1 }
+        // assetCount(v): x = total entries
+        103 => {
+            x = arena.value_vals.view_of().len[a0.handle().to_u64()].to_i64()
+        }
+        // keepPolicies / dropPolicies(ids, v): x = ids.len, y = max(bit_len(outer), 1)
         104 | 105 => {
-            let p = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
-            let n = arena.value_vals.view_of().len[a1.handle().to_u64()].to_i64()
-            ExBudget { cpu: linear(100_000, 1_500, p + n), mem: linear(32, 1, n) }
+            x = arena.list_vals.view_of().len[a0.handle().to_u64()].to_i64()
+            let (_, outer, _) = value_shape(arena, a1.handle())
+            y = max_i64(bit_len_u64(outer), 1i64)
         }
-        _ => ExBudget { cpu: 100_000, mem: 32 }
+        // Constant-cost builtins (13, 14, 26..=46, 48..=50, 52, 54, 55, 57, 58, 61, 62, 64, 65, 68..=70, 79, 89, 91)
+        _ => {}
+    }
+    ExBudget {
+        cpu: cm.builtins[fidx].cpu.eval(x, y, z, u),
+        mem: cm.builtins[fidx].mem.eval(x, y, z, u),
     }
 }

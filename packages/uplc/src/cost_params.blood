@@ -1,0 +1,372 @@
+namespace uplc
+
+/// Default Plutus Core 1.73.0.0 (PV10/PV11) builtin cost models for all 106 builtins (tags 0..=105).
+pub fn default_builtin_cost_table() -> [BuiltinCostModel; 106] {
+    [
+        // 0: AddInteger
+        BuiltinCostModel { cpu: cf_linear(CF_MAX_XY, 100788, 420), mem: cf_linear(CF_MAX_XY, 1, 1) },
+        // 1: SubtractInteger
+        BuiltinCostModel { cpu: cf_linear(CF_MAX_XY, 100788, 420), mem: cf_linear(CF_MAX_XY, 1, 1) },
+        // 2: MultiplyInteger
+        BuiltinCostModel { cpu: cf_linear(CF_MULTIPLIED_XY, 90434, 519), mem: cf_linear(CF_ADDED_XY, 0, 1) },
+        // 3: DivideInteger
+        BuiltinCostModel { cpu: cf_quad_xy(CF_CONST_ABOVE_DIAG_QUAD_XY, 123203, 1716, 7305, 57, 549, -900, 85848, 85848), mem: cf_3(CF_SUBTRACTED_XY, 0, 1, 1) },
+        // 4: QuotientInteger
+        BuiltinCostModel { cpu: cf_quad_xy(CF_CONST_ABOVE_DIAG_QUAD_XY, 123203, 1716, 7305, 57, 549, -900, 85848, 85848), mem: cf_3(CF_SUBTRACTED_XY, 0, 1, 1) },
+        // 5: RemainderInteger
+        BuiltinCostModel { cpu: cf_quad_xy(CF_CONST_ABOVE_DIAG_QUAD_XY, 123203, 1716, 7305, 57, 549, -900, 85848, 85848), mem: cf_linear(CF_LINEAR_Y, 0, 1) },
+        // 6: ModInteger
+        BuiltinCostModel { cpu: cf_quad_xy(CF_CONST_ABOVE_DIAG_QUAD_XY, 123203, 1716, 7305, 57, 549, -900, 85848, 85848), mem: cf_linear(CF_LINEAR_Y, 0, 1) },
+        // 7: EqualsInteger
+        BuiltinCostModel { cpu: cf_linear(CF_MIN_XY, 51775, 558), mem: cf_const(1) },
+        // 8: LessThanInteger
+        BuiltinCostModel { cpu: cf_linear(CF_MIN_XY, 44749, 541), mem: cf_const(1) },
+        // 9: LessThanEqualsInteger
+        BuiltinCostModel { cpu: cf_linear(CF_MIN_XY, 43285, 552), mem: cf_const(1) },
+        // 10: AppendByteString
+        BuiltinCostModel { cpu: cf_linear(CF_ADDED_XY, 1000, 173), mem: cf_linear(CF_ADDED_XY, 0, 1) },
+        // 11: ConsByteString
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_Y, 72010, 178), mem: cf_linear(CF_ADDED_XY, 0, 1) },
+        // 12: SliceByteString
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_Z, 20467, 1), mem: cf_linear(CF_LINEAR_Z, 4, 0) },
+        // 13: LengthOfByteString
+        BuiltinCostModel { cpu: cf_const(22100), mem: cf_const(10) },
+        // 14: IndexByteString
+        BuiltinCostModel { cpu: cf_const(13169), mem: cf_const(4) },
+        // 15: EqualsByteString
+        BuiltinCostModel { cpu: cf_3(CF_LINEAR_ON_DIAG, 29498, 38, 24548), mem: cf_const(1) },
+        // 16: LessThanByteString
+        BuiltinCostModel { cpu: cf_linear(CF_MIN_XY, 28999, 74), mem: cf_const(1) },
+        // 17: LessThanEqualsByteString
+        BuiltinCostModel { cpu: cf_linear(CF_MIN_XY, 28999, 74), mem: cf_const(1) },
+        // 18: Sha2_256
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 270652, 22588), mem: cf_const(4) },
+        // 19: Sha3_256
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 1457325, 64566), mem: cf_const(4) },
+        // 20: Blake2b_256
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 201305, 8356), mem: cf_const(4) },
+        // 21: VerifyEd25519Signature
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_Y, 53384111, 14333), mem: cf_const(10) },
+        // 22: AppendString
+        BuiltinCostModel { cpu: cf_linear(CF_ADDED_XY, 1000, 59957), mem: cf_linear(CF_ADDED_XY, 4, 1) },
+        // 23: EqualsString
+        BuiltinCostModel { cpu: cf_3(CF_LINEAR_ON_DIAG, 1000, 60594, 39184), mem: cf_const(1) },
+        // 24: EncodeUtf8
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 1000, 42921), mem: cf_linear(CF_LINEAR_X, 4, 2) },
+        // 25: DecodeUtf8
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 91189, 769), mem: cf_linear(CF_LINEAR_X, 4, 2) },
+        // 26: IfThenElse
+        BuiltinCostModel { cpu: cf_const(76049), mem: cf_const(1) },
+        // 27: ChooseUnit
+        BuiltinCostModel { cpu: cf_const(61462), mem: cf_const(4) },
+        // 28: Trace
+        BuiltinCostModel { cpu: cf_const(59498), mem: cf_const(32) },
+        // 29: FstPair
+        BuiltinCostModel { cpu: cf_const(141895), mem: cf_const(32) },
+        // 30: SndPair
+        BuiltinCostModel { cpu: cf_const(141992), mem: cf_const(32) },
+        // 31: ChooseList
+        BuiltinCostModel { cpu: cf_const(132994), mem: cf_const(32) },
+        // 32: MkCons
+        BuiltinCostModel { cpu: cf_const(72362), mem: cf_const(32) },
+        // 33: HeadList
+        BuiltinCostModel { cpu: cf_const(83150), mem: cf_const(32) },
+        // 34: TailList
+        BuiltinCostModel { cpu: cf_const(81663), mem: cf_const(32) },
+        // 35: NullList
+        BuiltinCostModel { cpu: cf_const(74433), mem: cf_const(32) },
+        // 36: ChooseData
+        BuiltinCostModel { cpu: cf_const(94375), mem: cf_const(32) },
+        // 37: ConstrData
+        BuiltinCostModel { cpu: cf_const(22151), mem: cf_const(32) },
+        // 38: MapData
+        BuiltinCostModel { cpu: cf_const(68246), mem: cf_const(32) },
+        // 39: ListData
+        BuiltinCostModel { cpu: cf_const(33852), mem: cf_const(32) },
+        // 40: IData
+        BuiltinCostModel { cpu: cf_const(15299), mem: cf_const(32) },
+        // 41: BData
+        BuiltinCostModel { cpu: cf_const(11183), mem: cf_const(32) },
+        // 42: UnConstrData
+        BuiltinCostModel { cpu: cf_const(24588), mem: cf_const(32) },
+        // 43: UnMapData
+        BuiltinCostModel { cpu: cf_const(24623), mem: cf_const(32) },
+        // 44: UnListData
+        BuiltinCostModel { cpu: cf_const(25933), mem: cf_const(32) },
+        // 45: UnIData
+        BuiltinCostModel { cpu: cf_const(20744), mem: cf_const(32) },
+        // 46: UnBData
+        BuiltinCostModel { cpu: cf_const(20142), mem: cf_const(32) },
+        // 47: EqualsData
+        BuiltinCostModel { cpu: cf_linear(CF_MIN_XY, 898148, 27279), mem: cf_const(1) },
+        // 48: MkPairData
+        BuiltinCostModel { cpu: cf_const(11546), mem: cf_const(32) },
+        // 49: MkNilData
+        BuiltinCostModel { cpu: cf_const(7243), mem: cf_const(32) },
+        // 50: MkNilPairData
+        BuiltinCostModel { cpu: cf_const(7391), mem: cf_const(32) },
+        // 51: SerialiseData
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 955506, 213312), mem: cf_linear(CF_LINEAR_X, 0, 2) },
+        // 52: VerifyEcdsaSecp256k1Signature
+        BuiltinCostModel { cpu: cf_const(43053543), mem: cf_const(10) },
+        // 53: VerifySchnorrSecp256k1Signature
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_Y, 43574283, 26308), mem: cf_const(10) },
+        // 54: Bls12_381_G1_Add
+        BuiltinCostModel { cpu: cf_const(962335), mem: cf_const(18) },
+        // 55: Bls12_381_G1_Neg
+        BuiltinCostModel { cpu: cf_const(267929), mem: cf_const(18) },
+        // 56: Bls12_381_G1_ScalarMul
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 76433006, 8868), mem: cf_const(18) },
+        // 57: Bls12_381_G1_Equal
+        BuiltinCostModel { cpu: cf_const(442008), mem: cf_const(1) },
+        // 58: Bls12_381_G1_HashToGroup
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 52538055, 3756), mem: cf_const(18) },
+        // 59: Bls12_381_G1_Compress
+        BuiltinCostModel { cpu: cf_const(2780678), mem: cf_const(6) },
+        // 60: Bls12_381_G1_Uncompress
+        BuiltinCostModel { cpu: cf_const(52948122), mem: cf_const(18) },
+        // 61: Bls12_381_G2_Add
+        BuiltinCostModel { cpu: cf_const(1995836), mem: cf_const(36) },
+        // 62: Bls12_381_G2_Neg
+        BuiltinCostModel { cpu: cf_const(284546), mem: cf_const(36) },
+        // 63: Bls12_381_G2_ScalarMul
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 158221314, 26549), mem: cf_const(36) },
+        // 64: Bls12_381_G2_Equal
+        BuiltinCostModel { cpu: cf_const(901022), mem: cf_const(1) },
+        // 65: Bls12_381_G2_HashToGroup
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 166917843, 4307), mem: cf_const(36) },
+        // 66: Bls12_381_G2_Compress
+        BuiltinCostModel { cpu: cf_const(3227919), mem: cf_const(12) },
+        // 67: Bls12_381_G2_Uncompress
+        BuiltinCostModel { cpu: cf_const(74698472), mem: cf_const(36) },
+        // 68: Bls12_381_MillerLoop
+        BuiltinCostModel { cpu: cf_const(254006273), mem: cf_const(72) },
+        // 69: Bls12_381_MulMlResult
+        BuiltinCostModel { cpu: cf_const(2174038), mem: cf_const(72) },
+        // 70: Bls12_381_FinalVerify
+        BuiltinCostModel { cpu: cf_const(333849714), mem: cf_const(1) },
+        // 71: Keccak_256
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 2261318, 64571), mem: cf_const(4) },
+        // 72: Blake2b_224
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 207616, 8310), mem: cf_const(4) },
+        // 73: IntegerToByteString
+        BuiltinCostModel { cpu: cf_3(CF_QUAD_Z, 1293828, 28716, 63), mem: cf_linear(CF_LITERAL_Y_OR_LINEAR_Z, 0, 1) },
+        // 74: ByteStringToInteger
+        BuiltinCostModel { cpu: cf_3(CF_QUAD_Y, 1006041, 43623, 251), mem: cf_linear(CF_LINEAR_Y, 0, 1) },
+        // 75: AndByteString
+        BuiltinCostModel { cpu: cf_3(CF_LINEAR_YZ, 100181, 726, 719), mem: cf_linear(CF_LINEAR_MAX_YZ, 0, 1) },
+        // 76: OrByteString
+        BuiltinCostModel { cpu: cf_3(CF_LINEAR_YZ, 100181, 726, 719), mem: cf_linear(CF_LINEAR_MAX_YZ, 0, 1) },
+        // 77: XorByteString
+        BuiltinCostModel { cpu: cf_3(CF_LINEAR_YZ, 100181, 726, 719), mem: cf_linear(CF_LINEAR_MAX_YZ, 0, 1) },
+        // 78: ComplementByteString
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 107878, 680), mem: cf_linear(CF_LINEAR_X, 0, 1) },
+        // 79: ReadBit
+        BuiltinCostModel { cpu: cf_const(95336), mem: cf_const(1) },
+        // 80: WriteBits
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_Y, 281145, 18848), mem: cf_linear(CF_LINEAR_X, 0, 1) },
+        // 81: ReplicateByte
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 180194, 159), mem: cf_linear(CF_LINEAR_X, 1, 1) },
+        // 82: ShiftByteString
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 158519, 8942), mem: cf_linear(CF_LINEAR_X, 0, 1) },
+        // 83: RotateByteString
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 159378, 8813), mem: cf_linear(CF_LINEAR_X, 0, 1) },
+        // 84: CountSetBits
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 107490, 3298), mem: cf_const(1) },
+        // 85: FindFirstSetBit
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 106057, 655), mem: cf_const(1) },
+        // 86: Ripemd_160
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 1964219, 24520), mem: cf_const(3) },
+        // 87: ExpModInteger
+        BuiltinCostModel { cpu: cf_3(CF_EXP_MOD, 607153, 231697, 53144), mem: cf_linear(CF_LINEAR_Z, 0, 1) },
+        // 88: DropList
+        BuiltinCostModel { cpu: cf_linear(CF_DROP_LIST, 116711, 1957), mem: cf_const(4) },
+        // 89: LengthOfArray
+        BuiltinCostModel { cpu: cf_const(231883), mem: cf_const(10) },
+        // 90: ListToArray
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 1000, 24838), mem: cf_linear(CF_LINEAR_X, 7, 1) },
+        // 91: IndexArray
+        BuiltinCostModel { cpu: cf_const(232010), mem: cf_const(32) },
+        // 92: Bls12_381_G1_MultiScalarMul
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 321837444, 25087669), mem: cf_const(18) },
+        // 93: Bls12_381_G2_MultiScalarMul
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 617887431, 67302824), mem: cf_const(36) },
+        // 94: InsertCoin
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_U, 390841, 30257), mem: cf_linear(CF_LINEAR_U, 47, 27) },
+        // 95: LookupCoin
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_Z, 219951, 9444), mem: cf_const(1) },
+        // 96: UnionValue
+        BuiltinCostModel { cpu: cf_4(CF_INTERACTION_XY, 1000, 284948, 143815, 4), mem: cf_linear(CF_ADDED_XY, 26, 29) },
+        // 97: ValueContains
+        BuiltinCostModel { cpu: cf_4(CF_CONST_ABOVE_DIAG_LINEAR_XY, 618401, 1998, 28258, 213283), mem: cf_const(1) },
+        // 98: ValueData
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 1000, 38159), mem: cf_linear(CF_LINEAR_X, 2, 22) },
+        // 99: UnValueData
+        BuiltinCostModel { cpu: cf_3(CF_QUAD_X, 1000, 128595, 1), mem: cf_linear(CF_LINEAR_X, 14, 18) },
+        // 100: ScaleValue
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_Y, 1000, 383231), mem: cf_linear(CF_LINEAR_Y, 14, 29) },
+        // 101: MultiIndexArray
+        BuiltinCostModel { cpu: cf_3(CF_QUAD_Y, 326163, 12304, 2), mem: cf_linear(CF_LINEAR_Y, 4, 3) },
+        // 102: Policies
+        BuiltinCostModel { cpu: cf_linear(CF_LINEAR_X, 930912, 13220), mem: cf_linear(CF_LINEAR_X, 4, 3) },
+        // 103: AssetCount
+        BuiltinCostModel { cpu: cf_const(129043), mem: cf_const(10) },
+        // 104: KeepPolicies
+        BuiltinCostModel { cpu: cf_linear(CF_MULTIPLIED_XY, 335279, 57077), mem: cf_linear(CF_MULTIPLIED_XY, 32, 32) },
+        // 105: DropPolicies
+        BuiltinCostModel { cpu: cf_linear(CF_MULTIPLIED_XY, 345402, 57932), mem: cf_linear(CF_MULTIPLIED_XY, 32, 36) },
+    ]
+}
+
+/// Packed Cardano ledger cost-model parameter descriptors (351 slots).
+pub fn ledger_param_descriptors_v1() -> [u32; 351] {
+    [
+        0x00000001u32, 0x00000002u32, 0x00000101u32, 0x00000102u32, 0x000A0001u32, 0x000A0002u32, 0x000A0101u32, 0x000A0102u32,
+        0x00160001u32, 0x00160002u32, 0x00160101u32, 0x00160102u32, 0x00290000u32, 0x00290100u32, 0x00140001u32, 0x00140002u32,
+        0x00140100u32, 0x01060000u32, 0x01060100u32, 0x01070000u32, 0x01070100u32, 0x01020000u32, 0x01020100u32, 0x01040000u32,
+        0x01040100u32, 0x01050000u32, 0x01050100u32, 0x01030000u32, 0x01030100u32, 0x01000000u32, 0x01000100u32, 0x01010000u32,
+        0x01010100u32, 0x00240000u32, 0x00240100u32, 0x001F0000u32, 0x001F0100u32, 0x001B0000u32, 0x001B0100u32, 0x000B0001u32,
+        0x000B0002u32, 0x000B0101u32, 0x000B0102u32, 0x00250000u32, 0x00250100u32, 0x00190001u32, 0x00190002u32, 0x00190101u32,
+        0x00190102u32, 0x00030006u32, 0x00030001u32, 0x00030002u32, 0x00030101u32, 0x00030105u32, 0x00030102u32, 0x00180001u32,
+        0x00180002u32, 0x00180101u32, 0x00180102u32, 0x000F0006u32, 0x000F0001u32, 0x000F0002u32, 0x000F0100u32, 0x002F0001u32,
+        0x002F0002u32, 0x002F0100u32, 0x00070001u32, 0x00070002u32, 0x00070100u32, 0x00170006u32, 0x00170001u32, 0x00170002u32,
+        0x00170100u32, 0x001D0000u32, 0x001D0100u32, 0x00210000u32, 0x00210100u32, 0x00280000u32, 0x00280100u32, 0x001A0000u32,
+        0x001A0100u32, 0x000E0000u32, 0x000E0100u32, 0x000D0000u32, 0x000D0100u32, 0x00100001u32, 0x00100002u32, 0x00100100u32,
+        0x00110001u32, 0x00110002u32, 0x00110100u32, 0x00090001u32, 0x00090002u32, 0x00090100u32, 0x00080001u32, 0x00080002u32,
+        0x00080100u32, 0x00270000u32, 0x00270100u32, 0x00260000u32, 0x00260100u32, 0x00200000u32, 0x00200100u32, 0x00310000u32,
+        0x00310100u32, 0x00320000u32, 0x00320100u32, 0x00300000u32, 0x00300100u32, 0x00060006u32, 0x00060001u32, 0x00060002u32,
+        0x00060101u32, 0x00060105u32, 0x00060102u32, 0x00020001u32, 0x00020002u32, 0x00020101u32, 0x00020102u32, 0x00230000u32,
+        0x00230100u32, 0x00040006u32, 0x00040001u32, 0x00040002u32, 0x00040101u32, 0x00040105u32, 0x00040102u32, 0x00050006u32,
+        0x00050001u32, 0x00050002u32, 0x00050101u32, 0x00050105u32, 0x00050102u32, 0x00120001u32, 0x00120002u32, 0x00120100u32,
+        0x00130001u32, 0x00130002u32, 0x00130100u32, 0x000C0001u32, 0x000C0002u32, 0x000C0101u32, 0x000C0102u32, 0x001E0000u32,
+        0x001E0100u32, 0x00010001u32, 0x00010002u32, 0x00010101u32, 0x00010102u32, 0x00220000u32, 0x00220100u32, 0x001C0000u32,
+        0x001C0100u32, 0x002E0000u32, 0x002E0100u32, 0x002A0000u32, 0x002A0100u32, 0x002D0000u32, 0x002D0100u32, 0x002C0000u32,
+        0x002C0100u32, 0x002B0000u32, 0x002B0100u32, 0x00150001u32, 0x00150002u32, 0x00150100u32, 0x00330001u32, 0x00330002u32,
+        0x00330101u32, 0x00330102u32, 0x00340000u32, 0x00340100u32, 0x00350001u32, 0x00350002u32, 0x00350100u32, 0x01080000u32,
+        0x01080100u32, 0x01090000u32, 0x01090100u32, 0x00360000u32, 0x00360100u32, 0x003B0000u32, 0x003B0100u32, 0x00390000u32,
+        0x00390100u32, 0x003A0001u32, 0x003A0002u32, 0x003A0100u32, 0x00370000u32, 0x00370100u32, 0x00380001u32, 0x00380002u32,
+        0x00380100u32, 0x003C0000u32, 0x003C0100u32, 0x003D0000u32, 0x003D0100u32, 0x00420000u32, 0x00420100u32, 0x00400000u32,
+        0x00400100u32, 0x00410001u32, 0x00410002u32, 0x00410100u32, 0x003E0000u32, 0x003E0100u32, 0x003F0001u32, 0x003F0002u32,
+        0x003F0100u32, 0x00430000u32, 0x00430100u32, 0x00460000u32, 0x00460100u32, 0x00440000u32, 0x00440100u32, 0x00450000u32,
+        0x00450100u32, 0x00470001u32, 0x00470002u32, 0x00470100u32, 0x00480001u32, 0x00480002u32, 0x00480100u32, 0x00490007u32,
+        0x00490008u32, 0x00490009u32, 0x00490101u32, 0x00490102u32, 0x004A0007u32, 0x004A0008u32, 0x004A0009u32, 0x004A0101u32,
+        0x004A0102u32, 0x004B0001u32, 0x004B0003u32, 0x004B0004u32, 0x004B0101u32, 0x004B0102u32, 0x004C0001u32, 0x004C0003u32,
+        0x004C0004u32, 0x004C0101u32, 0x004C0102u32, 0x004D0001u32, 0x004D0003u32, 0x004D0004u32, 0x004D0101u32, 0x004D0102u32,
+        0x004E0001u32, 0x004E0002u32, 0x004E0101u32, 0x004E0102u32, 0x004F0000u32, 0x004F0100u32, 0x00500001u32, 0x00500002u32,
+        0x00500101u32, 0x00500102u32, 0x00510001u32, 0x00510002u32, 0x00510101u32, 0x00510102u32, 0x00520001u32, 0x00520002u32,
+        0x00520101u32, 0x00520102u32, 0x00530001u32, 0x00530002u32, 0x00530101u32, 0x00530102u32, 0x00540001u32, 0x00540002u32,
+        0x00540100u32, 0x00550001u32, 0x00550002u32, 0x00550100u32, 0x00560001u32, 0x00560002u32, 0x00560100u32, 0x00570010u32,
+        0x00570011u32, 0x00570012u32, 0x00570101u32, 0x00570102u32, 0x00580001u32, 0x00580002u32, 0x00580100u32, 0x00590000u32,
+        0x00590100u32, 0x005A0001u32, 0x005A0002u32, 0x005A0101u32, 0x005A0102u32, 0x005B0000u32, 0x005B0100u32, 0x005C0001u32,
+        0x005C0002u32, 0x005C0100u32, 0x005D0001u32, 0x005D0002u32, 0x005D0100u32, 0x005E0001u32, 0x005E0002u32, 0x005E0101u32,
+        0x005E0102u32, 0x005F0001u32, 0x005F0002u32, 0x005F0100u32, 0x0060000Au32, 0x0060000Bu32, 0x0060000Cu32, 0x0060000Eu32,
+        0x00600101u32, 0x00600102u32, 0x00610006u32, 0x00610001u32, 0x00610003u32, 0x00610004u32, 0x00610100u32, 0x00620001u32,
+        0x00620002u32, 0x00620101u32, 0x00620102u32, 0x00630007u32, 0x00630008u32, 0x00630009u32, 0x00630101u32, 0x00630102u32,
+        0x00640001u32, 0x00640002u32, 0x00640101u32, 0x00640102u32, 0x00650007u32, 0x00650008u32, 0x00650009u32, 0x00650101u32,
+        0x00650102u32, 0x00670000u32, 0x00670100u32, 0x00660001u32, 0x00660002u32, 0x00660101u32, 0x00660102u32, 0x00680001u32,
+        0x00680002u32, 0x00680101u32, 0x00680102u32, 0x00690001u32, 0x00690002u32, 0x00690101u32, 0x00690102u32,
+    ]
+}
+
+/// Packed Cardano ledger cost-model parameter descriptors (351 slots).
+pub fn ledger_param_descriptors_v2() -> [u32; 351] {
+    [
+        0x00000001u32, 0x00000002u32, 0x00000101u32, 0x00000102u32, 0x000A0001u32, 0x000A0002u32, 0x000A0101u32, 0x000A0102u32,
+        0x00160001u32, 0x00160002u32, 0x00160101u32, 0x00160102u32, 0x00290000u32, 0x00290100u32, 0x00140001u32, 0x00140002u32,
+        0x00140100u32, 0x01060000u32, 0x01060100u32, 0x01070000u32, 0x01070100u32, 0x01020000u32, 0x01020100u32, 0x01040000u32,
+        0x01040100u32, 0x01050000u32, 0x01050100u32, 0x01030000u32, 0x01030100u32, 0x01000000u32, 0x01000100u32, 0x01010000u32,
+        0x01010100u32, 0x00240000u32, 0x00240100u32, 0x001F0000u32, 0x001F0100u32, 0x001B0000u32, 0x001B0100u32, 0x000B0001u32,
+        0x000B0002u32, 0x000B0101u32, 0x000B0102u32, 0x00250000u32, 0x00250100u32, 0x00190001u32, 0x00190002u32, 0x00190101u32,
+        0x00190102u32, 0x00030006u32, 0x00030001u32, 0x00030002u32, 0x00030101u32, 0x00030105u32, 0x00030102u32, 0x00180001u32,
+        0x00180002u32, 0x00180101u32, 0x00180102u32, 0x000F0006u32, 0x000F0001u32, 0x000F0002u32, 0x000F0100u32, 0x002F0001u32,
+        0x002F0002u32, 0x002F0100u32, 0x00070001u32, 0x00070002u32, 0x00070100u32, 0x00170006u32, 0x00170001u32, 0x00170002u32,
+        0x00170100u32, 0x001D0000u32, 0x001D0100u32, 0x00210000u32, 0x00210100u32, 0x00280000u32, 0x00280100u32, 0x001A0000u32,
+        0x001A0100u32, 0x000E0000u32, 0x000E0100u32, 0x000D0000u32, 0x000D0100u32, 0x00100001u32, 0x00100002u32, 0x00100100u32,
+        0x00110001u32, 0x00110002u32, 0x00110100u32, 0x00090001u32, 0x00090002u32, 0x00090100u32, 0x00080001u32, 0x00080002u32,
+        0x00080100u32, 0x00270000u32, 0x00270100u32, 0x00260000u32, 0x00260100u32, 0x00200000u32, 0x00200100u32, 0x00310000u32,
+        0x00310100u32, 0x00320000u32, 0x00320100u32, 0x00300000u32, 0x00300100u32, 0x00060006u32, 0x00060001u32, 0x00060002u32,
+        0x00060101u32, 0x00060105u32, 0x00060102u32, 0x00020001u32, 0x00020002u32, 0x00020101u32, 0x00020102u32, 0x00230000u32,
+        0x00230100u32, 0x00040006u32, 0x00040001u32, 0x00040002u32, 0x00040101u32, 0x00040105u32, 0x00040102u32, 0x00050006u32,
+        0x00050001u32, 0x00050002u32, 0x00050101u32, 0x00050105u32, 0x00050102u32, 0x00330001u32, 0x00330002u32, 0x00330101u32,
+        0x00330102u32, 0x00120001u32, 0x00120002u32, 0x00120100u32, 0x00130001u32, 0x00130002u32, 0x00130100u32, 0x000C0001u32,
+        0x000C0002u32, 0x000C0101u32, 0x000C0102u32, 0x001E0000u32, 0x001E0100u32, 0x00010001u32, 0x00010002u32, 0x00010101u32,
+        0x00010102u32, 0x00220000u32, 0x00220100u32, 0x001C0000u32, 0x001C0100u32, 0x002E0000u32, 0x002E0100u32, 0x002A0000u32,
+        0x002A0100u32, 0x002D0000u32, 0x002D0100u32, 0x002C0000u32, 0x002C0100u32, 0x002B0000u32, 0x002B0100u32, 0x00340000u32,
+        0x00340100u32, 0x00150001u32, 0x00150002u32, 0x00150100u32, 0x00350001u32, 0x00350002u32, 0x00350100u32, 0x00490007u32,
+        0x00490008u32, 0x00490009u32, 0x00490101u32, 0x00490102u32, 0x004A0007u32, 0x004A0008u32, 0x004A0009u32, 0x004A0101u32,
+        0x004A0102u32, 0x01080000u32, 0x01080100u32, 0x01090000u32, 0x01090100u32, 0x00360000u32, 0x00360100u32, 0x003B0000u32,
+        0x003B0100u32, 0x00390000u32, 0x00390100u32, 0x003A0001u32, 0x003A0002u32, 0x003A0100u32, 0x00370000u32, 0x00370100u32,
+        0x00380001u32, 0x00380002u32, 0x00380100u32, 0x003C0000u32, 0x003C0100u32, 0x003D0000u32, 0x003D0100u32, 0x00420000u32,
+        0x00420100u32, 0x00400000u32, 0x00400100u32, 0x00410001u32, 0x00410002u32, 0x00410100u32, 0x003E0000u32, 0x003E0100u32,
+        0x003F0001u32, 0x003F0002u32, 0x003F0100u32, 0x00430000u32, 0x00430100u32, 0x00460000u32, 0x00460100u32, 0x00440000u32,
+        0x00440100u32, 0x00450000u32, 0x00450100u32, 0x00470001u32, 0x00470002u32, 0x00470100u32, 0x00480001u32, 0x00480002u32,
+        0x00480100u32, 0x004B0001u32, 0x004B0003u32, 0x004B0004u32, 0x004B0101u32, 0x004B0102u32, 0x004C0001u32, 0x004C0003u32,
+        0x004C0004u32, 0x004C0101u32, 0x004C0102u32, 0x004D0001u32, 0x004D0003u32, 0x004D0004u32, 0x004D0101u32, 0x004D0102u32,
+        0x004E0001u32, 0x004E0002u32, 0x004E0101u32, 0x004E0102u32, 0x004F0000u32, 0x004F0100u32, 0x00500001u32, 0x00500002u32,
+        0x00500101u32, 0x00500102u32, 0x00510001u32, 0x00510002u32, 0x00510101u32, 0x00510102u32, 0x00520001u32, 0x00520002u32,
+        0x00520101u32, 0x00520102u32, 0x00530001u32, 0x00530002u32, 0x00530101u32, 0x00530102u32, 0x00540001u32, 0x00540002u32,
+        0x00540100u32, 0x00550001u32, 0x00550002u32, 0x00550100u32, 0x00560001u32, 0x00560002u32, 0x00560100u32, 0x00570010u32,
+        0x00570011u32, 0x00570012u32, 0x00570101u32, 0x00570102u32, 0x00580001u32, 0x00580002u32, 0x00580100u32, 0x00590000u32,
+        0x00590100u32, 0x005A0001u32, 0x005A0002u32, 0x005A0101u32, 0x005A0102u32, 0x005B0000u32, 0x005B0100u32, 0x005C0001u32,
+        0x005C0002u32, 0x005C0100u32, 0x005D0001u32, 0x005D0002u32, 0x005D0100u32, 0x005E0001u32, 0x005E0002u32, 0x005E0101u32,
+        0x005E0102u32, 0x005F0001u32, 0x005F0002u32, 0x005F0100u32, 0x0060000Au32, 0x0060000Bu32, 0x0060000Cu32, 0x0060000Eu32,
+        0x00600101u32, 0x00600102u32, 0x00610006u32, 0x00610001u32, 0x00610003u32, 0x00610004u32, 0x00610100u32, 0x00620001u32,
+        0x00620002u32, 0x00620101u32, 0x00620102u32, 0x00630007u32, 0x00630008u32, 0x00630009u32, 0x00630101u32, 0x00630102u32,
+        0x00640001u32, 0x00640002u32, 0x00640101u32, 0x00640102u32, 0x00650007u32, 0x00650008u32, 0x00650009u32, 0x00650101u32,
+        0x00650102u32, 0x00670000u32, 0x00670100u32, 0x00660001u32, 0x00660002u32, 0x00660101u32, 0x00660102u32, 0x00680001u32,
+        0x00680002u32, 0x00680101u32, 0x00680102u32, 0x00690001u32, 0x00690002u32, 0x00690101u32, 0x00690102u32,
+    ]
+}
+
+/// Packed Cardano ledger cost-model parameter descriptors (369 slots).
+pub fn ledger_param_descriptors_v3() -> [u32; 369] {
+    [
+        0x00000001u32, 0x00000002u32, 0x00000101u32, 0x00000102u32, 0x000A0001u32, 0x000A0002u32, 0x000A0101u32, 0x000A0102u32,
+        0x00160001u32, 0x00160002u32, 0x00160101u32, 0x00160102u32, 0x00290000u32, 0x00290100u32, 0x00140001u32, 0x00140002u32,
+        0x00140100u32, 0x01060000u32, 0x01060100u32, 0x01070000u32, 0x01070100u32, 0x01020000u32, 0x01020100u32, 0x01040000u32,
+        0x01040100u32, 0x01050000u32, 0x01050100u32, 0x01030000u32, 0x01030100u32, 0x01000000u32, 0x01000100u32, 0x01010000u32,
+        0x01010100u32, 0x00240000u32, 0x00240100u32, 0x001F0000u32, 0x001F0100u32, 0x001B0000u32, 0x001B0100u32, 0x000B0001u32,
+        0x000B0002u32, 0x000B0101u32, 0x000B0102u32, 0x00250000u32, 0x00250100u32, 0x00190001u32, 0x00190002u32, 0x00190101u32,
+        0x00190102u32, 0x00030006u32, 0x0003000Au32, 0x0003000Cu32, 0x0003000Fu32, 0x0003000Bu32, 0x0003000Eu32, 0x0003000Du32,
+        0x00030005u32, 0x00030101u32, 0x00030105u32, 0x00030102u32, 0x00180001u32, 0x00180002u32, 0x00180101u32, 0x00180102u32,
+        0x000F0006u32, 0x000F0001u32, 0x000F0002u32, 0x000F0100u32, 0x002F0001u32, 0x002F0002u32, 0x002F0100u32, 0x00070001u32,
+        0x00070002u32, 0x00070100u32, 0x00170006u32, 0x00170001u32, 0x00170002u32, 0x00170100u32, 0x001D0000u32, 0x001D0100u32,
+        0x00210000u32, 0x00210100u32, 0x00280000u32, 0x00280100u32, 0x001A0000u32, 0x001A0100u32, 0x000E0000u32, 0x000E0100u32,
+        0x000D0000u32, 0x000D0100u32, 0x00100001u32, 0x00100002u32, 0x00100100u32, 0x00110001u32, 0x00110002u32, 0x00110100u32,
+        0x00090001u32, 0x00090002u32, 0x00090100u32, 0x00080001u32, 0x00080002u32, 0x00080100u32, 0x00270000u32, 0x00270100u32,
+        0x00260000u32, 0x00260100u32, 0x00200000u32, 0x00200100u32, 0x00310000u32, 0x00310100u32, 0x00320000u32, 0x00320100u32,
+        0x00300000u32, 0x00300100u32, 0x00060006u32, 0x0006000Au32, 0x0006000Cu32, 0x0006000Fu32, 0x0006000Bu32, 0x0006000Eu32,
+        0x0006000Du32, 0x00060005u32, 0x00060101u32, 0x00060102u32, 0x00020001u32, 0x00020002u32, 0x00020101u32, 0x00020102u32,
+        0x00230000u32, 0x00230100u32, 0x00040006u32, 0x0004000Au32, 0x0004000Cu32, 0x0004000Fu32, 0x0004000Bu32, 0x0004000Eu32,
+        0x0004000Du32, 0x00040005u32, 0x00040101u32, 0x00040105u32, 0x00040102u32, 0x00050006u32, 0x0005000Au32, 0x0005000Cu32,
+        0x0005000Fu32, 0x0005000Bu32, 0x0005000Eu32, 0x0005000Du32, 0x00050005u32, 0x00050101u32, 0x00050102u32, 0x00330001u32,
+        0x00330002u32, 0x00330101u32, 0x00330102u32, 0x00120001u32, 0x00120002u32, 0x00120100u32, 0x00130001u32, 0x00130002u32,
+        0x00130100u32, 0x000C0001u32, 0x000C0002u32, 0x000C0101u32, 0x000C0102u32, 0x001E0000u32, 0x001E0100u32, 0x00010001u32,
+        0x00010002u32, 0x00010101u32, 0x00010102u32, 0x00220000u32, 0x00220100u32, 0x001C0000u32, 0x001C0100u32, 0x002E0000u32,
+        0x002E0100u32, 0x002A0000u32, 0x002A0100u32, 0x002D0000u32, 0x002D0100u32, 0x002C0000u32, 0x002C0100u32, 0x002B0000u32,
+        0x002B0100u32, 0x00340000u32, 0x00340100u32, 0x00150001u32, 0x00150002u32, 0x00150100u32, 0x00350001u32, 0x00350002u32,
+        0x00350100u32, 0x01080000u32, 0x01080100u32, 0x01090000u32, 0x01090100u32, 0x00360000u32, 0x00360100u32, 0x003B0000u32,
+        0x003B0100u32, 0x00390000u32, 0x00390100u32, 0x003A0001u32, 0x003A0002u32, 0x003A0100u32, 0x00370000u32, 0x00370100u32,
+        0x00380001u32, 0x00380002u32, 0x00380100u32, 0x003C0000u32, 0x003C0100u32, 0x003D0000u32, 0x003D0100u32, 0x00420000u32,
+        0x00420100u32, 0x00400000u32, 0x00400100u32, 0x00410001u32, 0x00410002u32, 0x00410100u32, 0x003E0000u32, 0x003E0100u32,
+        0x003F0001u32, 0x003F0002u32, 0x003F0100u32, 0x00430000u32, 0x00430100u32, 0x00460000u32, 0x00460100u32, 0x00440000u32,
+        0x00440100u32, 0x00450000u32, 0x00450100u32, 0x00470001u32, 0x00470002u32, 0x00470100u32, 0x00480001u32, 0x00480002u32,
+        0x00480100u32, 0x00490007u32, 0x00490008u32, 0x00490009u32, 0x00490101u32, 0x00490102u32, 0x004A0007u32, 0x004A0008u32,
+        0x004A0009u32, 0x004A0101u32, 0x004A0102u32, 0x004B0001u32, 0x004B0003u32, 0x004B0004u32, 0x004B0101u32, 0x004B0102u32,
+        0x004C0001u32, 0x004C0003u32, 0x004C0004u32, 0x004C0101u32, 0x004C0102u32, 0x004D0001u32, 0x004D0003u32, 0x004D0004u32,
+        0x004D0101u32, 0x004D0102u32, 0x004E0001u32, 0x004E0002u32, 0x004E0101u32, 0x004E0102u32, 0x004F0000u32, 0x004F0100u32,
+        0x00500001u32, 0x00500002u32, 0x00500101u32, 0x00500102u32, 0x00510001u32, 0x00510002u32, 0x00510101u32, 0x00510102u32,
+        0x00520001u32, 0x00520002u32, 0x00520101u32, 0x00520102u32, 0x00530001u32, 0x00530002u32, 0x00530101u32, 0x00530102u32,
+        0x00540001u32, 0x00540002u32, 0x00540100u32, 0x00550001u32, 0x00550002u32, 0x00550100u32, 0x00560001u32, 0x00560002u32,
+        0x00560100u32, 0x00570010u32, 0x00570011u32, 0x00570012u32, 0x00570101u32, 0x00570102u32, 0x00580001u32, 0x00580002u32,
+        0x00580100u32, 0x00590000u32, 0x00590100u32, 0x005A0001u32, 0x005A0002u32, 0x005A0101u32, 0x005A0102u32, 0x005B0000u32,
+        0x005B0100u32, 0x005C0001u32, 0x005C0002u32, 0x005C0100u32, 0x005D0001u32, 0x005D0002u32, 0x005D0100u32, 0x005E0001u32,
+        0x005E0002u32, 0x005E0101u32, 0x005E0102u32, 0x005F0001u32, 0x005F0002u32, 0x005F0100u32, 0x0060000Au32, 0x0060000Bu32,
+        0x0060000Cu32, 0x0060000Eu32, 0x00600101u32, 0x00600102u32, 0x00610006u32, 0x00610001u32, 0x00610003u32, 0x00610004u32,
+        0x00610100u32, 0x00620001u32, 0x00620002u32, 0x00620101u32, 0x00620102u32, 0x00630007u32, 0x00630008u32, 0x00630009u32,
+        0x00630101u32, 0x00630102u32, 0x00640001u32, 0x00640002u32, 0x00640101u32, 0x00640102u32, 0x00650007u32, 0x00650008u32,
+        0x00650009u32, 0x00650101u32, 0x00650102u32, 0x00670000u32, 0x00670100u32, 0x00660001u32, 0x00660002u32, 0x00660101u32,
+        0x00660102u32, 0x00680001u32, 0x00680002u32, 0x00680101u32, 0x00680102u32, 0x00690001u32, 0x00690002u32, 0x00690101u32,
+        0x00690102u32,
+    ]
+}
