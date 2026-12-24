@@ -1,0 +1,647 @@
+namespace uplc
+
+/// Outcome of a UPLC bytecode VM evaluation.
+@derive(Copy, Eq, Show)
+pub struct EvalResult {
+    pub value: Val,
+    pub spent: ExBudget,
+    pub remaining: ExBudget,
+    pub steps: u64,
+}
+
+/// Apply a forced `Val` (either `Delay` -> compute `body_pc` or `Builtin0` with `forces_rem > 0`).
+/// Returns `(is_computing, next_pc, next_env, next_val)`.
+@inline
+priv fn step_force(v: Val) -> (bool, u32, u32, Val) fails { EvalError } {
+    let t = v.tag()
+    if t == VAL_DELAY {
+        return (true, v.handle(), v.hi28(), Val.unit())
+    }
+    if t == VAL_BUILTIN0 {
+        let forces = v.builtin0_forces()
+        if forces == 0u8 {
+            fail .ForceOnNonDelay
+        }
+        let next_v = Val.from_builtin0(v.builtin0_fun(), forces - 1u8, v.builtin0_args())
+        return (false, 0u32, 0u32, next_v)
+    }
+    fail .ForceOnNonDelay
+}
+
+/// Apply function value `fn_val` to argument value `arg_val`.
+/// Returns `(is_computing, next_pc, next_env, next_val)`.
+@inline
+priv fn step_apply(
+    mut arena: VmArena,
+    plutus_ver: PlutusVersion,
+    fn_val: Val,
+    arg_val: Val,
+    mut cpu_rem: i64,
+    mut mem_rem: i64,
+) -> (bool, u32, u32, Val) needs { Crypto } fails { EvalError } {
+    let ft = fn_val.tag()
+    if ft == VAL_LAM {
+        let new_env = arena.env_push(fn_val.hi28(), arg_val)
+        return (true, fn_val.handle(), new_env, Val.unit())
+    }
+    if ft == VAL_BUILTIN0 {
+        let forces = fn_val.builtin0_forces()
+        if forces != 0u8 {
+            fail .BuiltinArityError(fn_val.builtin0_fun())
+        }
+        let fun = fn_val.builtin0_fun()
+        let rem = fn_val.builtin0_args()
+        if rem == 1u8 {
+            // 1-arg builtin: dispatch immediately with ZERO BuiltinPartial allocation!
+            let res = eval_builtin(
+                mut arena,
+                fun,
+                plutus_ver,
+                arg_val,
+                Val.unit(),
+                Val.unit(),
+                Val.unit(),
+                Val.unit(),
+                Val.unit(),
+                mut cpu_rem,
+                mut mem_rem,
+            )?
+            return (false, 0u32, 0u32, res)
+        }
+        let pid = arena.builtin_partials.len().to_u32()
+        arena.builtin_partials.push(BuiltinPartial {
+            fun,
+            args_rem: rem - 1u8,
+            argc: 1u8,
+            pad: 0u8,
+            prev: NONE_IDX,
+            arg: arg_val,
+        })
+        return (false, 0u32, 0u32, Val.from_builtin_partial(pid))
+    }
+    if ft == VAL_BUILTIN_PARTIAL {
+        let pid = fn_val.handle()
+        let bp = arena.builtin_partials.view_of()
+        let pidx = pid.to_u64()
+        let fun = bp.fun[pidx]
+        let rem = bp.args_rem[pidx]
+        let argc = bp.argc[pidx]
+        if rem == 1u8 {
+            // Saturated! Gather 1..5 prior arguments from contiguous parent chain into registers.
+            let a0 = Val.unit()
+            let a1 = Val.unit()
+            let a2 = Val.unit()
+            let a3 = Val.unit()
+            let a4 = Val.unit()
+            let a5 = Val.unit()
+            match argc {
+                1 => {
+                    a0 = bp.arg[pidx]
+                    a1 = arg_val
+                }
+                2 => {
+                    let p0 = bp.prev[pidx].to_u64()
+                    a0 = bp.arg[p0]
+                    a1 = bp.arg[pidx]
+                    a2 = arg_val
+                }
+                5 => {
+                    // chooseData (6 total args)
+                    let p3 = bp.prev[pidx].to_u64()
+                    let p2 = bp.prev[p3].to_u64()
+                    let p1 = bp.prev[p2].to_u64()
+                    let p0 = bp.prev[p1].to_u64()
+                    a0 = bp.arg[p0]
+                    a1 = bp.arg[p1]
+                    a2 = bp.arg[p2]
+                    a3 = bp.arg[p3]
+                    a4 = bp.arg[pidx]
+                    a5 = arg_val
+                }
+                _ => {
+                    // Generic fallback for any 3/4-arg partial
+                    let cur = pid
+                    let pos = argc
+                    while cur != NONE_IDX {
+                        pos -= 1u8
+                        let cidx = cur.to_u64()
+                        let av = bp.arg[cidx]
+                        if pos == 0u8 { a0 = av }
+                        else if pos == 1u8 { a1 = av }
+                        else if pos == 2u8 { a2 = av }
+                        else if pos == 3u8 { a3 = av }
+                        else if pos == 4u8 { a4 = av }
+                        cur = bp.prev[cidx]
+                    }
+                    if argc == 3u8 { a3 = arg_val }
+                    else if argc == 4u8 { a4 = arg_val }
+                }
+            }
+            let res = eval_builtin(
+                mut arena,
+                fun,
+                plutus_ver,
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                mut cpu_rem,
+                mut mem_rem,
+            )?
+            return (false, 0u32, 0u32, res)
+        }
+        let next_pid = arena.builtin_partials.len().to_u32()
+        arena.builtin_partials.push(BuiltinPartial {
+            fun,
+            args_rem: rem - 1u8,
+            argc: argc + 1u8,
+            pad: 0u8,
+            prev: pid,
+            arg: arg_val,
+        })
+        return (false, 0u32, 0u32, Val.from_builtin_partial(next_pid))
+    }
+    fail .NonFunctionalApplication
+}
+
+/// Execute a compiled linearized `ProgramIR` over `arena` with exact CEK semantics & ExBudget.
+pub fn run_ir(
+    ir: ProgramIR,
+    mut arena: VmArena,
+    initial_budget: ExBudget,
+    costs: MachineCosts,
+    plutus_ver: PlutusVersion,
+) -> EvalResult needs { Crypto } fails { EvalError } {
+    let cpu_rem = initial_budget.cpu - costs.startup.cpu
+    let mem_rem = initial_budget.mem - costs.startup.mem
+    if cpu_rem < 0i64 || mem_rem < 0i64 {
+        fail .OutOfBudget
+    }
+
+    let code = ir.code.view_of()
+    let consts = ir.consts.view_of()
+    let branch_pcs = ir.branch_pcs.view_of()
+    let constr_tags = ir.constr_tags.view_of()
+    let constr_descs = ir.constr_descs.view_of()
+
+    let pc: u32 = ir.entry_pc
+    let env: u32 = 0u32
+    let val: Val = Val.unit()
+    let computing: bool = true
+    let steps: u64 = 0u64
+
+    loop {
+        if computing {
+            let ins = code[pc.to_u64()]
+            steps += 1u64
+            match ins.op {
+                0 => {
+                    // OP_VAR
+                    cpu_rem -= costs.var_cost.cpu
+                    mem_rem -= costs.var_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let .Some(v) = arena.env_lookup(env, ins.arg) else {
+                        fail .UnboundVariable(ins.arg)
+                    }
+                    val = v
+                    computing = false
+                }
+                1 => {
+                    // OP_CONST
+                    cpu_rem -= costs.const_cost.cpu
+                    mem_rem -= costs.const_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    val = consts[ins.arg.to_u64()]
+                    computing = false
+                }
+                2 => {
+                    // OP_BUILTIN
+                    cpu_rem -= costs.builtin_cost.cpu
+                    mem_rem -= costs.builtin_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let forces = (ins.aux16 >> 8u16).to_u8()
+                    let arity = (ins.aux16 & 0xFFu16).to_u8()
+                    val = Val.from_builtin0(ins.aux8, forces, arity)
+                    computing = false
+                }
+                3 => {
+                    // OP_LAM (zero-allocation 64-bit inline closure!)
+                    cpu_rem -= costs.lam_cost.cpu
+                    mem_rem -= costs.lam_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    val = Val.from_lam(ins.arg, env)
+                    computing = false
+                }
+                4 => {
+                    // OP_DELAY (zero-allocation 64-bit inline thunk!)
+                    cpu_rem -= costs.delay_cost.cpu
+                    mem_rem -= costs.delay_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    val = Val.from_delay(ins.arg, env)
+                    computing = false
+                }
+                5 => {
+                    // OP_FORCE: push FRAME_FORCE and fall through to pc + 1
+                    cpu_rem -= costs.force_cost.cpu
+                    mem_rem -= costs.force_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    arena.frames.push(Frame {
+                        kind: FRAME_FORCE,
+                        pad0: 0,
+                        aux16: 0,
+                        aux32: 0,
+                        payload: 0u64,
+                    })
+                    pc += 1u32
+                }
+                6 => {
+                    // OP_APPLY: push FRAME_APPLY_ARG(arg_pc, env) and fall through to pc + 1
+                    cpu_rem -= costs.apply_cost.cpu
+                    mem_rem -= costs.apply_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    arena.frames.push(Frame {
+                        kind: FRAME_APPLY_ARG,
+                        pad0: 0,
+                        aux16: 0,
+                        aux32: 0,
+                        payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
+                    })
+                    pc += 1u32
+                }
+                7 => {
+                    // OP_ERROR
+                    fail .ErrorTerm
+                }
+                8 => {
+                    // OP_CONSTR_EMPTY
+                    cpu_rem -= costs.constr_cost.cpu
+                    mem_rem -= costs.constr_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let ctag = constr_tags[ins.arg.to_u64()]
+                    let empty_fields: [Val] = []
+                    val = arena.mk_constr(ctag, empty_fields)
+                    computing = false
+                }
+                9 => {
+                    // OP_CONSTR: push FRAME_CONSTR and fall through to field 0 at pc + 1
+                    cpu_rem -= costs.constr_cost.cpu
+                    mem_rem -= costs.constr_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let acc_start = arena.constr_acc.len().to_u32()
+                    arena.frames.push(Frame {
+                        kind: FRAME_CONSTR,
+                        pad0: 0,
+                        aux16: 0u16,
+                        aux32: acc_start,
+                        payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
+                    })
+                    pc += 1u32
+                }
+                10 => {
+                    // OP_CASE: push FRAME_CASE and fall through to scrutinee at pc + 1
+                    cpu_rem -= costs.case_cost.cpu
+                    mem_rem -= costs.case_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    arena.frames.push(Frame {
+                        kind: FRAME_CASE,
+                        pad0: 0,
+                        aux16: ins.aux16,
+                        aux32: 0,
+                        payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
+                    })
+                    pc += 1u32
+                }
+                11 => {
+                    // OP_FORCE_BUILTIN superinstruction: exact force_count * force + builtin cost
+                    let nforces = ins.aux16.to_i64()
+                    cpu_rem -= costs.force_cost.cpu * nforces + costs.builtin_cost.cpu
+                    mem_rem -= costs.force_cost.mem * nforces + costs.builtin_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let btag = ins.aux8
+                    let rem_forces = builtin_forces(btag) - ins.aux16.to_u8()
+                    val = Val.from_builtin0(btag, rem_forces, builtin_arity(btag))
+                    computing = false
+                }
+                12 => {
+                    // OP_FORCE_VAR superinstruction: exact force + var cost, zero frame push/pop
+                    cpu_rem -= costs.force_cost.cpu + costs.var_cost.cpu
+                    mem_rem -= costs.force_cost.mem + costs.var_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let .Some(v) = arena.env_lookup(env, ins.arg) else {
+                        fail .UnboundVariable(ins.arg)
+                    }
+                    let (nc, npc, nenv, nval) = step_force(v)?
+                    computing = nc
+                    pc = npc
+                    env = nenv
+                    val = nval
+                }
+                13 => {
+                    // OP_APPLY_VAR: push FRAME_APPLY_ARG_VAR and fall through
+                    cpu_rem -= costs.apply_cost.cpu
+                    mem_rem -= costs.apply_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    arena.frames.push(Frame {
+                        kind: FRAME_APPLY_ARG_VAR,
+                        pad0: 0,
+                        aux16: 0,
+                        aux32: 0,
+                        payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
+                    })
+                    pc += 1u32
+                }
+                14 => {
+                    // OP_APPLY_CONST: push FRAME_APPLY_ARG_CONST and fall through
+                    cpu_rem -= costs.apply_cost.cpu
+                    mem_rem -= costs.apply_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    arena.frames.push(Frame {
+                        kind: FRAME_APPLY_ARG_CONST,
+                        pad0: 0,
+                        aux16: 0,
+                        aux32: 0,
+                        payload: ins.arg.to_u64(),
+                    })
+                    pc += 1u32
+                }
+                15 => {
+                    // OP_APPLY_LAM: push FRAME_APPLY_ARG_LAM and fall through
+                    cpu_rem -= costs.apply_cost.cpu
+                    mem_rem -= costs.apply_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    arena.frames.push(Frame {
+                        kind: FRAME_APPLY_ARG_LAM,
+                        pad0: 0,
+                        aux16: 0,
+                        aux32: 0,
+                        payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
+                    })
+                    pc += 1u32
+                }
+                16 => {
+                    // OP_APPLY_DELAY: push FRAME_APPLY_ARG_DELAY and fall through
+                    cpu_rem -= costs.apply_cost.cpu
+                    mem_rem -= costs.apply_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    arena.frames.push(Frame {
+                        kind: FRAME_APPLY_ARG_DELAY,
+                        pad0: 0,
+                        aux16: 0,
+                        aux32: 0,
+                        payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
+                    })
+                    pc += 1u32
+                }
+                _ => fail .ErrorTerm
+            }
+        } else {
+            // Return phase: pop top 16-byte frame in 1 Vec load + 1 truncate!
+            let flen = arena.frames.len()
+            if flen == 0u64 {
+                let remaining = ExBudget { cpu: cpu_rem, mem: mem_rem }
+                let spent = ExBudget {
+                    cpu: initial_budget.cpu - cpu_rem,
+                    mem: initial_budget.mem - mem_rem,
+                }
+                return EvalResult { value: val, spent, remaining, steps }
+            }
+            let top = flen - 1u64
+            let fr = arena.frames[top]
+            arena.frames.truncate(top)
+
+            match fr.kind {
+                0 => {
+                    // FRAME_FORCE
+                    let (nc, npc, nenv, nval) = step_force(val)?
+                    computing = nc
+                    pc = npc
+                    env = nenv
+                    val = nval
+                }
+                1 => {
+                    // FRAME_APPLY_ARG: [_ (arg_pc, env)] -> push [val _], compute arg_pc
+                    arena.frames.push(Frame {
+                        kind: FRAME_APPLY_FUN,
+                        pad0: 0,
+                        aux16: 0,
+                        aux32: 0,
+                        payload: val.bits,
+                    })
+                    pc = (fr.payload & 0xFFFF_FFFFu64).to_u32()
+                    env = (fr.payload >> 32u64).to_u32()
+                    computing = true
+                }
+                2 => {
+                    // FRAME_APPLY_FUN: [fval _] <- val
+                    let (nc, npc, nenv, nval) = step_apply(
+                        mut arena,
+                        plutus_ver,
+                        Val { bits: fr.payload },
+                        val,
+                        mut cpu_rem,
+                        mut mem_rem,
+                    )?
+                    computing = nc
+                    pc = npc
+                    env = nenv
+                    val = nval
+                }
+                3 => {
+                    // FRAME_APPLY_VAL: [_ fval] <- val (from `case`)
+                    let (nc, npc, nenv, nval) = step_apply(
+                        mut arena,
+                        plutus_ver,
+                        val,
+                        Val { bits: fr.payload },
+                        mut cpu_rem,
+                        mut mem_rem,
+                    )?
+                    computing = nc
+                    pc = npc
+                    env = nenv
+                    val = nval
+                }
+                4 => {
+                    // FRAME_CONSTR
+                    arena.constr_acc.push(val)
+                    let desc_idx = (fr.payload & 0xFFFF_FFFFu64)
+                    let fenv = (fr.payload >> 32u64).to_u32()
+                    let rest_off = constr_descs.rest_off[desc_idx]
+                    let rest_len = constr_descs.rest_len[desc_idx]
+                    let next_i = fr.aux16.to_u32()
+                    if next_i < rest_len {
+                        arena.frames.push(Frame {
+                            kind: FRAME_CONSTR,
+                            pad0: 0,
+                            aux16: (next_i + 1u32).to_u16(),
+                            aux32: fr.aux32,
+                            payload: fr.payload,
+                        })
+                        pc = branch_pcs[(rest_off + next_i).to_u64()]
+                        env = fenv
+                        computing = true
+                    } else {
+                        let ctag = constr_descs.tag[desc_idx]
+                        let acc_start = fr.aux32.to_u64()
+                        let total = arena.constr_acc.len()
+                        let slice_len = total - acc_start
+                        let off = arena.val_slab.len().to_u32()
+                        for i in acc_start..total {
+                            arena.val_slab.push(arena.constr_acc[i])
+                        }
+                        arena.constr_acc.truncate(acc_start)
+                        let cid = arena.constr_vals.len().to_u32()
+                        arena.constr_vals.push(ConstrVal {
+                            tag: ctag,
+                            fields_off: off,
+                            fields_len: slice_len.to_u32(),
+                        })
+                        val = Val.from_constr(cid)
+                        computing = false
+                    }
+                }
+                5 => {
+                    // FRAME_CASE
+                    if val.tag() != VAL_CONSTR {
+                        fail .CaseOnNonConstr
+                    }
+                    let cid = val.handle().to_u64()
+                    let ctag = arena.constr_vals.view_of().tag[cid]
+                    let foff = arena.constr_vals.view_of().fields_off[cid].to_u64()
+                    let flen_c = arena.constr_vals.view_of().fields_len[cid].to_u64()
+                    let num_branches = fr.aux16.to_u64()
+                    if ctag >= num_branches {
+                        fail .CaseBranchOutOfBounds(ctag)
+                    }
+                    let i = flen_c
+                    while i > 0u64 {
+                        i -= 1u64
+                        let fv_i = arena.val_slab[foff + i]
+                        arena.frames.push(Frame {
+                            kind: FRAME_APPLY_VAL,
+                            pad0: 0,
+                            aux16: 0,
+                            aux32: 0,
+                            payload: fv_i.bits,
+                        })
+                    }
+                    let boff = fr.payload & 0xFFFF_FFFFu64
+                    pc = branch_pcs[boff + ctag]
+                    env = (fr.payload >> 32u64).to_u32()
+                    computing = true
+                }
+                6 => {
+                    // FRAME_APPLY_ARG_VAR: inline var lookup + immediate apply!
+                    cpu_rem -= costs.var_cost.cpu
+                    mem_rem -= costs.var_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let db_idx = (fr.payload & 0xFFFF_FFFFu64).to_u32()
+                    let fenv = (fr.payload >> 32u64).to_u32()
+                    let .Some(arg_v) = arena.env_lookup(fenv, db_idx) else {
+                        fail .UnboundVariable(db_idx)
+                    }
+                    let (nc, npc, nenv, nval) = step_apply(
+                        mut arena,
+                        plutus_ver,
+                        val,
+                        arg_v,
+                        mut cpu_rem,
+                        mut mem_rem,
+                    )?
+                    computing = nc
+                    pc = npc
+                    env = nenv
+                    val = nval
+                }
+                7 => {
+                    // FRAME_APPLY_ARG_CONST: inline const load + immediate apply!
+                    cpu_rem -= costs.const_cost.cpu
+                    mem_rem -= costs.const_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let arg_v = consts[fr.payload]
+                    let (nc, npc, nenv, nval) = step_apply(
+                        mut arena,
+                        plutus_ver,
+                        val,
+                        arg_v,
+                        mut cpu_rem,
+                        mut mem_rem,
+                    )?
+                    computing = nc
+                    pc = npc
+                    env = nenv
+                    val = nval
+                }
+                8 => {
+                    // FRAME_APPLY_ARG_LAM: inline closure creation + immediate apply!
+                    cpu_rem -= costs.lam_cost.cpu
+                    mem_rem -= costs.lam_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let body_pc = (fr.payload & 0xFFFF_FFFFu64).to_u32()
+                    let fenv = (fr.payload >> 32u64).to_u32()
+                    let arg_v = Val.from_lam(body_pc, fenv)
+                    let (nc, npc, nenv, nval) = step_apply(
+                        mut arena,
+                        plutus_ver,
+                        val,
+                        arg_v,
+                        mut cpu_rem,
+                        mut mem_rem,
+                    )?
+                    computing = nc
+                    pc = npc
+                    env = nenv
+                    val = nval
+                }
+                9 => {
+                    // FRAME_APPLY_ARG_DELAY: inline delay creation + immediate apply!
+                    cpu_rem -= costs.delay_cost.cpu
+                    mem_rem -= costs.delay_cost.mem
+                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    let body_pc = (fr.payload & 0xFFFF_FFFFu64).to_u32()
+                    let fenv = (fr.payload >> 32u64).to_u32()
+                    let arg_v = Val.from_delay(body_pc, fenv)
+                    let (nc, npc, nenv, nval) = step_apply(
+                        mut arena,
+                        plutus_ver,
+                        val,
+                        arg_v,
+                        mut cpu_rem,
+                        mut mem_rem,
+                    )?
+                    computing = nc
+                    pc = npc
+                    env = nenv
+                    val = nval
+                }
+                _ => fail .ErrorTerm
+            }
+        }
+    }
+    // Unreachable
+    EvalResult { value: Val.unit(), spent: ExBudget { cpu: 0, mem: 0 }, remaining: initial_budget, steps }
+}
+
+/// Convenience helper: parse textual UPLC, compile to optimized IR, and evaluate with Plutus V3 defaults.
+pub fn eval_text(
+    source: str,
+    mut arena: VmArena,
+    budget: ExBudget,
+) -> EvalResult needs { Crypto } fails { ParseError, EvalError } {
+    let ast = parse_program(source, mut arena)?
+    let ir = compile_ir(ast, true)
+    run_ir(ir, mut arena, budget, MachineCosts.v3_default(), .V3)?
+}
+
+/// Convenience helper: decode Flat UPLC bytes, compile to optimized IR, and evaluate with Plutus V3 defaults.
+pub fn eval_flat(
+    bytes: [u8],
+    mut arena: VmArena,
+    budget: ExBudget,
+) -> EvalResult needs { Crypto } fails { FlatError, EvalError } {
+    let ast = flat_decode(bytes, mut arena, true)?
+    let ir = compile_ir(ast, true)
+    run_ir(ir, mut arena, budget, MachineCosts.v3_default(), .V3)?
+}

@@ -1,0 +1,98 @@
+namespace uplc
+
+priv const BENCH_FIB_15: str = """
+(program 1.1.0
+  [[(lam f [(lam x [f (lam v [[x x] v])]) (lam x [f (lam v [[x x] v])])])
+    (lam self (lam n
+      (force
+        [(force (builtin ifThenElse))
+          [(builtin lessThanEqualsInteger) n (con integer 1)]
+          (delay n)
+          (delay [(builtin addInteger)
+            [self [(builtin subtractInteger) n (con integer 1)]]
+            [self [(builtin subtractInteger) n (con integer 2)]]])])))]
+   (con integer 15)])
+"""
+
+priv const BENCH_SOP_LOOP_100: str = """
+(program 1.1.0
+  [[(lam f [(lam x [f (lam v [[x x] v])]) (lam x [f (lam v [[x x] v])])])
+    (lam self (lam pair
+      (case pair
+        (lam n (lam acc
+          (force
+            [(force (builtin ifThenElse))
+              [(builtin lessThanEqualsInteger) n (con integer 0)]
+              (delay acc)
+              (delay [self (constr 0 [(builtin subtractInteger) n (con integer 1)] [(builtin addInteger) acc n])])]))))))]
+   (constr 0 (con integer 100) (con integer 0))])
+"""
+
+priv const BENCH_DATA_HASH: str = """
+(program 1.1.0
+  [(builtin blake2b_256)
+    [(builtin serialiseData)
+      [(builtin constrData) (con integer 0)
+        [(force (builtin mkCons)) [(builtin iData) (con integer 123456789)]
+          [(force (builtin mkCons)) [(builtin bData) (con bytestring #deadbeefcafebabe0102030405060708)]
+            [(builtin mkNilData) (con unit ())]]]]]])
+"""
+
+priv fn bench_eval_loop(mut b: std.perf.Bencher, source: str, optimize: bool) -> u64 {
+    provide { PureCrypto } {
+        let arena = VmArena.new()
+        let parsed = try parse_program(source, mut arena)
+        let .Ok(ast) = parsed else { return 0u64 }
+        let ir = compile_ir(ast, optimize)
+        let mark = arena.mark()
+        let costs = MachineCosts.v3_default()
+        let budget = ExBudget.default_tx()
+        let acc = 0u64
+        while b.step() {
+            arena.reset_to(mark)
+            let res = try run_ir(ir, mut arena, budget, costs, .V3)
+            let .Ok(ev) = res else { break }
+            acc = acc.wrapping_add(ev.value.bits)
+        }
+        acc
+    }
+}
+
+/// Benchmark: Fibonacci(15) on superinstruction-optimized linearized bytecode IR (warm arena).
+pub fn bench_fib15_opt_ir(mut b: std.perf.Bencher) -> u64 {
+    bench_eval_loop(mut b, BENCH_FIB_15, true)
+}
+
+/// Benchmark: Fibonacci(15) on unoptimized raw CEK bytecode IR (baseline for superinstruction speedup).
+pub fn bench_fib15_raw_ir(mut b: std.perf.Bencher) -> u64 {
+    bench_eval_loop(mut b, BENCH_FIB_15, false)
+}
+
+/// Benchmark: 100-iteration SOP `constr`/`case` accumulator loop.
+pub fn bench_sop_loop_100(mut b: std.perf.Bencher) -> u64 {
+    bench_eval_loop(mut b, BENCH_SOP_LOOP_100, true)
+}
+
+/// Benchmark: Plutus Data construction + canonical CBOR serialiseData + BLAKE2b-256 hash.
+pub fn bench_data_serialise_blake2b(mut b: std.perf.Bencher) -> u64 {
+    bench_eval_loop(mut b, BENCH_DATA_HASH, true)
+}
+
+/// Benchmark: Flat binary decode + AST-to-IR compilation of Fibonacci(15).
+pub fn bench_flat_decode_and_compile(mut b: std.perf.Bencher) -> u64 {
+    let setup_arena = VmArena.new()
+    let parsed = try parse_program(BENCH_FIB_15, mut setup_arena)
+    let .Ok(setup_ast) = parsed else { return 0u64 }
+    let encoded = try flat_encode(setup_ast, mut setup_arena)
+    let .Ok(flat) = encoded else { return 0u64 }
+    let flat_view = flat.view_of()
+    let acc = 0u64
+    while b.step() {
+        let arena = VmArena.new()
+        let decoded = try flat_decode(flat_view, mut arena, true)
+        let .Ok(ast) = decoded else { break }
+        let ir = compile_ir(ast, true)
+        acc = acc.wrapping_add(ir.code.len())
+    }
+    acc
+}

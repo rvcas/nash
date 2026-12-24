@@ -1,0 +1,472 @@
+namespace uplc
+
+/// Error raised when decoding Plutus `Data` CBOR (Appendix B).
+@derive(Copy, Eq, Show)
+pub enum CborError {
+    UnexpectedEof,
+    InvalidMajor(u8),
+    InvalidAddInfo(u8),
+    ByteStringTooLong(u64),
+    InvalidTag(u64),
+    InvalidConstrForm,
+    TrailingBytes,
+    Overflow,
+}
+
+@derive(Copy)
+priv struct CborReader {
+    pub pos: u64,
+}
+
+priv fn cbor_read_u8(mut r: CborReader, data: [u8]) -> u8 fails { CborError } {
+    if r.pos >= data.len() {
+        fail .UnexpectedEof
+    }
+    let b = data[r.pos]
+    r.pos += 1
+    b
+}
+
+priv fn cbor_read_head(mut r: CborReader, data: [u8]) -> (u8, u64, bool) fails { CborError } {
+    let ib = cbor_read_u8(mut r, data)?
+    let major = ib >> 5u8
+    let ai = ib & 0x1Fu8
+    if ai < 24u8 {
+        return (major, ai.to_u64(), false)
+    }
+    if ai == 24u8 {
+        let v = cbor_read_u8(mut r, data)?.to_u64()
+        return (major, v, false)
+    }
+    if ai == 25u8 {
+        let b0 = cbor_read_u8(mut r, data)?.to_u64()
+        let b1 = cbor_read_u8(mut r, data)?.to_u64()
+        return (major, (b0 << 8u64) | b1, false)
+    }
+    if ai == 26u8 {
+        let b0 = cbor_read_u8(mut r, data)?.to_u64()
+        let b1 = cbor_read_u8(mut r, data)?.to_u64()
+        let b2 = cbor_read_u8(mut r, data)?.to_u64()
+        let b3 = cbor_read_u8(mut r, data)?.to_u64()
+        return (major, (b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3, false)
+    }
+    if ai == 27u8 {
+        let acc = 0u64
+        for _ in 0..8 {
+            let b = cbor_read_u8(mut r, data)?.to_u64()
+            acc = (acc << 8u64) | b
+        }
+        return (major, acc, false)
+    }
+    if ai == 31u8 {
+        return (major, 0u64, true)
+    }
+    fail .InvalidAddInfo(ai)
+}
+
+/// Decode a Plutus-restricted CBOR byte string (chunks <= 64 bytes) into `out`.
+priv fn cbor_read_restricted_bytes(
+    mut r: CborReader,
+    data: [u8],
+    mut out: Vec<u8>,
+) fails { CborError } {
+    let (major, len, indef) = cbor_read_head(mut r, data)?
+    if major != 2u8 {
+        fail .InvalidMajor(major)
+    }
+    if !indef {
+        if len > 64u64 {
+            fail .ByteStringTooLong(len)
+        }
+        if r.pos + len > data.len() {
+            fail .UnexpectedEof
+        }
+        for i in 0..len {
+            out.push(data[r.pos + i])
+        }
+        r.pos += len
+        return
+    }
+    loop {
+        if r.pos >= data.len() {
+            fail .UnexpectedEof
+        }
+        if data[r.pos] == 0xFFu8 {
+            r.pos += 1
+            break
+        }
+        let (cmajor, clen, cindef) = cbor_read_head(mut r, data)?
+        if cmajor != 2u8 || cindef {
+            fail .InvalidMajor(cmajor)
+        }
+        if clen > 64u64 {
+            fail .ByteStringTooLong(clen)
+        }
+        if r.pos + clen > data.len() {
+            fail .UnexpectedEof
+        }
+        for i in 0..clen {
+            out.push(data[r.pos + i])
+        }
+        r.pos += clen
+    }
+}
+
+/// Convert big-endian unsigned bytes into a non-negative `std.bigint.BigInt`.
+pub fn bigint_from_be_bytes(bytes: [u8]) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.zero()
+    let i = 0u64
+    while i < bytes.len() {
+        let rem = bytes.len() - i
+        let take = if rem >= 8u64 { 8u64 } else { rem }
+        let chunk = 0u64
+        for j in 0..take {
+            chunk = (chunk << 8u64) | bytes[i + j].to_u64()
+        }
+        acc = acc.shl(take * 8u64).add(std.bigint.BigInt.from_u64(chunk))
+        i += take
+    }
+    acc
+}
+
+/// Convert a non-negative `std.bigint.BigInt` into minimal big-endian bytes (empty for 0).
+pub fn bigint_to_be_bytes(n: std.bigint.BigInt) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16)
+    if n.is_zero() {
+        return out
+    }
+    let cur = n.abs()
+    let rev = Vec.with_capacity<u8>(16)
+    while !cur.is_zero() {
+        let low = cur.to_u64_wrapping()
+        let bits = cur.bit_len()
+        let byte_count = if bits >= 64u64 { 8u64 } else { (bits + 7u64) / 8u64 }
+        for j in 0..byte_count {
+            rev.push(((low >> (j * 8u64)) & 0xFFu64).to_u8())
+        }
+        cur = cur.shr(64u64)
+    }
+    let idx = rev.len()
+    while idx > 0 {
+        idx -= 1
+        out.push(rev[idx])
+    }
+    out
+}
+
+priv fn cbor_decode_list_items(
+    mut r: CborReader,
+    data: [u8],
+    mut arena: VmArena,
+) -> Vec<u32> fails { CborError } {
+    let (major, len, indef) = cbor_read_head(mut r, data)?
+    if major != 4u8 {
+        fail .InvalidMajor(major)
+    }
+    let items = Vec.with_capacity<u32>(if indef { 8u64 } else { len })
+    if !indef {
+        for _ in 0..len {
+            items.push(cbor_decode_node(mut r, data, mut arena)?)
+        }
+        return items
+    }
+    loop {
+        if r.pos >= data.len() {
+            fail .UnexpectedEof
+        }
+        if data[r.pos] == 0xFFu8 {
+            r.pos += 1
+            break
+        }
+        items.push(cbor_decode_node(mut r, data, mut arena)?)
+    }
+    items
+}
+
+priv fn cbor_decode_node(
+    mut r: CborReader,
+    data: [u8],
+    mut arena: VmArena,
+) -> u32 fails { CborError } {
+    let saved_pos = r.pos
+    let (major, arg, indef) = cbor_read_head(mut r, data)?
+    match major {
+        0 => {
+            if indef { fail .InvalidAddInfo(31u8) }
+            if arg <= 9_223_372_036_854_775_807u64 {
+                arena.mk_data_i64(arg.to_i64())
+            } else {
+                arena.mk_data_bigint(std.bigint.BigInt.from_u64(arg))
+            }
+        }
+        1 => {
+            if indef { fail .InvalidAddInfo(31u8) }
+            // Value is -1 - arg
+            if arg <= 9_223_372_036_854_775_807u64 {
+                arena.mk_data_i64(-1i64 - arg.to_i64())
+            } else {
+                let neg = std.bigint.BigInt.from_u64(arg).add(std.bigint.BigInt.one()).neg()
+                arena.mk_data_bigint(move neg)
+            }
+        }
+        2 => {
+            r.pos = saved_pos
+            let buf = Vec.with_capacity<u8>(64)
+            cbor_read_restricted_bytes(mut r, data, mut buf)?
+            arena.mk_data_bytes(buf.view_of())
+        }
+        4 => {
+            r.pos = saved_pos
+            let items = cbor_decode_list_items(mut r, data, mut arena)?
+            arena.mk_data_list(items.view_of())
+        }
+        5 => {
+            let pairs = Vec.with_capacity<u32>(if indef { 8u64 } else { arg * 2u64 })
+            if !indef {
+                for _ in 0..arg {
+                    let k = cbor_decode_node(mut r, data, mut arena)?
+                    let v = cbor_decode_node(mut r, data, mut arena)?
+                    pairs.push(k)
+                    pairs.push(v)
+                }
+            } else {
+                loop {
+                    if r.pos >= data.len() {
+                        fail .UnexpectedEof
+                    }
+                    if data[r.pos] == 0xFFu8 {
+                        r.pos += 1
+                        break
+                    }
+                    let k = cbor_decode_node(mut r, data, mut arena)?
+                    let v = cbor_decode_node(mut r, data, mut arena)?
+                    pairs.push(k)
+                    pairs.push(v)
+                }
+            }
+            arena.mk_data_map(pairs.view_of())
+        }
+        6 => {
+            if indef { fail .InvalidAddInfo(31u8) }
+            if arg == 2u64 {
+                let buf = Vec.with_capacity<u8>(32)
+                cbor_read_restricted_bytes(mut r, data, mut buf)?
+                let bi = bigint_from_be_bytes(buf.view_of())
+                arena.mk_data_bigint(move bi)
+            } else if arg == 3u64 {
+                let buf = Vec.with_capacity<u8>(32)
+                cbor_read_restricted_bytes(mut r, data, mut buf)?
+                let bi = bigint_from_be_bytes(buf.view_of()).add(std.bigint.BigInt.one()).neg()
+                arena.mk_data_bigint(move bi)
+            } else if arg >= 121u64 && arg <= 127u64 {
+                let tag = arg - 121u64
+                let fields = cbor_decode_list_items(mut r, data, mut arena)?
+                arena.mk_data_constr(tag, fields.view_of())
+            } else if arg >= 1280u64 && arg <= 1400u64 {
+                let tag = (arg - 1280u64) + 7u64
+                let fields = cbor_decode_list_items(mut r, data, mut arena)?
+                arena.mk_data_constr(tag, fields.view_of())
+            } else if arg == 102u64 {
+                let (lm, ll, li) = cbor_read_head(mut r, data)?
+                if lm != 4u8 || li || ll != 2u64 {
+                    fail .InvalidConstrForm
+                }
+                let (tm, tag, ti) = cbor_read_head(mut r, data)?
+                if tm != 0u8 || ti {
+                    fail .InvalidConstrForm
+                }
+                let fields = cbor_decode_list_items(mut r, data, mut arena)?
+                arena.mk_data_constr(tag, fields.view_of())
+            } else {
+                fail .InvalidTag(arg)
+            }
+        }
+        _ => fail .InvalidMajor(major)
+    }
+}
+
+/// Decode CBOR-encoded Plutus `Data` directly into `arena.data_nodes`.
+pub fn cbor_decode_data(data: [u8], mut arena: VmArena) -> u32 fails { CborError } {
+    let r = CborReader { pos: 0 }
+    let root = cbor_decode_node(mut r, data, mut arena)?
+    if r.pos != data.len() {
+        fail .TrailingBytes
+    }
+    root
+}
+
+priv fn cbor_write_head(mut out: std.bytes.Bytes, major: u8, val: u64) {
+    let hi = major << 5u8
+    if val < 24u64 {
+        out.push_byte(hi | val.to_u8())
+    } else if val <= 0xFFu64 {
+        out.push_byte(hi | 24u8)
+        out.push_byte(val.to_u8())
+    } else if val <= 0xFFFFu64 {
+        out.push_byte(hi | 25u8)
+        out.push_u16_be(val.to_u16())
+    } else if val <= 0xFFFF_FFFFu64 {
+        out.push_byte(hi | 26u8)
+        out.push_u32_be(val.to_u32())
+    } else {
+        out.push_byte(hi | 27u8)
+        out.push_u64_be(val)
+    }
+}
+
+priv fn cbor_write_restricted_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let n = bytes.len()
+    if n <= 64u64 {
+        cbor_write_head(mut out, 2u8, n)
+        out.push_bytes(bytes)
+        return
+    }
+    out.push_byte(0x5Fu8)
+    let off = 0u64
+    while off < n {
+        let rem = n - off
+        let chunk = if rem > 64u64 { 64u64 } else { rem }
+        cbor_write_head(mut out, 2u8, chunk)
+        out.push_bytes(bytes[off..off + chunk])
+        off += chunk
+    }
+    out.push_byte(0xFFu8)
+}
+
+priv fn cbor_write_bigint(mut out: std.bytes.Bytes, bi: std.bigint.BigInt) {
+    if !bi.is_neg() {
+        let u = try bi.to_u64_checked()
+        match u {
+            .Ok(v) => cbor_write_head(mut out, 0u8, v)
+            .Err(_) => {
+                cbor_write_head(mut out, 6u8, 2u64)
+                let be = bigint_to_be_bytes(bi)
+                cbor_write_restricted_bytes(mut out, be.view_of())
+            }
+        }
+    } else {
+        // -1 - bi >= 0
+        let mag = bi.neg().sub(std.bigint.BigInt.one())
+        let u = try mag.to_u64_checked()
+        match u {
+            .Ok(v) => cbor_write_head(mut out, 1u8, v)
+            .Err(_) => {
+                cbor_write_head(mut out, 6u8, 3u64)
+                let be = bigint_to_be_bytes(mag)
+                cbor_write_restricted_bytes(mut out, be.view_of())
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn cbor_encode_node(arena: VmArena, id: u32, mut out: std.bytes.Bytes) {
+    let dv = arena.data_nodes.view_of()
+    let cv = arena.data_children.view_of()
+    let bv = arena.byte_slab.view_of()
+    let idx = id.to_u64()
+    match dv.tag[idx] {
+        0 => {
+            // DATA_CONSTR
+            let ctag = dv.payload[idx]
+            if ctag <= 6u64 {
+                cbor_write_head(mut out, 6u8, 121u64 + ctag)
+            } else if ctag <= 127u64 {
+                cbor_write_head(mut out, 6u8, 1280u64 + (ctag - 7u64))
+            } else {
+                cbor_write_head(mut out, 6u8, 102u64)
+                cbor_write_head(mut out, 4u8, 2u64)
+                cbor_write_head(mut out, 0u8, ctag)
+            }
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            if len == 0u64 {
+                out.push_byte(0x80u8)
+            } else {
+                out.push_byte(0x9Fu8)
+                for i in 0..len {
+                    cbor_encode_node(arena, cv[off + i], mut out)
+                }
+                out.push_byte(0xFFu8)
+            }
+        }
+        1 => {
+            // DATA_MAP (interleaved k, v pairs; len = 2 * num_pairs)
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            cbor_write_head(mut out, 5u8, len / 2u64)
+            for i in 0..len {
+                cbor_encode_node(arena, cv[off + i], mut out)
+            }
+        }
+        2 => {
+            // DATA_LIST
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            if len == 0u64 {
+                out.push_byte(0x80u8)
+            } else {
+                out.push_byte(0x9Fu8)
+                for i in 0..len {
+                    cbor_encode_node(arena, cv[off + i], mut out)
+                }
+                out.push_byte(0xFFu8)
+            }
+        }
+        3 => {
+            // DATA_SMALL_INT
+            let n = dv.payload[idx].to_i64()
+            if n >= 0i64 {
+                cbor_write_head(mut out, 0u8, n.to_u64())
+            } else {
+                // -1 - n fits in u64 even for i64::MIN!
+                let mag = (0u64 - n.to_u64()) - 1u64
+                cbor_write_head(mut out, 1u8, mag)
+            }
+        }
+        4 => {
+            // DATA_BIG_INT
+            cbor_write_bigint(mut out, arena.bigints[dv.off[idx].to_u64()])
+        }
+        5 => {
+            // DATA_BYTES
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            cbor_write_restricted_bytes(mut out, bv[off..off + len])
+        }
+        _ => {}
+    }
+}
+
+/// Encode a Plutus `Data` node in `arena` to canonical Cardano CBOR bytes (Appendix B).
+pub fn cbor_encode_data(arena: VmArena, id: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    cbor_encode_node(arena, id, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "cbor data roundtrip and canonical bytes" {
+    let arena = VmArena.new()
+    // Constr 0 [] -> d8 79 80
+    let c0 = arena.mk_data_constr(0, [])
+    let enc0 = cbor_encode_data(arena, c0)
+    assert enc0.len() == 3
+    assert enc0[0] == 0xD8u8 && enc0[1] == 0x79u8 && enc0[2] == 0x80u8
+
+    // Constr 0 [I 1, B 70-bytes] -> tests indefinite list & 64-byte chunked bytestring
+    let big_bs = Vec.with_capacity<u8>(70)
+    for i in 0..70 {
+        big_bs.push(i.to_u8())
+    }
+    let d_i = arena.mk_data_i64(1)
+    let d_b = arena.mk_data_bytes(big_bs.view_of())
+    let d_neg = arena.mk_data_i64(-1000000)
+    let d_huge = arena.mk_data_bigint(std.bigint.BigInt.one().shl(100u64))
+    let d_map = arena.mk_data_map([d_i, d_neg])
+    let d_list = arena.mk_data_list([d_b, d_huge, d_map])
+    let d_c = arena.mk_data_constr(200, [d_list])
+
+    let encoded = cbor_encode_data(arena, d_c)
+    let decoded = cbor_decode_data(encoded.view_of(), mut arena)?
+    assert arena.data_equals(d_c, decoded)
+}

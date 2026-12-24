@@ -1,0 +1,365 @@
+namespace uplc
+
+/// Fixed-width 8-byte linearized UPLC bytecode instruction (8 instructions per 64B cache line).
+@derive(Copy, Eq, Show)
+pub struct Instr {
+    pub op: u8,
+    pub aux8: u8,
+    pub aux16: u16,
+    pub arg: u32,
+}
+
+/// Core CEK opcodes (1:1 exact correspondence with CEK transitions).
+pub const OP_VAR: u8 = 0u8           // arg = 1-based De Bruijn index
+pub const OP_CONST: u8 = 1u8         // arg = const_idx in ProgramIR.consts
+pub const OP_BUILTIN: u8 = 2u8       // aux8 = builtin tag, aux16 = (forces << 8) | arity
+pub const OP_LAM: u8 = 3u8           // arg = body_pc
+pub const OP_DELAY: u8 = 4u8         // arg = body_pc
+pub const OP_FORCE: u8 = 5u8         // push FRAME_FORCE, fall through to pc + 1
+pub const OP_APPLY: u8 = 6u8         // arg = arg_pc; push FRAME_APPLY_ARG, fall through to pc + 1
+pub const OP_ERROR: u8 = 7u8         // halt with ErrorTerm
+pub const OP_CONSTR_EMPTY: u8 = 8u8  // arg = idx into constr_tags
+pub const OP_CONSTR: u8 = 9u8        // arg = idx into constr_descs; field 0 falls through at pc + 1
+pub const OP_CASE: u8 = 10u8         // arg = branches_off, aux16 = branches_len; scrutinee at pc + 1
+
+/// Semantics-preserving, ExBudget-exact superinstructions (enabled when `optimize = true`).
+pub const OP_FORCE_BUILTIN: u8 = 11u8 // aux8 = builtin tag, aux16 = forces_applied (1 or 2)
+pub const OP_FORCE_VAR: u8 = 12u8     // arg = 1-based De Bruijn index; fuses (force (var idx))
+pub const OP_APPLY_VAR: u8 = 13u8     // arg = db_idx; pushes FRAME_APPLY_ARG_VAR, falls through
+pub const OP_APPLY_CONST: u8 = 14u8   // arg = const_idx; pushes FRAME_APPLY_ARG_CONST, falls through
+pub const OP_APPLY_LAM: u8 = 15u8     // arg = body_pc; pushes FRAME_APPLY_ARG_LAM, falls through
+pub const OP_APPLY_DELAY: u8 = 16u8   // arg = body_pc; pushes FRAME_APPLY_ARG_DELAY, falls through
+
+/// Constructor descriptor stored out-of-line for `OP_CONSTR` (with >= 1 fields).
+/// Field 0 is emitted inline immediately after `OP_CONSTR`; remaining fields `1..n` live in
+/// `branch_pcs[rest_off..rest_off + rest_len]`.
+@derive(Copy, std.SoA)
+pub struct ConstrDesc {
+    pub tag: u64,
+    pub rest_off: u32,
+    pub rest_len: u32,
+}
+
+/// Linearized flat bytecode representation of a UPLC program ready for direct VM execution.
+pub struct ProgramIR {
+    pub version: Version,
+    pub entry_pc: u32,
+    pub code: Vec<Instr>,
+    pub consts: Vec<Val>,
+    pub branch_pcs: Vec<u32>,
+    pub constr_tags: Vec<u64>,
+    pub constr_descs: ConstrDesc.SoA,
+}
+
+/// Worklist entry for deferred out-of-line blocks (lam bodies, delay bodies, apply args, branches).
+@derive(Copy)
+priv struct DeferredBlock {
+    pub term_id: u32,
+    pub patch_kind: u8, // 0 = patch Instr.arg at patch_idx, 1 = patch branch_pcs[patch_idx]
+    pub patch_idx: u32,
+}
+
+priv const PATCH_INSTR_ARG: u8 = 0u8
+priv const PATCH_BRANCH_PC: u8 = 1u8
+
+/// Emit the straight-line left-spine starting at `tid`, enqueueing deferred sub-blocks
+/// (lambda bodies, delay bodies, non-inline apply args, constr tail fields, case branches).
+priv fn emit_spine(
+    ast: ProgramAst,
+    start_tid: u32,
+    optimize: bool,
+    mut ir: ProgramIR,
+    mut deferred: Vec<DeferredBlock>,
+) {
+    let tv = ast.terms.view_of()
+    let cv = ast.children.view_of()
+    let tid = start_tid
+    loop {
+        let idx = tid.to_u64()
+        let tag = tv.tag[idx]
+        match tag {
+            0 => {
+                // TERM_VAR
+                ir.code.push(Instr { op: OP_VAR, aux8: 0, aux16: 0, arg: tv.a[idx] })
+                break
+            }
+            1 => {
+                // TERM_DELAY -> emit OP_DELAY with placeholder body_pc, patch later
+                let pc = ir.code.len().to_u32()
+                ir.code.push(Instr { op: OP_DELAY, aux8: 0, aux16: 0, arg: 0 })
+                deferred.push(DeferredBlock {
+                    term_id: tv.a[idx],
+                    patch_kind: PATCH_INSTR_ARG,
+                    patch_idx: pc,
+                })
+                break
+            }
+            2 => {
+                // TERM_LAM -> emit OP_LAM with placeholder body_pc, patch later
+                let pc = ir.code.len().to_u32()
+                ir.code.push(Instr { op: OP_LAM, aux8: 0, aux16: 0, arg: 0 })
+                deferred.push(DeferredBlock {
+                    term_id: tv.a[idx],
+                    patch_kind: PATCH_INSTR_ARG,
+                    patch_idx: pc,
+                })
+                break
+            }
+            3 => {
+                // TERM_APPLY(fn_tid, arg_tid)
+                let fn_tid = tv.a[idx]
+                let arg_tid = tv.b[idx]
+                if optimize {
+                    let aidx = arg_tid.to_u64()
+                    let atag = tv.tag[aidx]
+                    if atag == TERM_VAR {
+                        ir.code.push(Instr { op: OP_APPLY_VAR, aux8: 0, aux16: 0, arg: tv.a[aidx] })
+                        tid = fn_tid
+                        continue
+                    } else if atag == TERM_CONST {
+                        ir.code.push(Instr { op: OP_APPLY_CONST, aux8: 0, aux16: 0, arg: tv.a[aidx] })
+                        tid = fn_tid
+                        continue
+                    } else if atag == TERM_LAM {
+                        let pc = ir.code.len().to_u32()
+                        ir.code.push(Instr { op: OP_APPLY_LAM, aux8: 0, aux16: 0, arg: 0 })
+                        deferred.push(DeferredBlock {
+                            term_id: tv.a[aidx],
+                            patch_kind: PATCH_INSTR_ARG,
+                            patch_idx: pc,
+                        })
+                        tid = fn_tid
+                        continue
+                    } else if atag == TERM_DELAY {
+                        let pc = ir.code.len().to_u32()
+                        ir.code.push(Instr { op: OP_APPLY_DELAY, aux8: 0, aux16: 0, arg: 0 })
+                        deferred.push(DeferredBlock {
+                            term_id: tv.a[aidx],
+                            patch_kind: PATCH_INSTR_ARG,
+                            patch_idx: pc,
+                        })
+                        tid = fn_tid
+                        continue
+                    }
+                }
+                let pc = ir.code.len().to_u32()
+                ir.code.push(Instr { op: OP_APPLY, aux8: 0, aux16: 0, arg: 0 })
+                deferred.push(DeferredBlock {
+                    term_id: arg_tid,
+                    patch_kind: PATCH_INSTR_ARG,
+                    patch_idx: pc,
+                })
+                tid = fn_tid
+            }
+            4 => {
+                // TERM_CONST
+                ir.code.push(Instr { op: OP_CONST, aux8: 0, aux16: 0, arg: tv.a[idx] })
+                break
+            }
+            5 => {
+                // TERM_FORCE(inner)
+                let inner = tv.a[idx]
+                if optimize {
+                    let iidx = inner.to_u64()
+                    let itag = tv.tag[iidx]
+                    if itag == TERM_VAR {
+                        ir.code.push(Instr { op: OP_FORCE_VAR, aux8: 0, aux16: 0, arg: tv.a[iidx] })
+                        break
+                    } else if itag == TERM_BUILTIN {
+                        let btag = tv.a[iidx].to_u8()
+                        if builtin_forces(btag) >= 1u8 {
+                            ir.code.push(Instr { op: OP_FORCE_BUILTIN, aux8: btag, aux16: 1u16, arg: 0 })
+                            break
+                        }
+                    } else if itag == TERM_FORCE {
+                        let inner2 = tv.a[iidx]
+                        let i2idx = inner2.to_u64()
+                        if tv.tag[i2idx] == TERM_BUILTIN {
+                            let btag = tv.a[i2idx].to_u8()
+                            if builtin_forces(btag) >= 2u8 {
+                                ir.code.push(Instr { op: OP_FORCE_BUILTIN, aux8: btag, aux16: 2u16, arg: 0 })
+                                break
+                            }
+                        }
+                    }
+                }
+                ir.code.push(Instr { op: OP_FORCE, aux8: 0, aux16: 0, arg: 0 })
+                tid = inner
+            }
+            6 => {
+                // TERM_ERROR
+                ir.code.push(Instr { op: OP_ERROR, aux8: 0, aux16: 0, arg: 0 })
+                break
+            }
+            7 => {
+                // TERM_BUILTIN
+                let btag = tv.a[idx].to_u8()
+                let forces = builtin_forces(btag).to_u16()
+                let arity = builtin_arity(btag).to_u16()
+                ir.code.push(Instr {
+                    op: OP_BUILTIN,
+                    aux8: btag,
+                    aux16: (forces << 8u16) | arity,
+                    arg: 0,
+                })
+                break
+            }
+            8 => {
+                // TERM_CONSTR
+                let ctag = tv.extra[idx]
+                let off = tv.a[idx].to_u64()
+                let len = tv.b[idx].to_u64()
+                if len == 0u64 {
+                    let tidx = ir.constr_tags.len().to_u32()
+                    ir.constr_tags.push(ctag)
+                    ir.code.push(Instr { op: OP_CONSTR_EMPTY, aux8: 0, aux16: 0, arg: tidx })
+                    break
+                }
+                let rest_off = ir.branch_pcs.len().to_u32()
+                let rest_len = (len - 1u64).to_u32()
+                for i in 1..len {
+                    let bslot = ir.branch_pcs.len().to_u32()
+                    ir.branch_pcs.push(0u32)
+                    deferred.push(DeferredBlock {
+                        term_id: cv[off + i],
+                        patch_kind: PATCH_BRANCH_PC,
+                        patch_idx: bslot,
+                    })
+                }
+                let desc_id = ir.constr_descs.len().to_u32()
+                ir.constr_descs.push(ConstrDesc { tag: ctag, rest_off, rest_len })
+                ir.code.push(Instr { op: OP_CONSTR, aux8: 0, aux16: 0, arg: desc_id })
+                // Field 0 falls through directly at pc + 1!
+                tid = cv[off]
+            }
+            9 => {
+                // TERM_CASE
+                let scrut = tv.a[idx]
+                let off = tv.b[idx].to_u64()
+                let len = tv.extra[idx]
+                let boff = ir.branch_pcs.len().to_u32()
+                for i in 0..len {
+                    let bslot = ir.branch_pcs.len().to_u32()
+                    ir.branch_pcs.push(0u32)
+                    deferred.push(DeferredBlock {
+                        term_id: cv[off + i],
+                        patch_kind: PATCH_BRANCH_PC,
+                        patch_idx: bslot,
+                    })
+                }
+                ir.code.push(Instr {
+                    op: OP_CASE,
+                    aux8: 0,
+                    aux16: len.to_u16(),
+                    arg: boff,
+                })
+                // Scrutinee falls through directly at pc + 1!
+                tid = scrut
+            }
+            _ => {
+                ir.code.push(Instr { op: OP_ERROR, aux8: 0, aux16: 0, arg: 0 })
+                break
+            }
+        }
+    }
+}
+
+/// Compile a flat SoA `ProgramAst` into a linearized 8-byte bytecode `ProgramIR`.
+/// When `optimize` is true, fuses exact-CEK superinstructions (`OP_FORCE_BUILTIN`,
+/// `OP_FORCE_VAR`, `OP_APPLY_VAR/CONST/LAM/DELAY`) with identical semantics and ExBudget.
+pub fn compile_ir(ast: ProgramAst, optimize: bool) -> ProgramIR {
+    let est = ast.terms.len()
+    let consts = Vec.with_capacity<Val>(ast.consts.len())
+    for i in 0..ast.consts.len() {
+        consts.push(ast.consts[i])
+    }
+    let ir = ProgramIR {
+        version: ast.version,
+        entry_pc: 0u32,
+        code: Vec.with_capacity<Instr>(est),
+        consts,
+        branch_pcs: Vec.with_capacity<u32>(32),
+        constr_tags: Vec.with_capacity<u64>(16),
+        constr_descs: ConstrDesc.SoA.with_capacity(16),
+    }
+    let deferred = Vec.with_capacity<DeferredBlock>(est)
+    emit_spine(ast, ast.root, optimize, mut ir, mut deferred)
+    let cursor = 0u64
+    while cursor < deferred.len() {
+        let blk = deferred[cursor]
+        cursor += 1
+        let target_pc = ir.code.len().to_u32()
+        if blk.patch_kind == PATCH_INSTR_ARG {
+            let ins = ir.code[blk.patch_idx.to_u64()]
+            ir.code[blk.patch_idx.to_u64()] = Instr {
+                op: ins.op,
+                aux8: ins.aux8,
+                aux16: ins.aux16,
+                arg: target_pc,
+            }
+        } else {
+            ir.branch_pcs[blk.patch_idx.to_u64()] = target_pc
+        }
+        emit_spine(ast, blk.term_id, optimize, mut ir, mut deferred)
+    }
+    ir
+}
+
+/// Disassemble `ProgramIR` to human-readable listing for inspection and profiling.
+pub fn disassemble_ir(ir: ProgramIR) -> str {
+    let out = std.bytes.Bytes.with_capacity(ir.code.len() * 24)
+    for i in 0..ir.code.len() {
+        let ins = ir.code[i]
+        out.push_u64(i)
+        out.push_str(": ")
+        match ins.op {
+            0 => { out.push_str("VAR "); out.push_u64(ins.arg.to_u64()) }
+            1 => { out.push_str("CONST #"); out.push_u64(ins.arg.to_u64()) }
+            2 => { out.push_str("BUILTIN "); out.push_str(builtin_name(ins.aux8)) }
+            3 => { out.push_str("LAM @"); out.push_u64(ins.arg.to_u64()) }
+            4 => { out.push_str("DELAY @"); out.push_u64(ins.arg.to_u64()) }
+            5 => out.push_str("FORCE")
+            6 => { out.push_str("APPLY @"); out.push_u64(ins.arg.to_u64()) }
+            7 => out.push_str("ERROR")
+            8 => { out.push_str("CONSTR_EMPTY #"); out.push_u64(ins.arg.to_u64()) }
+            9 => { out.push_str("CONSTR desc="); out.push_u64(ins.arg.to_u64()) }
+            10 => {
+                out.push_str("CASE off=")
+                out.push_u64(ins.arg.to_u64())
+                out.push_str(" len=")
+                out.push_u64(ins.aux16.to_u64())
+            }
+            11 => {
+                out.push_str("FORCE")
+                out.push_u64(ins.aux16.to_u64())
+                out.push_str("_BUILTIN ")
+                out.push_str(builtin_name(ins.aux8))
+            }
+            12 => { out.push_str("FORCE_VAR "); out.push_u64(ins.arg.to_u64()) }
+            13 => { out.push_str("APPLY_VAR "); out.push_u64(ins.arg.to_u64()) }
+            14 => { out.push_str("APPLY_CONST #"); out.push_u64(ins.arg.to_u64()) }
+            15 => { out.push_str("APPLY_LAM @"); out.push_u64(ins.arg.to_u64()) }
+            16 => { out.push_str("APPLY_DELAY @"); out.push_u64(ins.arg.to_u64()) }
+            _ => out.push_str("UNKNOWN")
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() catch { std.Malformed { .. } => "<disasm-error>" }
+}
+
+test "compile linearized ir raw vs superinstructions" {
+    let arena = VmArena.new()
+    let ast = parse_program(
+        "(program 1.1.0 [(force (builtin ifThenElse)) (con bool True) (con integer 1) (con integer 2)])",
+        mut arena,
+    )?
+    let raw = compile_ir(ast, false)
+    let opt = compile_ir(ast, true)
+    assert opt.code.len() < raw.code.len()
+    // Optimized IR should fuse all 3 const args and the forced ifThenElse into 4 linear instructions!
+    assert opt.code.len() == 4
+    assert opt.code[0].op == OP_APPLY_CONST
+    assert opt.code[1].op == OP_APPLY_CONST
+    assert opt.code[2].op == OP_APPLY_CONST
+    assert opt.code[3].op == OP_FORCE_BUILTIN
+}

@@ -1,0 +1,742 @@
+namespace uplc
+
+/// Errors raised when parsing textual UPLC programs (Section 2.1).
+@derive(Eq, Show)
+pub enum ParseError {
+    UnexpectedEof,
+    UnexpectedChar(u8, u64),
+    ExpectedToken(str, u64),
+    UnknownBuiltin(str),
+    UnknownType(str),
+    UnboundVariable(str),
+    InvalidInteger(str),
+    InvalidHex(u64),
+    InvalidEscape(u64),
+    TrailingInput(u64),
+    SopNotAllowedInVersion,
+}
+
+@derive(Copy)
+priv struct TextParser {
+    pub pos: u64,
+}
+
+priv fn tp_skip_ws(mut p: TextParser, src: [u8]) {
+    let n = src.len()
+    while p.pos < n {
+        let c = src[p.pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos += 1
+        } else if c == 45u8 && p.pos + 1 < n && src[p.pos + 1] == 45u8 {
+            // `--` line comment
+            p.pos += 2
+            while p.pos < n && src[p.pos] != 10u8 {
+                p.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn tp_peek(mut p: TextParser, src: [u8]) -> Option<u8> {
+    tp_skip_ws(mut p, src)
+    if p.pos < src.len() {
+        .Some(src[p.pos])
+    } else {
+        .None
+    }
+}
+
+priv fn tp_expect(mut p: TextParser, src: [u8], ch: u8) fails { ParseError } {
+    tp_skip_ws(mut p, src)
+    if p.pos >= src.len() {
+        fail .UnexpectedEof
+    }
+    if src[p.pos] != ch {
+        fail .UnexpectedChar(src[p.pos], p.pos)
+    }
+    p.pos += 1
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) // a-z
+        || (c >= 65u8 && c <= 90u8) // A-Z
+        || (c >= 48u8 && c <= 57u8) // 0-9
+        || c == 95u8 // _
+        || c == 39u8 // '
+        || c == 45u8 // -
+        || c == 36u8 // $
+}
+
+priv fn tp_read_ident(mut p: TextParser, src: [u8]) -> str fails { ParseError } {
+    tp_skip_ws(mut p, src)
+    let start = p.pos
+    while p.pos < src.len() && is_ident_char(src[p.pos]) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        if p.pos >= src.len() {
+            fail .UnexpectedEof
+        }
+        fail .UnexpectedChar(src[p.pos], p.pos)
+    }
+    std.text.from_utf8_slice(src[start..p.pos]) catch {
+        std.Malformed { .. } => fail .UnexpectedChar(src[start], start)
+    }
+}
+
+priv fn tp_read_u64(mut p: TextParser, src: [u8]) -> u64 fails { ParseError } {
+    tp_skip_ws(mut p, src)
+    let start = p.pos
+    while p.pos < src.len() && src[p.pos] >= 48u8 && src[p.pos] <= 57u8 {
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail .ExpectedToken("integer", start)
+    }
+    let s = std.text.from_utf8_slice(src[start..p.pos]) catch {
+        std.Malformed { .. } => fail .ExpectedToken("integer", start)
+    }
+    std.num.parse_u64(s) catch {
+        _ => fail .InvalidInteger(s)
+    }
+}
+
+priv fn tp_read_int_str(mut p: TextParser, src: [u8]) -> str fails { ParseError } {
+    tp_skip_ws(mut p, src)
+    let start = p.pos
+    if p.pos < src.len() && (src[p.pos] == 45u8 || src[p.pos] == 43u8) {
+        p.pos += 1
+    }
+    let digits_start = p.pos
+    while p.pos < src.len() && src[p.pos] >= 48u8 && src[p.pos] <= 57u8 {
+        p.pos += 1
+    }
+    if p.pos == digits_start {
+        fail .ExpectedToken("integer", start)
+    }
+    std.text.from_utf8_slice(src[start..p.pos]) catch {
+        std.Malformed { .. } => fail .ExpectedToken("integer", start)
+    }
+}
+
+priv fn parse_int_val(s: str, mut arena: VmArena) -> Val fails { ParseError } {
+    let raw: [u8] = s
+    let clean = if raw.len() > 0 && raw[0] == 43u8 {
+        std.text.from_utf8_slice(raw[1..raw.len()]) catch {
+            std.Malformed { .. } => fail .InvalidInteger(s.clone())
+        }
+    } else {
+        s.clone()
+    }
+    let small: Option<i64> = try std.num.parse_i64(clean)
+    match small {
+        .Some(n) => arena.intern_i64(n)
+        .None => {
+            let bi = std.bigint.BigInt.parse(clean) catch {
+                std.Malformed { .. } => fail .InvalidInteger(s.clone())
+            }
+            arena.intern_bigint(move bi)
+        }
+    }
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        .Some(c - 48u8)
+    } else if c >= 97u8 && c <= 102u8 {
+        .Some(c - 97u8 + 10u8)
+    } else if c >= 65u8 && c <= 70u8 {
+        .Some(c - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn tp_read_hex_bytes(mut p: TextParser, src: [u8]) -> Vec<u8> fails { ParseError } {
+    tp_expect(mut p, src, 35u8)? // '#'
+    let out = Vec.with_capacity<u8>(32)
+    while p.pos < src.len() {
+        let .Some(hi) = hex_val(src[p.pos]) else { break }
+        if p.pos + 1 >= src.len() {
+            fail .InvalidHex(p.pos)
+        }
+        let .Some(lo) = hex_val(src[p.pos + 1]) else {
+            fail .InvalidHex(p.pos + 1)
+        }
+        out.push((hi << 4u8) | lo)
+        p.pos += 2
+    }
+    out
+}
+
+priv fn tp_read_string(mut p: TextParser, src: [u8]) -> Vec<u8> fails { ParseError } {
+    tp_expect(mut p, src, 34u8)? // '"'
+    let out = Vec.with_capacity<u8>(32)
+    while p.pos < src.len() {
+        let c = src[p.pos]
+        p.pos += 1
+        if c == 34u8 {
+            return out
+        }
+        if c == 92u8 {
+            // Escape sequence
+            if p.pos >= src.len() {
+                fail .UnexpectedEof
+            }
+            let e = src[p.pos]
+            p.pos += 1
+            match e {
+                110 => out.push(10u8) // \n
+                114 => out.push(13u8) // \r
+                116 => out.push(9u8)  // \t
+                92 => out.push(92u8)  // \\
+                34 => out.push(34u8)  // \"
+                39 => out.push(39u8)  // \'
+                48 => out.push(0u8)   // \0
+                _ => fail .InvalidEscape(p.pos - 1)
+            }
+        } else {
+            out.push(c)
+        }
+    }
+    fail .UnexpectedEof
+}
+
+priv fn tp_read_type(mut p: TextParser, src: [u8], mut types: TypePool) -> u32 fails { ParseError } {
+    let .Some(c) = tp_peek(mut p, src) else {
+        fail .UnexpectedEof
+    }
+    if c == 40u8 {
+        // '('
+        p.pos += 1
+        let head = tp_read_ident(mut p, src)?
+        if head == "list" {
+            let elem = tp_read_type(mut p, src, mut types)?
+            tp_expect(mut p, src, 41u8)?
+            return types.intern_list(elem)
+        } else if head == "pair" {
+            let fst = tp_read_type(mut p, src, mut types)?
+            let snd = tp_read_type(mut p, src, mut types)?
+            tp_expect(mut p, src, 41u8)?
+            return types.intern_pair(fst, snd)
+        } else {
+            fail .UnknownType(head)
+        }
+    }
+    let name = tp_read_ident(mut p, src)?
+    match name {
+        "integer" => TY_INTEGER
+        "bytestring" => TY_BYTESTRING
+        "string" => TY_STRING
+        "unit" => TY_UNIT
+        "bool" => TY_BOOL
+        "data" => TY_DATA
+        _ => fail .UnknownType(name)
+    }
+}
+
+priv fn tp_read_data_inner(mut p: TextParser, src: [u8], mut arena: VmArena) -> u32 fails { ParseError } {
+    let .Some(c) = tp_peek(mut p, src) else {
+        fail .UnexpectedEof
+    }
+    let wrapped = c == 40u8
+    if wrapped {
+        p.pos += 1
+    }
+    let tag = tp_read_ident(mut p, src)?
+    let res = match tag {
+        "I" => {
+            let s = tp_read_int_str(mut p, src)?
+            let small: Option<i64> = try std.num.parse_i64(s)
+            match small {
+                .Some(n) => arena.mk_data_i64(n)
+                .None => {
+                    let bi = std.bigint.BigInt.parse(s) catch {
+                        std.Malformed { .. } => fail .InvalidInteger(s)
+                    }
+                    arena.mk_data_bigint(move bi)
+                }
+            }
+        }
+        "B" => {
+            let bs = tp_read_hex_bytes(mut p, src)?
+            arena.mk_data_bytes(bs.view_of())
+        }
+        "List" => {
+            tp_expect(mut p, src, 91u8)? // '['
+            let items = Vec.with_capacity<u32>(8)
+            loop {
+                let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if nc == 93u8 {
+                    p.pos += 1
+                    break
+                }
+                items.push(tp_read_data_inner(mut p, src, mut arena)?)
+                let .Some(sep) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if sep == 44u8 {
+                    p.pos += 1
+                } else if sep == 93u8 {
+                    p.pos += 1
+                    break
+                } else {
+                    fail .UnexpectedChar(sep, p.pos)
+                }
+            }
+            arena.mk_data_list(items.view_of())
+        }
+        "Map" => {
+            tp_expect(mut p, src, 91u8)? // '['
+            let kvs = Vec.with_capacity<u32>(8)
+            loop {
+                let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if nc == 93u8 {
+                    p.pos += 1
+                    break
+                }
+                tp_expect(mut p, src, 40u8)? // '('
+                let k = tp_read_data_inner(mut p, src, mut arena)?
+                tp_expect(mut p, src, 44u8)? // ','
+                let v = tp_read_data_inner(mut p, src, mut arena)?
+                tp_expect(mut p, src, 41u8)? // ')'
+                kvs.push(k)
+                kvs.push(v)
+                let .Some(sep) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if sep == 44u8 {
+                    p.pos += 1
+                } else if sep == 93u8 {
+                    p.pos += 1
+                    break
+                } else {
+                    fail .UnexpectedChar(sep, p.pos)
+                }
+            }
+            arena.mk_data_map(kvs.view_of())
+        }
+        "Constr" => {
+            let ctag = tp_read_u64(mut p, src)?
+            tp_expect(mut p, src, 91u8)? // '['
+            let fields = Vec.with_capacity<u32>(8)
+            loop {
+                let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if nc == 93u8 {
+                    p.pos += 1
+                    break
+                }
+                fields.push(tp_read_data_inner(mut p, src, mut arena)?)
+                let .Some(sep) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if sep == 44u8 {
+                    p.pos += 1
+                } else if sep == 93u8 {
+                    p.pos += 1
+                    break
+                } else {
+                    fail .UnexpectedChar(sep, p.pos)
+                }
+            }
+            arena.mk_data_constr(ctag, fields.view_of())
+        }
+        _ => fail .ExpectedToken("Data constructor", p.pos)
+    }
+    if wrapped {
+        tp_expect(mut p, src, 41u8)?
+    }
+    res
+}
+
+priv fn tp_read_const(mut p: TextParser, src: [u8], ty: u32, mut arena: VmArena) -> Val fails { ParseError } {
+    let k = arena.types.kind_of(ty)
+    match k {
+        0 => {
+            let s = tp_read_int_str(mut p, src)?
+            parse_int_val(s, mut arena)?
+        }
+        1 => {
+            let bs = tp_read_hex_bytes(mut p, src)?
+            arena.intern_bytes(bs.view_of())
+        }
+        2 => {
+            let bs = tp_read_string(mut p, src)?
+            arena.intern_str_bytes(bs.view_of())
+        }
+        3 => {
+            tp_expect(mut p, src, 40u8)?
+            tp_expect(mut p, src, 41u8)?
+            Val.unit()
+        }
+        4 => {
+            let id = tp_read_ident(mut p, src)?
+            if id == "True" {
+                Val.from_bool(true)
+            } else if id == "False" {
+                Val.from_bool(false)
+            } else {
+                fail .ExpectedToken("True or False", p.pos)
+            }
+        }
+        5 => {
+            let did = tp_read_data_inner(mut p, src, mut arena)?
+            Val.from_data(did)
+        }
+        6 => {
+            let elem_ty = arena.types.elem_of(ty)
+            tp_expect(mut p, src, 91u8)? // '['
+            let items = Vec.with_capacity<Val>(8)
+            loop {
+                let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if nc == 93u8 {
+                    p.pos += 1
+                    break
+                }
+                items.push(tp_read_const(mut p, src, elem_ty, mut arena)?)
+                let .Some(sep) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                if sep == 44u8 {
+                    p.pos += 1
+                } else if sep == 93u8 {
+                    p.pos += 1
+                    break
+                } else {
+                    fail .UnexpectedChar(sep, p.pos)
+                }
+            }
+            arena.mk_list_from_vals(elem_ty, items.view_of())
+        }
+        7 => {
+            let fst_ty = arena.types.pair_fst(ty)
+            let snd_ty = arena.types.pair_snd(ty)
+            tp_expect(mut p, src, 40u8)?
+            let fst = tp_read_const(mut p, src, fst_ty, mut arena)?
+            tp_expect(mut p, src, 44u8)?
+            let snd = tp_read_const(mut p, src, snd_ty, mut arena)?
+            tp_expect(mut p, src, 41u8)?
+            arena.mk_pair(fst_ty, snd_ty, fst, snd)
+        }
+        _ => fail .UnknownType("unknown")
+    }
+}
+
+priv fn resolve_var(scope: Vec<str>, name: str) -> Option<u32> {
+    let i = scope.len()
+    let db = 1u32
+    while i > 0 {
+        i -= 1
+        if scope[i] == name {
+            return .Some(db)
+        }
+        db += 1u32
+    }
+    .None
+}
+
+priv fn tp_read_term(
+    mut p: TextParser,
+    src: [u8],
+    version: Version,
+    mut scope: Vec<str>,
+    mut ast: ProgramAst,
+    mut arena: VmArena,
+) -> u32 fails { ParseError } {
+    let .Some(c) = tp_peek(mut p, src) else {
+        fail .UnexpectedEof
+    }
+    if c == 91u8 {
+        // Application: `[t1 t2 ... tn]` (left-associative)
+        p.pos += 1
+        let cur = tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?
+        let count = 0u32
+        loop {
+            let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+            if nc == 93u8 {
+                p.pos += 1
+                break
+            }
+            let arg = tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?
+            cur = ast.add_apply(cur, arg)
+            count += 1u32
+        }
+        if count == 0u32 {
+            fail .ExpectedToken("application argument", p.pos)
+        }
+        return cur
+    }
+    if c == 40u8 {
+        p.pos += 1
+        let kw = tp_read_ident(mut p, src)?
+        match kw {
+            "lam" => {
+                let param = tp_read_ident(mut p, src)?
+                scope.push(param)
+                let body = tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?
+                scope.truncate(scope.len() - 1)
+                tp_expect(mut p, src, 41u8)?
+                ast.add_lam(body)
+            }
+            "delay" => {
+                let body = tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?
+                tp_expect(mut p, src, 41u8)?
+                ast.add_delay(body)
+            }
+            "force" => {
+                let inner = tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?
+                tp_expect(mut p, src, 41u8)?
+                ast.add_force(inner)
+            }
+            "error" => {
+                tp_expect(mut p, src, 41u8)?
+                ast.add_error()
+            }
+            "builtin" => {
+                let bname = tp_read_ident(mut p, src)?
+                tp_expect(mut p, src, 41u8)?
+                let .Some(btag) = builtin_from_name(bname) else {
+                    fail .UnknownBuiltin(bname)
+                }
+                ast.add_builtin(btag)
+            }
+            "con" => {
+                let ty = tp_read_type(mut p, src, mut arena.types)?
+                let val = tp_read_const(mut p, src, ty, mut arena)?
+                tp_expect(mut p, src, 41u8)?
+                ast.add_const(val)
+            }
+            "constr" => {
+                if !version.supports_sop() {
+                    fail .SopNotAllowedInVersion
+                }
+                let ctag = tp_read_u64(mut p, src)?
+                let fields = Vec.with_capacity<u32>(4)
+                loop {
+                    let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                    if nc == 41u8 {
+                        p.pos += 1
+                        break
+                    }
+                    fields.push(tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?)
+                }
+                ast.add_constr(ctag, fields.view_of())
+            }
+            "case" => {
+                if !version.supports_sop() {
+                    fail .SopNotAllowedInVersion
+                }
+                let scrut = tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?
+                let branches = Vec.with_capacity<u32>(4)
+                loop {
+                    let .Some(nc) = tp_peek(mut p, src) else { fail .UnexpectedEof }
+                    if nc == 41u8 {
+                        p.pos += 1
+                        break
+                    }
+                    branches.push(tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?)
+                }
+                ast.add_case(scrut, branches.view_of())
+            }
+            _ => fail .ExpectedToken("term keyword", p.pos)
+        }
+    } else {
+        let name = tp_read_ident(mut p, src)?
+        let .Some(db) = resolve_var(scope, name) else {
+            fail .UnboundVariable(name)
+        }
+        ast.add_var(db)
+    }
+}
+
+/// Parse a textual UPLC program `(program M.N.P <term>)` into a flat SoA `ProgramAst` and `VmArena`.
+pub fn parse_program(source: str, mut arena: VmArena) -> ProgramAst fails { ParseError } {
+    let src: [u8] = source
+    let p = TextParser { pos: 0 }
+    tp_expect(mut p, src, 40u8)? // '('
+    let kw = tp_read_ident(mut p, src)?
+    if kw != "program" {
+        fail .ExpectedToken("program", p.pos)
+    }
+    let major = tp_read_u64(mut p, src)?.to_u32()
+    tp_expect(mut p, src, 46u8)? // '.'
+    let minor = tp_read_u64(mut p, src)?.to_u32()
+    tp_expect(mut p, src, 46u8)? // '.'
+    let patch = tp_read_u64(mut p, src)?.to_u32()
+    let version = Version { major, minor, patch }
+    let ast = ProgramAst.new(version)
+    let scope = Vec.with_capacity<str>(32)
+    let root = tp_read_term(mut p, src, version, mut scope, mut ast, mut arena)?
+    tp_expect(mut p, src, 41u8)?
+    tp_skip_ws(mut p, src)
+    if p.pos != src.len() {
+        fail .TrailingInput(p.pos)
+    }
+    ast.root = root
+    ast
+}
+
+priv fn push_hex_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(35u8) // '#'
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+    }
+}
+
+priv fn fmt_data_into(arena: VmArena, id: u32, mut out: std.bytes.Bytes) {
+    let dv = arena.data_nodes.view_of()
+    let cv = arena.data_children.view_of()
+    let bv = arena.byte_slab.view_of()
+    let idx = id.to_u64()
+    match dv.tag[idx] {
+        0 => {
+            out.push_str("Constr ")
+            out.push_u64(dv.payload[idx])
+            out.push_str(" [")
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            for i in 0..len {
+                if i > 0 { out.push_str(", ") }
+                fmt_data_into(arena, cv[off + i], mut out)
+            }
+            out.push_byte(93u8)
+        }
+        1 => {
+            out.push_str("Map [")
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            let pairs = len / 2u64
+            for i in 0..pairs {
+                if i > 0 { out.push_str(", ") }
+                out.push_byte(40u8)
+                fmt_data_into(arena, cv[off + i * 2u64], mut out)
+                out.push_str(", ")
+                fmt_data_into(arena, cv[off + i * 2u64 + 1u64], mut out)
+                out.push_byte(41u8)
+            }
+            out.push_byte(93u8)
+        }
+        2 => {
+            out.push_str("List [")
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            for i in 0..len {
+                if i > 0 { out.push_str(", ") }
+                fmt_data_into(arena, cv[off + i], mut out)
+            }
+            out.push_byte(93u8)
+        }
+        3 => {
+            out.push_str("I ")
+            out.push_i64(dv.payload[idx].to_i64())
+        }
+        4 => {
+            out.push_str("I ")
+            out.push_str(arena.bigints[dv.off[idx].to_u64()].to_str())
+        }
+        5 => {
+            out.push_str("B ")
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            push_hex_bytes(mut out, bv[off..off + len])
+        }
+        _ => {}
+    }
+}
+
+/// Format a runtime `Val` into a human-readable UPLC string representation.
+pub fn format_val(arena: VmArena, v: Val) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    fmt_val_into(arena, v, mut out)
+    out.to_str() catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+priv fn fmt_val_into(arena: VmArena, v: Val, mut out: std.bytes.Bytes) {
+    match v.tag() {
+        0 => out.push_i64(v.as_small_int())
+        1 => out.push_str(arena.bigints[v.handle().to_u64()].to_str())
+        2 => out.push_str(if v.as_bool() { "True" } else { "False" })
+        3 => out.push_str("()")
+        4 => push_hex_bytes(mut out, arena.bytes_of(v))
+        5 => {
+            out.push_byte(34u8)
+            out.push_bytes(arena.str_bytes_of(v))
+            out.push_byte(34u8)
+        }
+        6 => {
+            out.push_byte(40u8)
+            fmt_data_into(arena, v.handle(), mut out)
+            out.push_byte(41u8)
+        }
+        7 => {
+            out.push_byte(91u8)
+            let lv = arena.list_vals.view_of()
+            let cv = arena.list_cells.view_of()
+            let cell = lv.head[v.handle().to_u64()]
+            let first = true
+            while cell != NONE_IDX {
+                if !first { out.push_str(", ") }
+                first = false
+                fmt_val_into(arena, cv.val[cell.to_u64()], mut out)
+                cell = cv.next[cell.to_u64()]
+            }
+            out.push_byte(93u8)
+        }
+        8 => {
+            let pv = arena.pair_vals.view_of()
+            let idx = v.handle().to_u64()
+            out.push_byte(40u8)
+            fmt_val_into(arena, pv.fst[idx], mut out)
+            out.push_str(", ")
+            fmt_val_into(arena, pv.snd[idx], mut out)
+            out.push_byte(41u8)
+        }
+        9 => {
+            out.push_str("<lam@")
+            out.push_u64(v.handle().to_u64())
+            out.push_byte(62u8)
+        }
+        10 => {
+            out.push_str("<delay@")
+            out.push_u64(v.handle().to_u64())
+            out.push_byte(62u8)
+        }
+        11 => {
+            let cv = arena.constr_vals.view_of()
+            let idx = v.handle().to_u64()
+            out.push_str("(constr ")
+            out.push_u64(cv.tag[idx])
+            let off = cv.fields_off[idx].to_u64()
+            let len = cv.fields_len[idx].to_u64()
+            for i in 0..len {
+                out.push_byte(32u8)
+                fmt_val_into(arena, arena.val_slab[off + i], mut out)
+            }
+            out.push_byte(41u8)
+        }
+        12 => {
+            out.push_str("<builtin ")
+            out.push_str(builtin_name(v.builtin0_fun()))
+            out.push_byte(62u8)
+        }
+        13 => {
+            let bp = arena.builtin_partials.view_of()
+            out.push_str("<builtin-partial ")
+            out.push_str(builtin_name(bp.fun[v.handle().to_u64()]))
+            out.push_byte(62u8)
+        }
+        _ => out.push_str("<unknown>")
+    }
+}
+
+test "parse textual uplc program and roundtrip flat" {
+    let arena = VmArena.new()
+    let src = """
+    -- sample program
+    (program 1.1.0
+      [(lam x [(builtin addInteger) x (con integer 10)])
+       (con integer 32)])
+    """
+    let ast = parse_program(src, mut arena)?
+    assert ast.check_closed()
+    let flat_bytes = flat_encode(ast, mut arena)?
+    let ast2 = flat_decode(flat_bytes.view_of(), mut arena, true)?
+    assert ast2.version == Version.v1_1_0()
+}

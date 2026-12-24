@@ -1,0 +1,663 @@
+namespace uplc
+
+/// Compact 16-byte Myers random-access De Bruijn environment slot (4 slots per 64B cache line).
+/// `meta` packs: bits 0..24 = `parent` (u24), bits 24..48 = `skip` (u24), bits 48..64 = `depth` (u16).
+/// O(1) push (1 Vec push), O(1) lookup for De Bruijn index 1, O(log d) lookup for deep indices.
+@derive(Copy)
+pub struct EnvSlot {
+    pub val: Val,
+    pub meta: u64,
+}
+
+@inline
+priv fn pack_env_meta(parent: u32, skip: u32, depth: u32) -> u64 {
+    (depth.to_u64() << 48u64) | (skip.to_u64() << 24u64) | parent.to_u64()
+}
+
+@inline
+priv fn env_meta_parent(meta: u64) -> u32 {
+    (meta & 0x00FF_FFFFu64).to_u32()
+}
+
+@inline
+priv fn env_meta_skip(meta: u64) -> u32 {
+    ((meta >> 24u64) & 0x00FF_FFFFu64).to_u32()
+}
+
+@inline
+priv fn env_meta_depth(meta: u64) -> u32 {
+    (meta >> 48u64).to_u32()
+}
+
+/// Plutus Data node kind discriminants.
+pub const DATA_CONSTR: u8 = 0u8
+pub const DATA_MAP: u8 = 1u8
+pub const DATA_LIST: u8 = 2u8
+pub const DATA_SMALL_INT: u8 = 3u8
+pub const DATA_BIG_INT: u8 = 4u8
+pub const DATA_BYTES: u8 = 5u8
+
+/// Flat SoA Plutus `Data` node.
+/// - `DATA_CONSTR`: `payload` = constr tag (`u64`), `off`/`len` = range in `data_children`
+/// - `DATA_MAP`: `off`/`len` = range in `data_children` (len = 2 * pair_count, interleaved k0,v0,...)
+/// - `DATA_LIST`: `off`/`len` = range in `data_children`
+/// - `DATA_SMALL_INT`: `payload` = signed `i64` bitcast to `u64`
+/// - `DATA_BIG_INT`: `off` = index into `bigints`
+/// - `DATA_BYTES`: `off`/`len` = range in `byte_slab`
+@derive(Copy, std.SoA)
+pub struct DataNode {
+    pub tag: u8,
+    pub pad0: u8,
+    pub pad1: u16,
+    pub off: u32,
+    pub len: u32,
+    pub payload: u64,
+}
+
+/// Persistent singly-linked cons cell for Plutus built-in lists (SoA).
+@derive(Copy, std.SoA)
+pub struct ListCell {
+    pub val: Val,
+    pub next: u32,
+}
+
+/// List header carrying element `TypeId`, head cell (`NONE_IDX` if empty), and cached length.
+@derive(Copy, std.SoA)
+pub struct ListVal {
+    pub elem_ty: u32,
+    pub head: u32,
+    pub len: u32,
+}
+
+/// Built-in pair value with its component `TypeId`s.
+@derive(Copy, std.SoA)
+pub struct PairVal {
+    pub fst_ty: u32,
+    pub snd_ty: u32,
+    pub fst: Val,
+    pub snd: Val,
+}
+
+/// SOP constructor value (`constr i V1..Vm`) with fields stored contiguously in `val_slab`.
+@derive(Copy, std.SoA)
+pub struct ConstrVal {
+    pub tag: u64,
+    pub fields_off: u32,
+    pub fields_len: u32,
+}
+
+/// Persistent partial builtin application node (parent-chain of length <= 5).
+@derive(Copy, std.SoA)
+pub struct BuiltinPartial {
+    pub fun: u8,
+    pub args_rem: u8,
+    pub argc: u8,
+    pub pad: u8,
+    pub prev: u32,
+    pub arg: Val,
+}
+
+/// CEK stack frame kinds.
+pub const FRAME_FORCE: u8 = 0u8
+pub const FRAME_APPLY_ARG: u8 = 1u8       // a = arg_pc, b = env
+pub const FRAME_APPLY_FUN: u8 = 2u8       // payload = V_fn
+pub const FRAME_APPLY_VAL: u8 = 3u8       // payload = V_arg (from `case`)
+pub const FRAME_CONSTR: u8 = 4u8          // aux16 = next_i, aux32 = acc_start, payload = (env << 32) | desc_id
+pub const FRAME_CASE: u8 = 5u8            // aux16 = branches_len, payload = (env << 32) | branches_off
+pub const FRAME_APPLY_ARG_VAR: u8 = 6u8   // payload = (env << 32) | db_idx
+pub const FRAME_APPLY_ARG_CONST: u8 = 7u8 // payload = const_idx
+pub const FRAME_APPLY_ARG_LAM: u8 = 8u8   // payload = (env << 32) | body_pc
+pub const FRAME_APPLY_ARG_DELAY: u8 = 9u8 // payload = (env << 32) | body_pc
+
+/// Compact 16-byte CEK stack frame (4 frames per 64B cache line; 1 push / 1 pop).
+@derive(Copy)
+pub struct Frame {
+    pub kind: u8,
+    pub pad0: u8,
+    pub aux16: u16,
+    pub aux32: u32,
+    pub payload: u64,
+}
+
+/// Snapshot of pool lengths after program constants are loaded, enabling O(1) zero-alloc VM resets.
+pub struct ArenaMark {
+    pub byte_len: u64,
+    pub str_len: u64,
+    pub val_slab_len: u64,
+    pub bigint_len: u64,
+    pub data_len: u64,
+    pub data_children_len: u64,
+    pub list_val_len: u64,
+    pub list_cell_len: u64,
+    pub pair_len: u64,
+    pub constr_len: u64,
+}
+
+/// Unified Data-Oriented VM Arena holding all contiguous pools and SoA slabs.
+pub struct VmArena {
+    pub types: TypePool,
+    pub envs: Vec<EnvSlot>,
+    pub frames: Vec<Frame>,
+    pub byte_slab: Vec<u8>,
+    pub str_slab: Vec<u8>,
+    pub val_slab: Vec<Val>,
+    pub bigints: Vec<std.bigint.BigInt>,
+    pub data_nodes: DataNode.SoA,
+    pub data_children: Vec<u32>,
+    pub list_vals: ListVal.SoA,
+    pub list_cells: ListCell.SoA,
+    pub pair_vals: PairVal.SoA,
+    pub constr_vals: ConstrVal.SoA,
+    pub builtin_partials: BuiltinPartial.SoA,
+    pub constr_acc: Vec<Val>,
+    pub logs: Vec<str>,
+}
+
+pub fn VmArena.new() -> VmArena {
+    let envs = Vec.with_capacity<EnvSlot>(256)
+    // Index 0 is the empty environment sentinel.
+    envs.push(EnvSlot { val: Val.unit(), meta: 0u64 })
+    VmArena {
+        types: TypePool.new(),
+        envs,
+        frames: Vec.with_capacity<Frame>(256),
+        byte_slab: Vec.with_capacity<u8>(4096),
+        str_slab: Vec.with_capacity<u8>(1024),
+        val_slab: Vec.with_capacity<Val>(512),
+        bigints: Vec.with_capacity<std.bigint.BigInt>(64),
+        data_nodes: DataNode.SoA.with_capacity(256),
+        data_children: Vec.with_capacity<u32>(512),
+        list_vals: ListVal.SoA.with_capacity(256),
+        list_cells: ListCell.SoA.with_capacity(512),
+        pair_vals: PairVal.SoA.with_capacity(128),
+        constr_vals: ConstrVal.SoA.with_capacity(128),
+        builtin_partials: BuiltinPartial.SoA.with_capacity(256),
+        constr_acc: Vec.with_capacity<Val>(64),
+        logs: Vec.with_capacity<str>(16),
+    }
+}
+
+pub fn VmArena.mark(a: VmArena) -> ArenaMark {
+    ArenaMark {
+        byte_len: a.byte_slab.len(),
+        str_len: a.str_slab.len(),
+        val_slab_len: a.val_slab.len(),
+        bigint_len: a.bigints.len(),
+        data_len: a.data_nodes.len(),
+        data_children_len: a.data_children.len(),
+        list_val_len: a.list_vals.len(),
+        list_cell_len: a.list_cells.len(),
+        pair_len: a.pair_vals.len(),
+        constr_len: a.constr_vals.len(),
+    }
+}
+
+/// O(1) warm reset back to a saved `ArenaMark` without freeing buffer capacities.
+pub fn VmArena.reset_to(mut a: VmArena, m: ArenaMark) {
+    a.envs.truncate(1)
+    a.frames.clear()
+    a.builtin_partials.clear()
+    a.constr_acc.clear()
+    a.logs.clear()
+    a.byte_slab.truncate(m.byte_len)
+    a.str_slab.truncate(m.str_len)
+    a.val_slab.truncate(m.val_slab_len)
+    a.bigints.truncate(m.bigint_len)
+    a.data_nodes.truncate(m.data_len)
+    a.data_children.truncate(m.data_children_len)
+    a.list_vals.truncate(m.list_val_len)
+    a.list_cells.truncate(m.list_cell_len)
+    a.pair_vals.truncate(m.pair_len)
+    a.constr_vals.truncate(m.constr_len)
+}
+
+/// Push a new De Bruijn binding onto `parent_env` using Myers skip-pointer maintenance.
+@inline
+pub fn VmArena.env_push(mut a: VmArena, parent_env: u32, val: Val) -> u32 {
+    let new_id = a.envs.len().to_u32()
+    let p_meta = a.envs[parent_env.to_u64()].meta
+    let p_depth = env_meta_depth(p_meta)
+    let skip = if parent_env == 0u32 {
+        0u32
+    } else {
+        let s1 = env_meta_skip(p_meta)
+        let s1_meta = a.envs[s1.to_u64()].meta
+        let s2 = env_meta_skip(s1_meta)
+        let d1 = env_meta_depth(s1_meta)
+        let d2 = env_meta_depth(a.envs[s2.to_u64()].meta)
+        if p_depth - d1 == d1 - d2 {
+            s2
+        } else {
+            parent_env
+        }
+    }
+    a.envs.push(EnvSlot {
+        val,
+        meta: pack_env_meta(parent_env, skip, p_depth + 1u32),
+    })
+    new_id
+}
+
+/// Look up 1-based De Bruijn index `idx` in `env_id` in O(log idx) hops (O(1) for idx == 1).
+@inline
+pub fn VmArena.env_lookup(a: VmArena, env_id: u32, idx: u32) -> Option<Val> {
+    let slot = a.envs[env_id.to_u64()]
+    let cur_depth = env_meta_depth(slot.meta)
+    if idx == 0u32 || idx > cur_depth {
+        return .None
+    }
+    if idx == 1u32 {
+        return .Some(slot.val)
+    }
+    let target_depth = cur_depth - (idx - 1u32)
+    let cur_meta = slot.meta
+    let cur_id = env_id
+    while env_meta_depth(cur_meta) > target_depth {
+        let sk = env_meta_skip(cur_meta)
+        let sk_meta = a.envs[sk.to_u64()].meta
+        if env_meta_depth(sk_meta) >= target_depth {
+            cur_id = sk
+            cur_meta = sk_meta
+        } else {
+            let par = env_meta_parent(cur_meta)
+            cur_id = par
+            cur_meta = a.envs[par.to_u64()].meta
+        }
+    }
+    .Some(a.envs[cur_id.to_u64()].val)
+}
+
+/// Intern an `i64` as inline `SmallInt` when possible, else spill to `bigints`.
+@inline
+pub fn VmArena.intern_i64(mut a: VmArena, n: i64) -> Val {
+    if Val.fits_small_int(n) {
+        Val.from_small_int(n)
+    } else {
+        let idx = a.bigints.len().to_u32()
+        a.bigints.push(std.bigint.BigInt.from_i64(n))
+        Val.from_big_int(idx)
+    }
+}
+
+/// Intern a `BigInt`, demoting to inline `SmallInt` whenever it fits in 60 bits.
+pub fn VmArena.intern_bigint(mut a: VmArena, move b: std.bigint.BigInt) -> Val {
+    let small = try b.to_i64_checked()
+    match small {
+        .Ok(n) if Val.fits_small_int(n) => Val.from_small_int(n)
+        _ => {
+            let idx = a.bigints.len().to_u32()
+            a.bigints.push(move b)
+            Val.from_big_int(idx)
+        }
+    }
+}
+
+/// Convert any integer `Val` to an owned `BigInt` (cold path).
+pub fn VmArena.val_to_bigint(a: VmArena, v: Val) -> std.bigint.BigInt {
+    if v.tag() == VAL_SMALL_INT {
+        std.bigint.BigInt.from_i64(v.as_small_int())
+    } else {
+        a.bigints[v.handle().to_u64()].clone()
+    }
+}
+
+/// Push a slice of raw bytes into `byte_slab` and return a packed `ByteString` `Val`.
+pub fn VmArena.intern_bytes(mut a: VmArena, data: [u8]) -> Val {
+    let off = a.byte_slab.len().to_u32()
+    let len = data.len().to_u32()
+    for i in 0..data.len() {
+        a.byte_slab.push(data[i])
+    }
+    Val.from_bytestring(off, len)
+}
+
+/// Borrow a `ByteString` value's bytes directly from `byte_slab` with zero copying.
+@inline
+pub fn VmArena.bytes_of(a: VmArena, v: Val) -> [u8] from { a } {
+    let off = v.handle().to_u64()
+    let len = v.hi28().to_u64()
+    a.byte_slab.view_of()[off..off + len]
+}
+
+/// Push UTF-8 bytes into `str_slab` and return a packed `String` `Val`.
+pub fn VmArena.intern_str_bytes(mut a: VmArena, data: [u8]) -> Val {
+    let off = a.str_slab.len().to_u32()
+    let len = data.len().to_u32()
+    for i in 0..data.len() {
+        a.str_slab.push(data[i])
+    }
+    Val.from_string(off, len)
+}
+
+/// Push an owned/borrowed `str` into `str_slab` and return a packed `String` `Val`.
+pub fn VmArena.intern_str(mut a: VmArena, s: str) -> Val {
+    let raw: [u8] = s
+    a.intern_str_bytes(raw)
+}
+
+/// Borrow a `String` value's UTF-8 bytes directly from `str_slab` with zero copying.
+@inline
+pub fn VmArena.str_bytes_of(a: VmArena, v: Val) -> [u8] from { a } {
+    let off = v.handle().to_u64()
+    let len = v.hi28().to_u64()
+    a.str_slab.view_of()[off..off + len]
+}
+
+/// Materialize a `String` value as a Blood `str` (only used for `trace` / formatting).
+pub fn VmArena.str_of(a: VmArena, v: Val) -> str {
+    let bytes = a.str_bytes_of(v)
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+/// Create an empty list value of element type `elem_ty`.
+pub fn VmArena.mk_nil_list(mut a: VmArena, elem_ty: u32) -> Val {
+    let id = a.list_vals.len().to_u32()
+    a.list_vals.push(ListVal { elem_ty, head: NONE_IDX, len: 0 })
+    Val.from_list(id)
+}
+
+/// Prepend `item` to `list_val` in O(1) without copying elements.
+pub fn VmArena.mk_cons_list(mut a: VmArena, elem_ty: u32, item: Val, tail_id: u32) -> Val {
+    let tv = a.list_vals.view_of()
+    let old_head = tv.head[tail_id.to_u64()]
+    let old_len = tv.len[tail_id.to_u64()]
+    let cell_id = a.list_cells.len().to_u32()
+    a.list_cells.push(ListCell { val: item, next: old_head })
+    let list_id = a.list_vals.len().to_u32()
+    a.list_vals.push(ListVal { elem_ty, head: cell_id, len: old_len + 1u32 })
+    Val.from_list(list_id)
+}
+
+/// Build a list value from an ordered slice `[v0, v1, ..., v_{n-1}]`.
+pub fn VmArena.mk_list_from_vals(mut a: VmArena, elem_ty: u32, items: [Val]) -> Val {
+    let head = NONE_IDX
+    let n = items.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let cell_id = a.list_cells.len().to_u32()
+        a.list_cells.push(ListCell { val: items[i], next: head })
+        head = cell_id
+    }
+    let list_id = a.list_vals.len().to_u32()
+    a.list_vals.push(ListVal { elem_ty, head, len: n.to_u32() })
+    Val.from_list(list_id)
+}
+
+/// Build a pair value `(fst, snd)` with component type IDs.
+pub fn VmArena.mk_pair(mut a: VmArena, fst_ty: u32, snd_ty: u32, fst: Val, snd: Val) -> Val {
+    let id = a.pair_vals.len().to_u32()
+    a.pair_vals.push(PairVal { fst_ty, snd_ty, fst, snd })
+    Val.from_pair(id)
+}
+
+/// Build a `Constr` value from a slice of already-evaluated field values.
+pub fn VmArena.mk_constr(mut a: VmArena, tag: u64, fields: [Val]) -> Val {
+    let off = a.val_slab.len().to_u32()
+    let len = fields.len().to_u32()
+    for i in 0..fields.len() {
+        a.val_slab.push(fields[i])
+    }
+    let id = a.constr_vals.len().to_u32()
+    a.constr_vals.push(ConstrVal { tag, fields_off: off, fields_len: len })
+    Val.from_constr(id)
+}
+
+/// Intern a `Data.I` node from an `i64`.
+pub fn VmArena.mk_data_i64(mut a: VmArena, n: i64) -> u32 {
+    let id = a.data_nodes.len().to_u32()
+    a.data_nodes.push(DataNode {
+        tag: DATA_SMALL_INT,
+        pad0: 0,
+        pad1: 0,
+        off: 0,
+        len: 0,
+        payload: n.to_u64(),
+    })
+    id
+}
+
+/// Intern a `Data.I` node from a `BigInt`, demoting to inline `i64` if it fits.
+pub fn VmArena.mk_data_bigint(mut a: VmArena, move b: std.bigint.BigInt) -> u32 {
+    let small = try b.to_i64_checked()
+    match small {
+        .Ok(n) => a.mk_data_i64(n)
+        .Err(_) => {
+            let bi_idx = a.bigints.len().to_u32()
+            a.bigints.push(move b)
+            let id = a.data_nodes.len().to_u32()
+            a.data_nodes.push(DataNode {
+                tag: DATA_BIG_INT,
+                pad0: 0,
+                pad1: 0,
+                off: bi_idx,
+                len: 0,
+                payload: 0,
+            })
+            id
+        }
+    }
+}
+
+/// Intern a `Data.B` node copying bytes into `byte_slab`.
+pub fn VmArena.mk_data_bytes(mut a: VmArena, data: [u8]) -> u32 {
+    let off = a.byte_slab.len().to_u32()
+    let len = data.len().to_u32()
+    for i in 0..data.len() {
+        a.byte_slab.push(data[i])
+    }
+    let id = a.data_nodes.len().to_u32()
+    a.data_nodes.push(DataNode {
+        tag: DATA_BYTES,
+        pad0: 0,
+        pad1: 0,
+        off,
+        len,
+        payload: 0,
+    })
+    id
+}
+
+/// Intern a `Data.B` node referencing an existing `(off, len)` span in `byte_slab` (zero copy!).
+pub fn VmArena.mk_data_bytes_span(mut a: VmArena, off: u32, len: u32) -> u32 {
+    let id = a.data_nodes.len().to_u32()
+    a.data_nodes.push(DataNode {
+        tag: DATA_BYTES,
+        pad0: 0,
+        pad1: 0,
+        off,
+        len,
+        payload: 0,
+    })
+    id
+}
+
+/// Intern a `Data.List` node from a slice of child `DataId`s.
+pub fn VmArena.mk_data_list(mut a: VmArena, children: [u32]) -> u32 {
+    let off = a.data_children.len().to_u32()
+    let len = children.len().to_u32()
+    for i in 0..children.len() {
+        a.data_children.push(children[i])
+    }
+    let id = a.data_nodes.len().to_u32()
+    a.data_nodes.push(DataNode {
+        tag: DATA_LIST,
+        pad0: 0,
+        pad1: 0,
+        off,
+        len,
+        payload: 0,
+    })
+    id
+}
+
+/// Intern a `Data.Map` node from interleaved `[k0, v0, k1, v1, ...]` `DataId`s.
+pub fn VmArena.mk_data_map(mut a: VmArena, kv_interleaved: [u32]) -> u32 {
+    let off = a.data_children.len().to_u32()
+    let len = kv_interleaved.len().to_u32()
+    for i in 0..kv_interleaved.len() {
+        a.data_children.push(kv_interleaved[i])
+    }
+    let id = a.data_nodes.len().to_u32()
+    a.data_nodes.push(DataNode {
+        tag: DATA_MAP,
+        pad0: 0,
+        pad1: 0,
+        off,
+        len,
+        payload: 0,
+    })
+    id
+}
+
+/// Intern a `Data.Constr` node with tag `tag` and field `DataId`s.
+pub fn VmArena.mk_data_constr(mut a: VmArena, tag: u64, fields: [u32]) -> u32 {
+    let off = a.data_children.len().to_u32()
+    let len = fields.len().to_u32()
+    for i in 0..fields.len() {
+        a.data_children.push(fields[i])
+    }
+    let id = a.data_nodes.len().to_u32()
+    a.data_nodes.push(DataNode {
+        tag: DATA_CONSTR,
+        pad0: 0,
+        pad1: 0,
+        off,
+        len,
+        payload: tag,
+    })
+    id
+}
+
+/// Structural equality for two Plutus `Data` nodes (iterative worklist — zero stack overflow).
+pub fn VmArena.data_equals(a: VmArena, lhs: u32, rhs: u32) -> bool {
+    if lhs == rhs {
+        return true
+    }
+    let dv = a.data_nodes.view_of()
+    let cv = a.data_children.view_of()
+    let bv = a.byte_slab.view_of()
+    let stack_a = Vec.with_capacity<u32>(32)
+    let stack_b = Vec.with_capacity<u32>(32)
+    stack_a.push(lhs)
+    stack_b.push(rhs)
+    while !stack_a.is_empty() {
+        let x = stack_a.pop() catch { NotFound => break }
+        let y = stack_b.pop() catch { NotFound => break }
+        if x == y {
+            continue
+        }
+        let xi = x.to_u64()
+        let yi = y.to_u64()
+        let tx = dv.tag[xi]
+        let ty = dv.tag[yi]
+        if tx != ty {
+            if (tx == DATA_SMALL_INT || tx == DATA_BIG_INT) && (ty == DATA_SMALL_INT || ty == DATA_BIG_INT) {
+                let bx = if tx == DATA_SMALL_INT {
+                    std.bigint.BigInt.from_i64(dv.payload[xi].to_i64())
+                } else {
+                    a.bigints[dv.off[xi].to_u64()].clone()
+                }
+                let by = if ty == DATA_SMALL_INT {
+                    std.bigint.BigInt.from_i64(dv.payload[yi].to_i64())
+                } else {
+                    a.bigints[dv.off[yi].to_u64()].clone()
+                }
+                if bx != by { return false }
+                continue
+            }
+            return false
+        }
+        match tx {
+            0 => {
+                if dv.payload[xi] != dv.payload[yi] || dv.len[xi] != dv.len[yi] {
+                    return false
+                }
+                let ox = dv.off[xi].to_u64()
+                let oy = dv.off[yi].to_u64()
+                let n = dv.len[xi].to_u64()
+                for i in 0..n {
+                    stack_a.push(cv[ox + i])
+                    stack_b.push(cv[oy + i])
+                }
+            }
+            1 | 2 => {
+                if dv.len[xi] != dv.len[yi] {
+                    return false
+                }
+                let ox = dv.off[xi].to_u64()
+                let oy = dv.off[yi].to_u64()
+                let n = dv.len[xi].to_u64()
+                for i in 0..n {
+                    stack_a.push(cv[ox + i])
+                    stack_b.push(cv[oy + i])
+                }
+            }
+            3 => {
+                if dv.payload[xi] != dv.payload[yi] {
+                    return false
+                }
+            }
+            4 => {
+                if a.bigints[dv.off[xi].to_u64()] != a.bigints[dv.off[yi].to_u64()] {
+                    return false
+                }
+            }
+            5 => {
+                let lx = dv.len[xi].to_u64()
+                let ly = dv.len[yi].to_u64()
+                if lx != ly { return false }
+                let ox = dv.off[xi].to_u64()
+                let oy = dv.off[yi].to_u64()
+                for i in 0..lx {
+                    if bv[ox + i] != bv[oy + i] { return false }
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Infer (and intern if needed) the `TypeId` of a constant `Val`.
+pub fn VmArena.intern_val_type(mut a: VmArena, v: Val) -> Option<u32> {
+    match v.tag() {
+        0 | 1 => .Some(TY_INTEGER)
+        4 => .Some(TY_BYTESTRING)
+        5 => .Some(TY_STRING)
+        3 => .Some(TY_UNIT)
+        2 => .Some(TY_BOOL)
+        6 => .Some(TY_DATA)
+        7 => {
+            let elem = a.list_vals.view_of().elem_ty[v.handle().to_u64()]
+            .Some(a.types.intern_list(elem))
+        }
+        8 => {
+            let idx = v.handle().to_u64()
+            let pv = a.pair_vals.view_of()
+            let fst = pv.fst_ty[idx]
+            let snd = pv.snd_ty[idx]
+            .Some(a.types.intern_pair(fst, snd))
+        }
+        _ => .None
+    }
+}
+
+test "myers skip-pointer env lookup" {
+    let arena = VmArena.new()
+    let env = 0u32
+    for i in 1..=200 {
+        env = arena.env_push(env, Val.from_small_int(i.to_i64()))
+    }
+    // De Bruijn index 1 = most recent (200), index 200 = oldest (1)
+    for db in 1..=200 {
+        let got = arena.env_lookup(env, db.to_u32())
+        let .Some(v) = got else {
+            assert false
+            return
+        }
+        assert v.as_small_int() == (201 - db).to_i64()
+    }
+    assert arena.env_lookup(env, 0).is_none()
+    assert arena.env_lookup(env, 201).is_none()
+}

@@ -1,0 +1,363 @@
+namespace uplc
+
+/// Helper: parse textual UPLC, compile BOTH raw IR and superinstruction-optimized IR,
+/// execute both under `PureCrypto`, assert bit-for-bit identical output and exact ExBudget parity,
+/// and return the formatted result string and spent budget.
+priv fn eval_differential(source: str, plutus_ver: PlutusVersion) -> (str, ExBudget, Vec<str>) {
+    provide { PureCrypto } {
+        let arena_raw = VmArena.new()
+        let ast_raw = parse_program(source, mut arena_raw) catch {
+            e => {
+                assert false
+                return ("parse_err", ExBudget { cpu: 0, mem: 0 }, [])
+            }
+        }
+        let ir_raw = compile_ir(ast_raw, false)
+        let res_raw = run_ir(
+            ir_raw,
+            mut arena_raw,
+            ExBudget.default_tx(),
+            MachineCosts.v3_default(),
+            plutus_ver,
+        ) catch {
+            e => {
+                assert false
+                return ("eval_err_raw", ExBudget { cpu: 0, mem: 0 }, [])
+            }
+        }
+
+        let arena_opt = VmArena.new()
+        let ast_opt = parse_program(source, mut arena_opt) catch {
+            e => {
+                assert false
+                return ("parse_err", ExBudget { cpu: 0, mem: 0 }, [])
+            }
+        }
+        let ir_opt = compile_ir(ast_opt, true)
+        let res_opt = run_ir(
+            ir_opt,
+            mut arena_opt,
+            ExBudget.default_tx(),
+            MachineCosts.v3_default(),
+            plutus_ver,
+        ) catch {
+            e => {
+                assert false
+                return ("eval_err_opt", ExBudget { cpu: 0, mem: 0 }, [])
+            }
+        }
+
+        let fmt_raw = format_val(arena_raw, res_raw.value)
+        let fmt_opt = format_val(arena_opt, res_opt.value)
+        assert fmt_raw == fmt_opt
+        // Exact ExBudget parity between unoptimized CEK bytecode and superinstruction bytecode!
+        assert res_raw.spent.cpu == res_opt.spent.cpu
+        assert res_raw.spent.mem == res_opt.spent.mem
+        assert arena_raw.logs.len() == arena_opt.logs.len()
+        (fmt_opt, res_opt.spent, arena_opt.logs)
+    }
+}
+
+priv fn eval_expect_err(source: str, plutus_ver: PlutusVersion) -> EvalError {
+    provide { PureCrypto } {
+        let arena_raw = VmArena.new()
+        let ast_raw = parse_program(source, mut arena_raw) catch {
+            _ => {
+                assert false
+                return .ErrorTerm
+            }
+        }
+        let r_raw = try run_ir(
+            compile_ir(ast_raw, false),
+            mut arena_raw,
+            ExBudget.default_tx(),
+            MachineCosts.v3_default(),
+            plutus_ver,
+        )
+        let arena_opt = VmArena.new()
+        let ast_opt = parse_program(source, mut arena_opt) catch {
+            _ => {
+                assert false
+                return .ErrorTerm
+            }
+        }
+        let r_opt = try run_ir(
+            compile_ir(ast_opt, true),
+            mut arena_opt,
+            ExBudget.default_tx(),
+            MachineCosts.v3_default(),
+            plutus_ver,
+        )
+        let .Err(e_raw) = r_raw else {
+            assert false
+            return .ErrorTerm
+        }
+        let .Err(e_opt) = r_opt else {
+            assert false
+            return .ErrorTerm
+        }
+        assert e_raw == e_opt
+        e_opt
+    }
+}
+
+test "integers arithmetic and div/mod vs quot/rem sign matrix" {
+    let (r, _, _) = eval_differential("(program 1.1.0 [(builtin addInteger) (con integer 10) (con integer 32)])", .V3)
+    assert r == "42"
+
+    let (r, _, _) = eval_differential("(program 1.1.0 [(builtin subtractInteger) (con integer 10) (con integer 32)])", .V3)
+    assert r == "-22"
+
+    let (r, _, _) = eval_differential("(program 1.1.0 [(builtin multiplyInteger) (con integer -7) (con integer 6)])", .V3)
+    assert r == "-42"
+
+    // Floored division (divideInteger / modInteger) across all 4 sign quadrants
+    assert eval_differential("(program 1.1.0 [(builtin divideInteger) (con integer 7) (con integer 3)])", .V3).0 == "2"
+    assert eval_differential("(program 1.1.0 [(builtin modInteger) (con integer 7) (con integer 3)])", .V3).0 == "1"
+    assert eval_differential("(program 1.1.0 [(builtin divideInteger) (con integer -7) (con integer 3)])", .V3).0 == "-3"
+    assert eval_differential("(program 1.1.0 [(builtin modInteger) (con integer -7) (con integer 3)])", .V3).0 == "2"
+    assert eval_differential("(program 1.1.0 [(builtin divideInteger) (con integer 7) (con integer -3)])", .V3).0 == "-3"
+    assert eval_differential("(program 1.1.0 [(builtin modInteger) (con integer 7) (con integer -3)])", .V3).0 == "-2"
+    assert eval_differential("(program 1.1.0 [(builtin divideInteger) (con integer -7) (con integer -3)])", .V3).0 == "2"
+    assert eval_differential("(program 1.1.0 [(builtin modInteger) (con integer -7) (con integer -3)])", .V3).0 == "-1"
+
+    // Truncated division (quotientInteger / remainderInteger) across all 4 sign quadrants
+    assert eval_differential("(program 1.1.0 [(builtin quotientInteger) (con integer -7) (con integer 3)])", .V3).0 == "-2"
+    assert eval_differential("(program 1.1.0 [(builtin remainderInteger) (con integer -7) (con integer 3)])", .V3).0 == "-1"
+    assert eval_differential("(program 1.1.0 [(builtin quotientInteger) (con integer 7) (con integer -3)])", .V3).0 == "-2"
+    assert eval_differential("(program 1.1.0 [(builtin remainderInteger) (con integer 7) (con integer -3)])", .V3).0 == "1"
+    assert eval_differential("(program 1.1.0 [(builtin quotientInteger) (con integer -7) (con integer -3)])", .V3).0 == "2"
+    assert eval_differential("(program 1.1.0 [(builtin remainderInteger) (con integer -7) (con integer -3)])", .V3).0 == "-1"
+
+    // Comparisons
+    assert eval_differential("(program 1.1.0 [(builtin equalsInteger) (con integer -5) (con integer -5)])", .V3).0 == "True"
+    assert eval_differential("(program 1.1.0 [(builtin lessThanInteger) (con integer -5) (con integer 5)])", .V3).0 == "True"
+    assert eval_differential("(program 1.1.0 [(builtin lessThanEqualsInteger) (con integer 5) (con integer 5)])", .V3).0 == "True"
+
+    // Division by zero
+    assert eval_expect_err("(program 1.1.0 [(builtin divideInteger) (con integer 5) (con integer 0)])", .V3) == .DivisionByZero
+    assert eval_expect_err("(program 1.1.0 [(builtin modInteger) (con integer 5) (con integer 0)])", .V3) == .DivisionByZero
+}
+
+test "bigint overflow promotion and demotion back to small int" {
+    let big = "(program 1.1.0 [(builtin multiplyInteger) (con integer 1000000000000000000) (con integer 1000000000000000000)])"
+    assert eval_differential(big, .V3).0 == "1000000000000000000000000000000000000"
+
+    // BigInt floored division & mod
+    let bdiv = "(program 1.1.0 [(builtin divideInteger) (con integer -1000000000000000000000000000000000007) (con integer 10)])"
+    assert eval_differential(bdiv, .V3).0 == "-100000000000000000000000000000000001"
+    let bmod = "(program 1.1.0 [(builtin modInteger) (con integer -1000000000000000000000000000000000007) (con integer 10)])"
+    assert eval_differential(bmod, .V3).0 == "3"
+}
+
+test "bytestring builtins including zero-copy slice and v1 vs v3 cons" {
+    assert eval_differential("(program 1.1.0 [(builtin appendByteString) (con bytestring #dead) (con bytestring #beef)])", .V3).0 == "#deadbeef"
+    assert eval_differential("(program 1.1.0 [(builtin consByteString) (con integer 255) (con bytestring #0102)])", .V3).0 == "#ff0102"
+    // V3 rejects out-of-range byte; V2 wraps mod 256
+    assert eval_expect_err("(program 1.1.0 [(builtin consByteString) (con integer 256) (con bytestring #01)])", .V3) == .InvalidByteValue
+    assert eval_differential("(program 1.1.0 [(builtin consByteString) (con integer 256) (con bytestring #01)])", .V2).0 == "#0001"
+    assert eval_differential("(program 1.1.0 [(builtin consByteString) (con integer -1) (con bytestring #01)])", .V2).0 == "#ff01"
+
+    // Spec 4.3.1.2 sliceByteString: [max(0, s) .. min(n, s+k)]
+    assert eval_differential("(program 1.1.0 [(builtin sliceByteString) (con integer 1) (con integer 2) (con bytestring #aabbccdd)])", .V3).0 == "#bbcc"
+    assert eval_differential("(program 1.1.0 [(builtin sliceByteString) (con integer -2) (con integer 4) (con bytestring #aabbccdd)])", .V3).0 == "#aabb"
+    assert eval_differential("(program 1.1.0 [(builtin sliceByteString) (con integer 10) (con integer 2) (con bytestring #aabb)])", .V3).0 == "#"
+
+    assert eval_differential("(program 1.1.0 [(builtin lengthOfByteString) (con bytestring #01020304)])", .V3).0 == "4"
+    assert eval_differential("(program 1.1.0 [(builtin indexByteString) (con bytestring #01ff03) (con integer 1)])", .V3).0 == "255"
+    assert eval_expect_err("(program 1.1.0 [(builtin indexByteString) (con bytestring #0102) (con integer 2)])", .V3) == .ByteStringIndexOutOfBounds
+
+    assert eval_differential("(program 1.1.0 [(builtin equalsByteString) (con bytestring #abcd) (con bytestring #abcd)])", .V3).0 == "True"
+    assert eval_differential("(program 1.1.0 [(builtin lessThanByteString) (con bytestring #0102) (con bytestring #0103)])", .V3).0 == "True"
+    assert eval_differential("(program 1.1.0 [(builtin lessThanEqualsByteString) (con bytestring #0102) (con bytestring #0102)])", .V3).0 == "True"
+}
+
+test "crypto and string builtins" {
+    assert eval_differential("(program 1.1.0 [(builtin sha2_256) (con bytestring #)])", .V3).0
+        == "#e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert eval_differential("(program 1.1.0 [(builtin sha3_256) (con bytestring #)])", .V3).0
+        == "#a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    assert eval_differential("(program 1.1.0 [(builtin blake2b_256) (con bytestring #)])", .V3).0
+        == "#0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"
+
+    // Wrong Ed25519 key length errors per Plutus Core spec
+    assert eval_expect_err("(program 1.1.0 [(builtin verifyEd25519Signature) (con bytestring #01) (con bytestring #02) (con bytestring #03)])", .V3)
+        == .InvalidSignatureLength
+
+    assert eval_differential("(program 1.1.0 [(builtin appendString) (con string \"hello \") (con string \"nash\")])", .V3).0 == "\"hello nash\""
+    assert eval_differential("(program 1.1.0 [(builtin equalsString) (con string \"abc\") (con string \"abc\")])", .V3).0 == "True"
+    assert eval_differential("(program 1.1.0 [(builtin encodeUtf8) (con string \"AB\")])", .V3).0 == "#4142"
+    assert eval_differential("(program 1.1.0 [(builtin decodeUtf8) (con bytestring #4142)])", .V3).0 == "\"AB\""
+    assert eval_expect_err("(program 1.1.0 [(builtin decodeUtf8) (con bytestring #fffe)])", .V3) == .InvalidUtf8
+}
+
+test "control, trace, lists, pairs, and data builtins" {
+    let (v, _, logs) = eval_differential(
+        "(program 1.1.0 [(force (builtin trace)) (con string \"hello log\") [(force (builtin chooseUnit)) (con unit ()) (con integer 99)]])",
+        .V3,
+    )
+    assert v == "99"
+    assert logs.len() == 1
+    assert logs[0] == "hello log"
+
+    // Pairs
+    assert eval_differential("(program 1.1.0 [(force (force (builtin fstPair))) (con (pair integer bool) (7, True))])", .V3).0 == "7"
+    assert eval_differential("(program 1.1.0 [(force (force (builtin sndPair))) (con (pair integer bool) (7, True))])", .V3).0 == "True"
+
+    // Lists + mkCons + headList + tailList + nullList + chooseList
+    let list_prog = """
+    (program 1.1.0
+      [(lam xs
+        [(builtin addInteger)
+          [(force (builtin headList)) xs]
+          [(force (builtin headList)) [(force (builtin tailList)) xs]]])
+       [(force (builtin mkCons)) (con integer 10)
+         [(force (builtin mkCons)) (con integer 32) (con (list integer) [])]]])
+    """
+    assert eval_differential(list_prog, .V3).0 == "42"
+    assert eval_differential("(program 1.1.0 [(force (builtin nullList)) (con (list integer) [])])", .V3).0 == "True"
+    assert eval_differential("(program 1.1.0 [(force (force (builtin chooseList))) (con (list integer) []) (con integer 1) (con integer 2)])", .V3).0 == "1"
+    assert eval_expect_err("(program 1.1.0 [(force (builtin headList)) (con (list integer) [])])", .V3) == .EmptyList
+    assert eval_expect_err("(program 1.1.0 [(force (builtin mkCons)) (con bool True) (con (list integer) [])])", .V3) == .BuiltinTypeMismatch(BI_MK_CONS)
+
+    // Plutus Data roundtrip & serialiseData & chooseData
+    let data_prog = """
+    (program 1.1.0
+      [(lam d
+        [(force (builtin chooseData)) d
+          [(builtin serialiseData) d]
+          (con bytestring #01)
+          (con bytestring #02)
+          (con bytestring #03)
+          (con bytestring #04)])
+       [(builtin constrData) (con integer 0) [(builtin mkNilData) (con unit ())]]])
+    """
+    assert eval_differential(data_prog, .V3).0 == "#d87980"
+
+    let un_data = """
+    (program 1.1.0
+      [(builtin equalsData)
+        [(builtin listData) [(force (builtin mkCons)) [(builtin iData) (con integer 7)] [(builtin mkNilData) (con unit ())]]]
+        (con data (List [I 7]))])
+    """
+    assert eval_differential(un_data, .V3).0 == "True"
+
+    let map_data = """
+    (program 1.1.0
+      [(builtin unIData)
+        [(force (force (builtin sndPair)))
+          [(force (builtin headList))
+            [(builtin unMapData)
+              [(builtin mapData)
+                [(force (builtin mkCons))
+                  [(builtin mkPairData) [(builtin bData) (con bytestring #aa)] [(builtin iData) (con integer 123)]]
+                  [(builtin mkNilPairData) (con unit ())]]]]]]])
+    """
+    assert eval_differential(map_data, .V3).0 == "123"
+}
+
+test "sop constr and case with multi-field dispatch" {
+    let sop = """
+    (program 1.1.0
+      (case (constr 1 (con integer 20) (con integer 22))
+        (lam x x)
+        (lam a (lam b [(builtin addInteger) a b]))
+        (error)))
+    """
+    assert eval_differential(sop, .V3).0 == "42"
+    assert eval_expect_err("(program 1.1.0 (case (constr 3) (con integer 1) (con integer 2)))", .V3) == .CaseBranchOutOfBounds(3u64)
+    assert eval_expect_err("(program 1.1.0 (case (con integer 0) (con integer 1)))", .V3) == .CaseOnNonConstr
+}
+
+test "z-combinator fibonacci and factorial with exact budget parity" {
+    // Z-combinator recursive Fibonacci(15) = 610
+    let fib15 = """
+    (program 1.1.0
+      [[(lam f [(lam x [f (lam v [[x x] v])]) (lam x [f (lam v [[x x] v])])])
+        (lam self (lam n
+          (force
+            [(force (builtin ifThenElse))
+              [(builtin lessThanEqualsInteger) n (con integer 1)]
+              (delay n)
+              (delay [(builtin addInteger)
+                [self [(builtin subtractInteger) n (con integer 1)]]
+                [self [(builtin subtractInteger) n (con integer 2)]]])])))]
+       (con integer 15)])
+    """
+    let (res, _, _) = eval_differential(fib15, .V3)
+    assert res == "610"
+
+    // Also test Flat binary encode -> decode -> compile -> eval roundtrip on fib15!
+    provide { PureCrypto } {
+        let arena = VmArena.new()
+        let ast = parse_program(fib15, mut arena)?
+        let flat = flat_encode(ast, mut arena)?
+        let arena2 = VmArena.new()
+        let out = eval_flat(flat.view_of(), mut arena2, ExBudget.default_tx())?
+        assert format_val(arena2, out.value) == "610"
+    }
+
+    // Tight OutOfBudget fails identically in raw and optimized IR
+    provide { PureCrypto } {
+        let a1 = VmArena.new()
+        let r1 = try run_ir(
+            compile_ir(parse_program(fib15, mut a1)?, false),
+            mut a1,
+            ExBudget { cpu: 500_000, mem: 10_000 },
+            MachineCosts.v3_default(),
+            .V3,
+        )
+        let a2 = VmArena.new()
+        let r2 = try run_ir(
+            compile_ir(parse_program(fib15, mut a2)?, true),
+            mut a2,
+            ExBudget { cpu: 500_000, mem: 10_000 },
+            MachineCosts.v3_default(),
+            .V3,
+        )
+        assert r1 is .Err(EvalError.OutOfBudget)
+        assert r2 is .Err(EvalError.OutOfBudget)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_warm_zero_alloc(
+    ir: ProgramIR,
+    mut arena: VmArena,
+    mark: ArenaMark,
+) -> i64 needs { Crypto } fails { EvalError } {
+    arena.reset_to(mark)
+    let res = run_ir(ir, mut arena, ExBudget.default_tx(), MachineCosts.v3_default(), .V3)?
+    res.value.as_small_int()
+}
+
+test "warm vm evaluation performs zero heap allocations" {
+    let fib12 = """
+    (program 1.1.0
+      [[(lam f [(lam x [f (lam v [[x x] v])]) (lam x [f (lam v [[x x] v])])])
+        (lam self (lam n
+          (force
+            [(force (builtin ifThenElse))
+              [(builtin lessThanEqualsInteger) n (con integer 1)]
+              (delay n)
+              (delay [(builtin addInteger)
+                [self [(builtin subtractInteger) n (con integer 1)]]
+                [self [(builtin subtractInteger) n (con integer 2)]]])])))]
+       (con integer 12)])
+    """
+    provide { PureCrypto } {
+        let arena = VmArena.new()
+        let ast = parse_program(fib12, mut arena)?
+        let ir = compile_ir(ast, true)
+        let mark = arena.mark()
+        // Warmup run grows SoA pool capacities once
+        let first = run_ir(ir, mut arena, ExBudget.default_tx(), MachineCosts.v3_default(), .V3)?
+        assert first.value.as_small_int() == 144i64
+
+        // Subsequent runs MUST perform ZERO heap allocations (enforced by @budget(max_heap_allocs: 0)!)
+        let second = run_warm_zero_alloc(ir, mut arena, mark)?
+        assert second == 144i64
+        let third = run_warm_zero_alloc(ir, mut arena, mark)?
+        assert third == 144i64
+    }
+}

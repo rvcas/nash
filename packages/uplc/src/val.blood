@@ -1,0 +1,208 @@
+namespace uplc
+
+/// Compact 64-bit tagged runtime value (`Copy`, fits in a single register).
+///
+/// Low 4 bits encode the value tag; upper 60 bits encode inline payloads or
+/// dense `u32` handles into SoA arenas:
+/// - `TAG_SMALL_INT` (0): signed 60-bit integer inline (`[-2^59, 2^59 - 1]`)
+/// - `TAG_BIG_INT`   (1): `u32` handle into `VmArena.bigints`
+/// - `TAG_BOOL`      (2): inline bit 4 (`0` = false, `1` = true)
+/// - `TAG_UNIT`      (3): unit constant `()`
+/// - `TAG_BYTESTRING`(4): `offset: u32` (bits 4..36) + `len: u28` (bits 36..64) into `byte_slab`
+/// - `TAG_STRING`    (5): `offset: u32` (bits 4..36) + `len: u28` (bits 36..64) into `str_slab`
+/// - `TAG_DATA`      (6): `u32` handle into `VmArena.data_nodes`
+/// - `TAG_LIST`      (7): `u32` handle into `VmArena.list_vals`
+/// - `TAG_PAIR`      (8): `u32` handle into `VmArena.pair_vals`
+/// - `TAG_LAM`       (9): `body_pc: u32` (bits 4..36) + `env_id: u28` (bits 36..64) — zero-alloc closure
+/// - `TAG_DELAY`    (10): `body_pc: u32` (bits 4..36) + `env_id: u28` (bits 36..64) — zero-alloc delay
+/// - `TAG_CONSTR`   (11): `u32` handle into `VmArena.constr_vals`
+/// - `TAG_BUILTIN0` (12): `fun: u8` | `forces_rem: u8` | `args_rem: u8` — zero-alloc unapplied builtin
+/// - `TAG_BUILTIN_P`(13): `u32` handle into `VmArena.builtin_partials`
+@derive(Copy, Eq, Show)
+pub struct Val {
+    pub bits: u64,
+}
+
+pub const VAL_TAG_MASK: u64 = 0xFu64
+pub const VAL_SMALL_INT: u8 = 0u8
+pub const VAL_BIG_INT: u8 = 1u8
+pub const VAL_BOOL: u8 = 2u8
+pub const VAL_UNIT: u8 = 3u8
+pub const VAL_BYTESTRING: u8 = 4u8
+pub const VAL_STRING: u8 = 5u8
+pub const VAL_DATA: u8 = 6u8
+pub const VAL_LIST: u8 = 7u8
+pub const VAL_PAIR: u8 = 8u8
+pub const VAL_LAM: u8 = 9u8
+pub const VAL_DELAY: u8 = 10u8
+pub const VAL_CONSTR: u8 = 11u8
+pub const VAL_BUILTIN0: u8 = 12u8
+pub const VAL_BUILTIN_PARTIAL: u8 = 13u8
+
+/// Inclusive bounds for inline 60-bit signed integers: [-2^59, 2^59 - 1].
+pub const SMALL_INT_MIN: i64 = -576_460_752_303_423_488i64
+pub const SMALL_INT_MAX: i64 = 576_460_752_303_423_487i64
+
+/// Maximum env_id / slice length that fits in the 28-bit upper payload field.
+pub const MAX_U28: u32 = 0x0FFF_FFFFu32
+
+@inline
+pub fn Val.tag(v: Val) -> u8 {
+    (v.bits & VAL_TAG_MASK).to_u8()
+}
+
+@inline
+pub fn Val.unit() -> Val {
+    Val { bits: VAL_UNIT.to_u64() }
+}
+
+@inline
+pub fn Val.from_bool(b: bool) -> Val {
+    if b {
+        Val { bits: 0x10u64 | VAL_BOOL.to_u64() }
+    } else {
+        Val { bits: VAL_BOOL.to_u64() }
+    }
+}
+
+@inline
+pub fn Val.as_bool(v: Val) -> bool {
+    (v.bits >> 4u64) != 0u64
+}
+
+@inline
+pub fn Val.fits_small_int(n: i64) -> bool {
+    n >= SMALL_INT_MIN && n <= SMALL_INT_MAX
+}
+
+@inline
+@overflow(wrap)
+pub fn Val.from_small_int(n: i64) -> Val {
+    Val { bits: (n.to_u64() << 4u64) | VAL_SMALL_INT.to_u64() }
+}
+
+@inline
+@overflow(wrap)
+pub fn Val.as_small_int(v: Val) -> i64 {
+    v.bits.to_i64() >> 4i64
+}
+
+@inline
+pub fn Val.from_big_int(idx: u32) -> Val {
+    Val { bits: (idx.to_u64() << 4u64) | VAL_BIG_INT.to_u64() }
+}
+
+@inline
+pub fn Val.from_bytestring(off: u32, len: u32) -> Val {
+    Val { bits: (len.to_u64() << 36u64) | (off.to_u64() << 4u64) | VAL_BYTESTRING.to_u64() }
+}
+
+@inline
+pub fn Val.from_string(off: u32, len: u32) -> Val {
+    Val { bits: (len.to_u64() << 36u64) | (off.to_u64() << 4u64) | VAL_STRING.to_u64() }
+}
+
+@inline
+pub fn Val.from_data(idx: u32) -> Val {
+    Val { bits: (idx.to_u64() << 4u64) | VAL_DATA.to_u64() }
+}
+
+@inline
+pub fn Val.from_list(idx: u32) -> Val {
+    Val { bits: (idx.to_u64() << 4u64) | VAL_LIST.to_u64() }
+}
+
+@inline
+pub fn Val.from_pair(idx: u32) -> Val {
+    Val { bits: (idx.to_u64() << 4u64) | VAL_PAIR.to_u64() }
+}
+
+@inline
+pub fn Val.from_lam(body_pc: u32, env_id: u32) -> Val {
+    Val { bits: (env_id.to_u64() << 36u64) | (body_pc.to_u64() << 4u64) | VAL_LAM.to_u64() }
+}
+
+@inline
+pub fn Val.from_delay(body_pc: u32, env_id: u32) -> Val {
+    Val { bits: (env_id.to_u64() << 36u64) | (body_pc.to_u64() << 4u64) | VAL_DELAY.to_u64() }
+}
+
+@inline
+pub fn Val.from_constr(idx: u32) -> Val {
+    Val { bits: (idx.to_u64() << 4u64) | VAL_CONSTR.to_u64() }
+}
+
+@inline
+pub fn Val.from_builtin0(fun: u8, forces_rem: u8, args_rem: u8) -> Val {
+    let bits = (args_rem.to_u64() << 20u64)
+        | (forces_rem.to_u64() << 12u64)
+        | (fun.to_u64() << 4u64)
+        | VAL_BUILTIN0.to_u64()
+    Val { bits }
+}
+
+@inline
+pub fn Val.from_builtin_partial(idx: u32) -> Val {
+    Val { bits: (idx.to_u64() << 4u64) | VAL_BUILTIN_PARTIAL.to_u64() }
+}
+
+/// Extract the 32-bit handle/offset/pc in bits 4..36.
+@inline
+pub fn Val.handle(v: Val) -> u32 {
+    ((v.bits >> 4u64) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Extract the 28-bit upper field (slice length or env_id) in bits 36..64.
+@inline
+pub fn Val.hi28(v: Val) -> u32 {
+    (v.bits >> 36u64).to_u32()
+}
+
+@inline
+pub fn Val.builtin0_fun(v: Val) -> u8 {
+    ((v.bits >> 4u64) & 0xFFu64).to_u8()
+}
+
+@inline
+pub fn Val.builtin0_forces(v: Val) -> u8 {
+    ((v.bits >> 12u64) & 0xFFu64).to_u8()
+}
+
+@inline
+pub fn Val.builtin0_args(v: Val) -> u8 {
+    ((v.bits >> 20u64) & 0xFFu64).to_u8()
+}
+
+@inline
+pub fn Val.is_int(v: Val) -> bool {
+    let t = v.tag()
+    t == VAL_SMALL_INT || t == VAL_BIG_INT
+}
+
+test "val packed 64-bit roundtrips" {
+    assert Val.unit().tag() == VAL_UNIT
+    assert Val.from_bool(true).as_bool() == true
+    assert Val.from_bool(false).as_bool() == false
+    assert Val.from_small_int(0).as_small_int() == 0
+    assert Val.from_small_int(1).as_small_int() == 1
+    assert Val.from_small_int(-1).as_small_int() == -1
+    assert Val.from_small_int(SMALL_INT_MAX).as_small_int() == SMALL_INT_MAX
+    assert Val.from_small_int(SMALL_INT_MIN).as_small_int() == SMALL_INT_MIN
+    assert Val.from_small_int(-42_000_000_000).as_small_int() == -42_000_000_000
+
+    let lam = Val.from_lam(123456, 7890)
+    assert lam.tag() == VAL_LAM
+    assert lam.handle() == 123456
+    assert lam.hi28() == 7890
+
+    let bs = Val.from_bytestring(1000, 64)
+    assert bs.tag() == VAL_BYTESTRING
+    assert bs.handle() == 1000
+    assert bs.hi28() == 64
+
+    let bi = Val.from_builtin0(BI_CHOOSE_LIST, 2, 3)
+    assert bi.tag() == VAL_BUILTIN0
+    assert bi.builtin0_fun() == BI_CHOOSE_LIST
+    assert bi.builtin0_forces() == 2
+    assert bi.builtin0_args() == 3
+}

@@ -1,0 +1,6 @@
+/// Data-oriented Untyped Plutus Core (UPLC) virtual machine in Blood.
+Package {
+    name: "uplc"
+    version: "0.1.0"
+    src: "src"
+}

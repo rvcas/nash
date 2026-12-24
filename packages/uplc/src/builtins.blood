@@ -1,0 +1,722 @@
+namespace uplc
+
+/// Errors raised during UPLC virtual machine evaluation.
+@derive(Copy, Eq, Show)
+pub enum EvalError {
+    ErrorTerm,
+    OutOfBudget,
+    UnboundVariable(u32),
+    NonFunctionalApplication,
+    ForceOnNonDelay,
+    CaseOnNonConstr,
+    CaseBranchOutOfBounds(u64),
+    BuiltinTypeMismatch(u8),
+    BuiltinArityError(u8),
+    DivisionByZero,
+    ByteStringIndexOutOfBounds,
+    InvalidByteValue,
+    InvalidUtf8,
+    EmptyList,
+    InvalidDataVariant,
+    InvalidSignatureLength,
+    InvalidConstrTag,
+    UnsupportedBuiltin(u8),
+}
+
+@inline
+priv fn expect_int(v: Val, fun: u8) fails { EvalError } {
+    if !v.is_int() {
+        fail .BuiltinTypeMismatch(fun)
+    }
+}
+
+@inline
+priv fn expect_tag(v: Val, tag: u8, fun: u8) fails { EvalError } {
+    if v.tag() != tag {
+        fail .BuiltinTypeMismatch(fun)
+    }
+}
+
+/// Compare two integer `Val`s (`-1`, `0`, `+1`) with inline 60-bit fast path.
+@inline
+priv fn cmp_int_vals(arena: VmArena, a: Val, b: Val) -> i32 {
+    if a.tag() == VAL_SMALL_INT && b.tag() == VAL_SMALL_INT {
+        let x = a.as_small_int()
+        let y = b.as_small_int()
+        if x < y { return -1i32 }
+        if x > y { return 1i32 }
+        return 0i32
+    }
+    let ba = arena.val_to_bigint(a)
+    let bb = arena.val_to_bigint(b)
+    if ba < bb { -1i32 } else if ba > bb { 1i32 } else { 0i32 }
+}
+
+/// Lexicographical compare of two byte slices (`-1`, `0`, `+1`).
+@inline
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+/// Truncated division (`quot`, `rem`) and floored division (`div`, `mod`) for `BigInt`.
+priv fn bigint_div_mod(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    floored: bool,
+) -> (std.bigint.BigInt, std.bigint.BigInt) fails { EvalError } {
+    if b.is_zero() {
+        fail .DivisionByZero
+    }
+    let (q, r) = a.div_rem(b) catch {
+        std.DivByZero => fail .DivisionByZero
+    }
+    if floored && !r.is_zero() && (r.is_neg() != b.is_neg()) {
+        (q.sub(std.bigint.BigInt.one()), r.add(b))
+    } else {
+        (q, r)
+    }
+}
+
+/// Evaluate a fully saturated Batch 1 or Batch 2 built-in function (tags 0..=51).
+/// Charges exact ExBudget before executing the operation.
+pub fn eval_builtin(
+    mut arena: VmArena,
+    fun: u8,
+    plutus_ver: PlutusVersion,
+    a0: Val,
+    a1: Val,
+    a2: Val,
+    a3: Val,
+    a4: Val,
+    a5: Val,
+    mut cpu_rem: i64,
+    mut mem_rem: i64,
+) -> Val needs { Crypto } fails { EvalError } {
+    // Validate argument types needed for costing before computing ex_mem sizes.
+    match fun {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {
+            expect_int(a0, fun)?
+            expect_int(a1, fun)?
+        }
+        10 | 15 | 16 | 17 => {
+            expect_tag(a0, VAL_BYTESTRING, fun)?
+            expect_tag(a1, VAL_BYTESTRING, fun)?
+        }
+        11 => {
+            expect_int(a0, fun)?
+            expect_tag(a1, VAL_BYTESTRING, fun)?
+        }
+        12 => {
+            expect_int(a0, fun)?
+            expect_int(a1, fun)?
+            expect_tag(a2, VAL_BYTESTRING, fun)?
+        }
+        13 | 18 | 19 | 20 | 25 => {
+            expect_tag(a0, VAL_BYTESTRING, fun)?
+        }
+        14 => {
+            expect_tag(a0, VAL_BYTESTRING, fun)?
+            expect_int(a1, fun)?
+        }
+        21 => {
+            expect_tag(a0, VAL_BYTESTRING, fun)?
+            expect_tag(a1, VAL_BYTESTRING, fun)?
+            expect_tag(a2, VAL_BYTESTRING, fun)?
+        }
+        22 | 23 => {
+            expect_tag(a0, VAL_STRING, fun)?
+            expect_tag(a1, VAL_STRING, fun)?
+        }
+        24 => {
+            expect_tag(a0, VAL_STRING, fun)?
+        }
+        26 => {
+            expect_tag(a0, VAL_BOOL, fun)?
+        }
+        27 => {
+            expect_tag(a0, VAL_UNIT, fun)?
+        }
+        28 => {
+            expect_tag(a0, VAL_STRING, fun)?
+        }
+        29 | 30 => {
+            expect_tag(a0, VAL_PAIR, fun)?
+        }
+        31 | 33 | 34 | 35 => {
+            expect_tag(a0, VAL_LIST, fun)?
+        }
+        32 => {
+            expect_tag(a1, VAL_LIST, fun)?
+        }
+        36 | 42 | 43 | 44 | 45 | 46 | 51 => {
+            expect_tag(a0, VAL_DATA, fun)?
+        }
+        37 => {
+            expect_int(a0, fun)?
+            expect_tag(a1, VAL_LIST, fun)?
+        }
+        38 | 39 => {
+            expect_tag(a0, VAL_LIST, fun)?
+        }
+        40 => {
+            expect_int(a0, fun)?
+        }
+        41 => {
+            expect_tag(a0, VAL_BYTESTRING, fun)?
+        }
+        47 | 48 => {
+            expect_tag(a0, VAL_DATA, fun)?
+            expect_tag(a1, VAL_DATA, fun)?
+        }
+        49 | 50 => {
+            expect_tag(a0, VAL_UNIT, fun)?
+        }
+        _ => fail .UnsupportedBuiltin(fun)
+    }
+
+    // Charge builtin ExBudget
+    let cost = builtin_cost(arena, fun, a0, a1, a2)
+    cpu_rem -= cost.cpu
+    mem_rem -= cost.mem
+    if cpu_rem < 0i64 || mem_rem < 0i64 {
+        fail .OutOfBudget
+    }
+
+    match fun {
+        // 0: addInteger
+        0 => {
+            if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
+                // |a0|, |a1| <= 2^59, so a0 + a1 never overflows i64!
+                return arena.intern_i64(a0.as_small_int() + a1.as_small_int())
+            }
+            let r = arena.val_to_bigint(a0).add(arena.val_to_bigint(a1))
+            arena.intern_bigint(move r)
+        }
+        // 1: subtractInteger
+        1 => {
+            if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
+                return arena.intern_i64(a0.as_small_int() - a1.as_small_int())
+            }
+            let r = arena.val_to_bigint(a0).sub(arena.val_to_bigint(a1))
+            arena.intern_bigint(move r)
+        }
+        // 2: multiplyInteger
+        2 => {
+            if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
+                let x = a0.as_small_int()
+                let y = a1.as_small_int()
+                // Fast path: |x|, |y| <= 2^29 guarantees x * y fits in 58 bits (< SmallInt max)!
+                if x >= -536_870_911i64 && x <= 536_870_911i64 && y >= -536_870_911i64 && y <= 536_870_911i64 {
+                    return Val.from_small_int(x * y)
+                }
+            }
+            let r = arena.val_to_bigint(a0).mul(arena.val_to_bigint(a1))
+            arena.intern_bigint(move r)
+        }
+        // 3: divideInteger (floored toward -inf)
+        3 => {
+            if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
+                let x = a0.as_small_int()
+                let y = a1.as_small_int()
+                if y == 0i64 { fail .DivisionByZero }
+                let q = x / y
+                let r = x % y
+                if r != 0i64 && ((r < 0i64) != (y < 0i64)) {
+                    return arena.intern_i64(q - 1i64)
+                }
+                return arena.intern_i64(q)
+            }
+            let (q, _) = bigint_div_mod(arena.val_to_bigint(a0), arena.val_to_bigint(a1), true)?
+            arena.intern_bigint(move q)
+        }
+        // 4: quotientInteger (truncated toward 0)
+        4 => {
+            if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
+                let x = a0.as_small_int()
+                let y = a1.as_small_int()
+                if y == 0i64 { fail .DivisionByZero }
+                return arena.intern_i64(x / y)
+            }
+            let (q, _) = bigint_div_mod(arena.val_to_bigint(a0), arena.val_to_bigint(a1), false)?
+            arena.intern_bigint(move q)
+        }
+        // 5: remainderInteger (truncated toward 0)
+        5 => {
+            if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
+                let x = a0.as_small_int()
+                let y = a1.as_small_int()
+                if y == 0i64 { fail .DivisionByZero }
+                return arena.intern_i64(x % y)
+            }
+            let (_, r) = bigint_div_mod(arena.val_to_bigint(a0), arena.val_to_bigint(a1), false)?
+            arena.intern_bigint(move r)
+        }
+        // 6: modInteger (floored toward -inf)
+        6 => {
+            if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
+                let x = a0.as_small_int()
+                let y = a1.as_small_int()
+                if y == 0i64 { fail .DivisionByZero }
+                let r = x % y
+                if r != 0i64 && ((r < 0i64) != (y < 0i64)) {
+                    return arena.intern_i64(r + y)
+                }
+                return arena.intern_i64(r)
+            }
+            let (_, r) = bigint_div_mod(arena.val_to_bigint(a0), arena.val_to_bigint(a1), true)?
+            arena.intern_bigint(move r)
+        }
+        // 7: equalsInteger
+        7 => Val.from_bool(cmp_int_vals(arena, a0, a1) == 0i32)
+        // 8: lessThanInteger
+        8 => Val.from_bool(cmp_int_vals(arena, a0, a1) < 0i32)
+        // 9: lessThanEqualsInteger
+        9 => Val.from_bool(cmp_int_vals(arena, a0, a1) <= 0i32)
+
+        // 10: appendByteString
+        10 => {
+            let off0 = a0.handle().to_u64()
+            let len0 = a0.hi28().to_u64()
+            let off1 = a1.handle().to_u64()
+            let len1 = a1.hi28().to_u64()
+            if len0 == 0u64 { return a1 }
+            if len1 == 0u64 { return a0 }
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(len0 + len1)
+            for i in 0..len0 {
+                let b = arena.byte_slab[off0 + i]
+                arena.byte_slab.push(b)
+            }
+            for i in 0..len1 {
+                let b = arena.byte_slab[off1 + i]
+                arena.byte_slab.push(b)
+            }
+            Val.from_bytestring(new_off, (len0 + len1).to_u32())
+        }
+        // 11: consByteString
+        11 => {
+            let byte_val: u8 = match plutus_ver {
+                .V3 => {
+                    if a0.tag() != VAL_SMALL_INT {
+                        fail .InvalidByteValue
+                    }
+                    let n = a0.as_small_int()
+                    if n < 0i64 || n > 255i64 {
+                        fail .InvalidByteValue
+                    }
+                    n.to_u8()
+                }
+                _ => {
+                    // Plutus V1/V2: mod(c, 256)
+                    if a0.tag() == VAL_SMALL_INT {
+                        (a0.as_small_int().to_u64() & 0xFFu64).to_u8()
+                    } else {
+                        let bi = arena.val_to_bigint(a0)
+                        let (_, r) = bigint_div_mod(bi, std.bigint.BigInt.from_u64(256u64), true)?
+                        r.to_u64_wrapping().to_u8()
+                    }
+                }
+            }
+            let off1 = a1.handle().to_u64()
+            let len1 = a1.hi28().to_u64()
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(len1 + 1u64)
+            arena.byte_slab.push(byte_val)
+            for i in 0..len1 {
+                let b = arena.byte_slab[off1 + i]
+                arena.byte_slab.push(b)
+            }
+            Val.from_bytestring(new_off, (len1 + 1u64).to_u32())
+        }
+        // 12: sliceByteString(start, len, bs) — O(1) ZERO-COPY into immutable byte_slab!
+        12 => {
+            let bs_off = a2.handle()
+            let bs_len = a2.hi28().to_i64()
+            let s: i64 = if a0.tag() == VAL_SMALL_INT {
+                a0.as_small_int()
+            } else {
+                let bi = arena.bigints[a0.handle().to_u64()]
+                if bi.is_neg() { SMALL_INT_MIN } else { bs_len }
+            }
+            let k: i64 = if a1.tag() == VAL_SMALL_INT {
+                a1.as_small_int()
+            } else {
+                let bi = arena.bigints[a1.handle().to_u64()]
+                if bi.is_neg() { 0i64 } else { bs_len }
+            }
+            if k <= 0i64 || s >= bs_len {
+                return Val.from_bytestring(bs_off, 0u32)
+            }
+            // Spec 4.3.1.2: 0-indexed slice is [max(0, s) .. min(bs_len, s + k)]
+            let lo = if s < 0i64 { 0i64 } else { s }
+            // Compute s + k safely using saturating logic if needed
+            let end_raw = if a0.tag() == VAL_SMALL_INT && a1.tag() == VAL_SMALL_INT {
+                s + k
+            } else {
+                let sum = arena.val_to_bigint(a0).add(arena.val_to_bigint(a1))
+                let checked: Option<i64> = try sum.to_i64_checked()
+                match checked {
+                    .Some(v) => v
+                    .None => if sum.is_neg() { 0i64 } else { bs_len }
+                }
+            }
+            let hi = if end_raw > bs_len { bs_len } else { end_raw }
+            if lo >= hi {
+                return Val.from_bytestring(bs_off, 0u32)
+            }
+            Val.from_bytestring(bs_off + lo.to_u32(), (hi - lo).to_u32())
+        }
+        // 13: lengthOfByteString
+        13 => Val.from_small_int(a0.hi28().to_i64())
+        // 14: indexByteString
+        14 => {
+            if a1.tag() != VAL_SMALL_INT {
+                fail .ByteStringIndexOutOfBounds
+            }
+            let idx = a1.as_small_int()
+            let bs_len = a0.hi28().to_i64()
+            if idx < 0i64 || idx >= bs_len {
+                fail .ByteStringIndexOutOfBounds
+            }
+            let b = arena.byte_slab[a0.handle().to_u64() + idx.to_u64()]
+            Val.from_small_int(b.to_i64())
+        }
+        // 15: equalsByteString
+        15 => {
+            let l0 = a0.hi28()
+            let l1 = a1.hi28()
+            if l0 != l1 { return Val.from_bool(false) }
+            Val.from_bool(cmp_bytes(arena.bytes_of(a0), arena.bytes_of(a1)) == 0i32)
+        }
+        // 16: lessThanByteString
+        16 => Val.from_bool(cmp_bytes(arena.bytes_of(a0), arena.bytes_of(a1)) < 0i32)
+        // 17: lessThanEqualsByteString
+        17 => Val.from_bool(cmp_bytes(arena.bytes_of(a0), arena.bytes_of(a1)) <= 0i32)
+
+        // 18: sha2_256
+        18 => {
+            let digest = Crypto.sha2_256(arena.bytes_of(a0))
+            arena.intern_bytes(digest)
+        }
+        // 19: sha3_256
+        19 => {
+            let digest = Crypto.sha3_256(arena.bytes_of(a0))
+            arena.intern_bytes(digest)
+        }
+        // 20: blake2b_256
+        20 => {
+            let digest = Crypto.blake2b_256(arena.bytes_of(a0))
+            arena.intern_bytes(digest)
+        }
+        // 21: verifyEd25519Signature(pk, msg, sig)
+        21 => {
+            let pk_slice = arena.bytes_of(a0)
+            let sig_slice = arena.bytes_of(a2)
+            if pk_slice.len() != 32u64 || sig_slice.len() != 64u64 {
+                fail .InvalidSignatureLength
+            }
+            let pk: [u8; 32] = [0u8; 32]
+            for i in 0..32 {
+                pk[i] = pk_slice[i]
+            }
+            let ok = Crypto.verify_ed25519(pk, arena.bytes_of(a1), sig_slice)
+            Val.from_bool(ok)
+        }
+
+        // 22: appendString
+        22 => {
+            let off0 = a0.handle().to_u64()
+            let len0 = a0.hi28().to_u64()
+            let off1 = a1.handle().to_u64()
+            let len1 = a1.hi28().to_u64()
+            if len0 == 0u64 { return a1 }
+            if len1 == 0u64 { return a0 }
+            let new_off = arena.str_slab.len().to_u32()
+            arena.str_slab.reserve(len0 + len1)
+            for i in 0..len0 {
+                let b = arena.str_slab[off0 + i]
+                arena.str_slab.push(b)
+            }
+            for i in 0..len1 {
+                let b = arena.str_slab[off1 + i]
+                arena.str_slab.push(b)
+            }
+            Val.from_string(new_off, (len0 + len1).to_u32())
+        }
+        // 23: equalsString
+        23 => {
+            if a0.hi28() != a1.hi28() { return Val.from_bool(false) }
+            Val.from_bool(cmp_bytes(arena.str_bytes_of(a0), arena.str_bytes_of(a1)) == 0i32)
+        }
+        // 24: encodeUtf8
+        24 => {
+            let off = a0.handle().to_u64()
+            let len = a0.hi28().to_u64()
+            let new_off = arena.byte_slab.len().to_u32()
+            arena.byte_slab.reserve(len)
+            for i in 0..len {
+                let b = arena.str_slab[off + i]
+                arena.byte_slab.push(b)
+            }
+            Val.from_bytestring(new_off, len.to_u32())
+        }
+        // 25: decodeUtf8
+        25 => {
+            let bs = arena.bytes_of(a0)
+            let valid = try std.bytes.validate_utf8(bs)
+            if valid.is_err() {
+                fail .InvalidUtf8
+            }
+            let off = a0.handle().to_u64()
+            let len = a0.hi28().to_u64()
+            let new_off = arena.str_slab.len().to_u32()
+            arena.str_slab.reserve(len)
+            for i in 0..len {
+                let b = arena.byte_slab[off + i]
+                arena.str_slab.push(b)
+            }
+            Val.from_string(new_off, len.to_u32())
+        }
+
+        // 26: ifThenElse
+        26 => if a0.as_bool() { a1 } else { a2 }
+        // 27: chooseUnit
+        27 => a1
+        // 28: trace
+        28 => {
+            arena.logs.push(arena.str_of(a0))
+            a1
+        }
+        // 29: fstPair
+        29 => arena.pair_vals.view_of().fst[a0.handle().to_u64()]
+        // 30: sndPair
+        30 => arena.pair_vals.view_of().snd[a0.handle().to_u64()]
+        // 31: chooseList(xs, empty_br, non_empty_br)
+        31 => {
+            let head = arena.list_vals.view_of().head[a0.handle().to_u64()]
+            if head == NONE_IDX { a1 } else { a2 }
+        }
+        // 32: mkCons(item, list)
+        32 => {
+            let list_id = a1.handle()
+            let elem_ty = arena.list_vals.view_of().elem_ty[list_id.to_u64()]
+            let .Some(item_ty) = arena.intern_val_type(a0) else {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            if item_ty != elem_ty {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            arena.mk_cons_list(elem_ty, a0, list_id)
+        }
+        // 33: headList
+        33 => {
+            let head = arena.list_vals.view_of().head[a0.handle().to_u64()]
+            if head == NONE_IDX {
+                fail .EmptyList
+            }
+            arena.list_cells.view_of().val[head.to_u64()]
+        }
+        // 34: tailList
+        34 => {
+            let lv = arena.list_vals.view_of()
+            let lid = a0.handle().to_u64()
+            let head = lv.head[lid]
+            if head == NONE_IDX {
+                fail .EmptyList
+            }
+            let elem_ty = lv.elem_ty[lid]
+            let new_len = lv.len[lid] - 1u32
+            let next_cell = arena.list_cells.view_of().next[head.to_u64()]
+            let new_id = arena.list_vals.len().to_u32()
+            arena.list_vals.push(ListVal { elem_ty, head: next_cell, len: new_len })
+            Val.from_list(new_id)
+        }
+        // 35: nullList
+        35 => {
+            let head = arena.list_vals.view_of().head[a0.handle().to_u64()]
+            Val.from_bool(head == NONE_IDX)
+        }
+        // 36: chooseData(d, constr_br, map_br, list_br, i_br, b_br)
+        36 => {
+            let dtag = arena.data_nodes.view_of().tag[a0.handle().to_u64()]
+            match dtag {
+                0 => a1 // Constr
+                1 => a2 // Map
+                2 => a3 // List
+                3 | 4 => a4 // I
+                5 => a5 // B
+                _ => fail .InvalidDataVariant
+            }
+        }
+        // 37: constrData(tag, list_of_data)
+        37 => {
+            let ctag: u64 = if a0.tag() == VAL_SMALL_INT {
+                let n = a0.as_small_int()
+                if n < 0i64 { fail .InvalidConstrTag }
+                n.to_u64()
+            } else {
+                let u: Option<u64> = try arena.bigints[a0.handle().to_u64()].to_u64_checked()
+                let .Some(v) = u else { fail .InvalidConstrTag }
+                v
+            }
+            let lid = a1.handle().to_u64()
+            let elem_ty = arena.list_vals.view_of().elem_ty[lid]
+            if elem_ty != TY_DATA {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let len = arena.list_vals.view_of().len[lid].to_u64()
+            let fields = Vec.with_capacity<u32>(len)
+            let cell = arena.list_vals.view_of().head[lid]
+            while cell != NONE_IDX {
+                let v = arena.list_cells.view_of().val[cell.to_u64()]
+                fields.push(v.handle())
+                cell = arena.list_cells.view_of().next[cell.to_u64()]
+            }
+            Val.from_data(arena.mk_data_constr(ctag, fields.view_of()))
+        }
+        // 38: mapData(list_of_pair_data_data)
+        38 => {
+            let lid = a0.handle().to_u64()
+            let elem_ty = arena.list_vals.view_of().elem_ty[lid]
+            if elem_ty != TY_PAIR_DATA_DATA {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let len = arena.list_vals.view_of().len[lid].to_u64()
+            let kvs = Vec.with_capacity<u32>(len * 2u64)
+            let cell = arena.list_vals.view_of().head[lid]
+            while cell != NONE_IDX {
+                let pv_val = arena.list_cells.view_of().val[cell.to_u64()]
+                let pidx = pv_val.handle().to_u64()
+                let k = arena.pair_vals.view_of().fst[pidx]
+                let v = arena.pair_vals.view_of().snd[pidx]
+                kvs.push(k.handle())
+                kvs.push(v.handle())
+                cell = arena.list_cells.view_of().next[cell.to_u64()]
+            }
+            Val.from_data(arena.mk_data_map(kvs.view_of()))
+        }
+        // 39: listData(list_of_data)
+        39 => {
+            let lid = a0.handle().to_u64()
+            let elem_ty = arena.list_vals.view_of().elem_ty[lid]
+            if elem_ty != TY_DATA {
+                fail .BuiltinTypeMismatch(fun)
+            }
+            let len = arena.list_vals.view_of().len[lid].to_u64()
+            let items = Vec.with_capacity<u32>(len)
+            let cell = arena.list_vals.view_of().head[lid]
+            while cell != NONE_IDX {
+                let v = arena.list_cells.view_of().val[cell.to_u64()]
+                items.push(v.handle())
+                cell = arena.list_cells.view_of().next[cell.to_u64()]
+            }
+            Val.from_data(arena.mk_data_list(items.view_of()))
+        }
+        // 40: iData(int)
+        40 => {
+            if a0.tag() == VAL_SMALL_INT {
+                Val.from_data(arena.mk_data_i64(a0.as_small_int()))
+            } else {
+                let bi = arena.bigints[a0.handle().to_u64()].clone()
+                Val.from_data(arena.mk_data_bigint(move bi))
+            }
+        }
+        // 41: bData(bs) — O(1) ZERO-COPY span!
+        41 => Val.from_data(arena.mk_data_bytes_span(a0.handle(), a0.hi28()))
+        // 42: unConstrData(data) -> pair(integer, list(data))
+        42 => {
+            let did = a0.handle().to_u64()
+            let dv = arena.data_nodes.view_of()
+            if dv.tag[did] != DATA_CONSTR {
+                fail .InvalidDataVariant
+            }
+            let ctag = dv.payload[did]
+            let off = dv.off[did].to_u64()
+            let len = dv.len[did].to_u64()
+            let vals = Vec.with_capacity<Val>(len)
+            for i in 0..len {
+                vals.push(Val.from_data(arena.data_children[off + i]))
+            }
+            let tag_val = if ctag <= SMALL_INT_MAX.to_u64() {
+                Val.from_small_int(ctag.to_i64())
+            } else {
+                arena.intern_bigint(std.bigint.BigInt.from_u64(ctag))
+            }
+            let list_val = arena.mk_list_from_vals(TY_DATA, vals.view_of())
+            arena.mk_pair(TY_INTEGER, TY_LIST_DATA, tag_val, list_val)
+        }
+        // 43: unMapData(data) -> list(pair(data, data))
+        43 => {
+            let did = a0.handle().to_u64()
+            let dv = arena.data_nodes.view_of()
+            if dv.tag[did] != DATA_MAP {
+                fail .InvalidDataVariant
+            }
+            let off = dv.off[did].to_u64()
+            let len = dv.len[did].to_u64()
+            let pair_count = len / 2u64
+            let pairs = Vec.with_capacity<Val>(pair_count)
+            for i in 0..pair_count {
+                let k = Val.from_data(arena.data_children[off + i * 2u64])
+                let v = Val.from_data(arena.data_children[off + i * 2u64 + 1u64])
+                pairs.push(arena.mk_pair(TY_DATA, TY_DATA, k, v))
+            }
+            arena.mk_list_from_vals(TY_PAIR_DATA_DATA, pairs.view_of())
+        }
+        // 44: unListData(data) -> list(data)
+        44 => {
+            let did = a0.handle().to_u64()
+            let dv = arena.data_nodes.view_of()
+            if dv.tag[did] != DATA_LIST {
+                fail .InvalidDataVariant
+            }
+            let off = dv.off[did].to_u64()
+            let len = dv.len[did].to_u64()
+            let vals = Vec.with_capacity<Val>(len)
+            for i in 0..len {
+                vals.push(Val.from_data(arena.data_children[off + i]))
+            }
+            arena.mk_list_from_vals(TY_DATA, vals.view_of())
+        }
+        // 45: unIData(data) -> integer
+        45 => {
+            let did = a0.handle().to_u64()
+            let dv = arena.data_nodes.view_of()
+            if dv.tag[did] == DATA_SMALL_INT {
+                arena.intern_i64(dv.payload[did].to_i64())
+            } else if dv.tag[did] == DATA_BIG_INT {
+                Val.from_big_int(dv.off[did])
+            } else {
+                fail .InvalidDataVariant
+            }
+        }
+        // 46: unBData(data) -> bytestring (O(1) ZERO-COPY span!)
+        46 => {
+            let did = a0.handle().to_u64()
+            let dv = arena.data_nodes.view_of()
+            if dv.tag[did] != DATA_BYTES {
+                fail .InvalidDataVariant
+            }
+            Val.from_bytestring(dv.off[did], dv.len[did])
+        }
+        // 47: equalsData
+        47 => Val.from_bool(arena.data_equals(a0.handle(), a1.handle()))
+        // 48: mkPairData
+        48 => arena.mk_pair(TY_DATA, TY_DATA, a0, a1)
+        // 49: mkNilData
+        49 => arena.mk_nil_list(TY_DATA)
+        // 50: mkNilPairData
+        50 => arena.mk_nil_list(TY_PAIR_DATA_DATA)
+        // 51: serialiseData
+        51 => {
+            let bytes = cbor_encode_data(arena, a0.handle())
+            arena.intern_bytes(bytes.view_of())
+        }
+        _ => fail .UnsupportedBuiltin(fun)
+    }
+}

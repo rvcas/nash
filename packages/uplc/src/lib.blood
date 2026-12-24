@@ -1,0 +1,15 @@
+/// Nash UPLC — Data-Oriented Untyped Plutus Core virtual machine in Blood.
+///
+/// Architecture highlights:
+/// - **Packed 64-bit `Val`**: 4-bit tag + 60-bit inline payload (signed 60-bit SmallInt,
+///   zero-allocation `Lam`/`Delay` closures, direct `(offset, len)` byte/str slab slices,
+///   zero-allocation `Builtin0` partial state, and dense `u32` SoA handles).
+/// - **Linearized 8-byte bytecode IR (`ProgramIR`)**: straight-line left-spine fallthrough
+///   with exact-CEK, ExBudget-identical superinstructions (`OP_FORCE_BUILTIN`, `OP_FORCE_VAR`,
+///   `OP_APPLY_VAR/CONST/LAM/DELAY`).
+/// - **Contiguous SoA Arenas (`VmArena`)**: `@derive(Copy, std.SoA)` pools for Myers
+///   random-access De Bruijn environments, CEK frames, Plutus `Data`, lists, pairs,
+///   SOP constructors, and partial builtin applications, with O(1) warm `reset_to` reuse.
+/// - **Pluggable `uplc.Crypto` service**: pure Blood `PureCrypto` default (zero C FFI,
+///   native + WASM portable), swappable via Blood's `provide` effect layers.
+namespace uplc

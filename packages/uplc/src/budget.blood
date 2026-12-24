@@ -1,0 +1,307 @@
+namespace uplc
+
+/// Plutus execution budget in abstract CPU and Memory units.
+@derive(Copy, Eq, Show)
+pub struct ExBudget {
+    pub cpu: i64,
+    pub mem: i64,
+}
+
+pub fn ExBudget.default_tx() -> ExBudget {
+    ExBudget { cpu: 10_000_000_000i64, mem: 14_000_000i64 }
+}
+
+pub fn ExBudget.unlimited() -> ExBudget {
+    ExBudget { cpu: 9_000_000_000_000_000_000i64, mem: 9_000_000_000_000_000_000i64 }
+}
+
+/// CEK machine step costs (exact Plutus V3 / V2 / V1 Cardano mainnet parameters).
+@derive(Eq, Show)
+pub struct MachineCosts {
+    pub startup: ExBudget,
+    pub var_cost: ExBudget,
+    pub const_cost: ExBudget,
+    pub lam_cost: ExBudget,
+    pub delay_cost: ExBudget,
+    pub force_cost: ExBudget,
+    pub apply_cost: ExBudget,
+    pub builtin_cost: ExBudget,
+    pub constr_cost: ExBudget,
+    pub case_cost: ExBudget,
+}
+
+/// Plutus V3 (Conway/Chang/Plomin) default machine step costs.
+pub fn MachineCosts.v3_default() -> MachineCosts {
+    let step = ExBudget { cpu: 16_000i64, mem: 100i64 }
+    MachineCosts {
+        startup: ExBudget { cpu: 100i64, mem: 100i64 },
+        var_cost: step,
+        const_cost: step,
+        lam_cost: step,
+        delay_cost: step,
+        force_cost: step,
+        apply_cost: step,
+        builtin_cost: step,
+        constr_cost: step,
+        case_cost: step,
+    }
+}
+
+/// Plutus V1/V2 (Alonzo/Vasil) default machine step costs.
+pub fn MachineCosts.v1_v2_default() -> MachineCosts {
+    let step = ExBudget { cpu: 23_000i64, mem: 100i64 }
+    MachineCosts {
+        startup: ExBudget { cpu: 100i64, mem: 100i64 },
+        var_cost: step,
+        const_cost: step,
+        lam_cost: step,
+        delay_cost: step,
+        force_cost: step,
+        apply_cost: step,
+        builtin_cost: step,
+        constr_cost: step,
+        case_cost: step,
+    }
+}
+
+/// Costing size of an integer value in 64-bit words (Plutus ExMemory for Integer: max(1, ceil(bit_len / 64))).
+@inline
+pub fn int_ex_mem(arena: VmArena, v: Val) -> i64 {
+    if v.tag() == VAL_SMALL_INT {
+        // Any 60-bit signed int fits in 1 64-bit word!
+        1i64
+    } else {
+        let bits = arena.bigints[v.handle().to_u64()].bit_len()
+        if bits == 0u64 {
+            1i64
+        } else {
+            ((bits + 63u64) / 64u64).to_i64()
+        }
+    }
+}
+
+/// Costing size of a ByteString in 8-byte words (Plutus ExMemory: max(1, ceil(len / 8)) for len>0 else 1).
+@inline
+pub fn bs_ex_mem(v: Val) -> i64 {
+    let len = v.hi28().to_u64()
+    if len == 0u64 {
+        1i64
+    } else {
+        ((len - 1u64) / 8u64 + 1u64).to_i64()
+    }
+}
+
+/// Costing size of a UTF-8 String (character count, min 1).
+@inline
+pub fn str_ex_mem(arena: VmArena, v: Val) -> i64 {
+    let bytes = arena.str_bytes_of(v)
+    let chars = 0i64
+    for i in 0..bytes.len() {
+        // Count UTF-8 leading bytes (not 10xxxxxx continuation bytes)
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            chars += 1i64
+        }
+    }
+    chars
+}
+
+/// Costing size of a Plutus `Data` tree (iterative sum of node memory, matching `memoryUsage` in plutus-core).
+pub fn data_ex_mem(arena: VmArena, root: u32) -> i64 {
+    let dv = arena.data_nodes.view_of()
+    let cv = arena.data_children.view_of()
+    let stack = Vec.with_capacity<u32>(32)
+    stack.push(root)
+    let total = 0i64
+    while !stack.is_empty() {
+        let id = stack.pop() catch { NotFound => break }
+        let idx = id.to_u64()
+        total += 4i64 // Plutus Data node base overhead = 4 words
+        match dv.tag[idx] {
+            0 | 1 | 2 => {
+                let off = dv.off[idx].to_u64()
+                let len = dv.len[idx].to_u64()
+                for i in 0..len {
+                    stack.push(cv[off + i])
+                }
+            }
+            3 => {
+                total += 1i64
+            }
+            4 => {
+                let bits = arena.bigints[dv.off[idx].to_u64()].bit_len()
+                let words = if bits == 0u64 { 1i64 } else { ((bits + 63u64) / 64u64).to_i64() }
+                total += words
+            }
+            5 => {
+                let len = dv.len[idx].to_u64()
+                let words = if len == 0u64 { 1i64 } else { ((len - 1u64) / 8u64 + 1u64).to_i64() }
+                total += words
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+@inline
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn linear(intercept: i64, slope: i64, x: i64) -> i64 {
+    intercept + slope * x
+}
+
+/// Compute Plutus V3 ExBudget cost for Batch 1 & Batch 2 built-in functions (tags 0..=51).
+pub fn builtin_cost(
+    arena: VmArena,
+    fun: u8,
+    a0: Val,
+    a1: Val,
+    a2: Val,
+) -> ExBudget {
+    match fun {
+        // addInteger / subtractInteger: max_size
+        0 | 1 => {
+            let s = max_i64(int_ex_mem(arena, a0), int_ex_mem(arena, a1))
+            ExBudget { cpu: linear(100_788, 420, s), mem: linear(1, 1, s) }
+        }
+        // multiplyInteger: multiplied_sizes / added_sizes
+        2 => {
+            let x = int_ex_mem(arena, a0)
+            let y = int_ex_mem(arena, a1)
+            ExBudget { cpu: linear(90_434, 519, x + y), mem: x + y }
+        }
+        // divideInteger / quotientInteger / remainderInteger / modInteger
+        3 | 4 | 5 | 6 => {
+            let x = int_ex_mem(arena, a0)
+            let y = int_ex_mem(arena, a1)
+            let cpu = if x >= y {
+                85_848 + 123_203 * x - 1_716 * y + 239 * x * y
+            } else {
+                85_848
+            }
+            let mem = if fun == 5 || fun == 6 { y } else { max_i64(1, x - y) }
+            ExBudget { cpu: max_i64(85_848, cpu), mem }
+        }
+        // equalsInteger / lessThanInteger / lessThanEqualsInteger: min_size
+        7 | 8 | 9 => {
+            let s = min_i64(int_ex_mem(arena, a0), int_ex_mem(arena, a1))
+            ExBudget { cpu: linear(51_775, 558, s), mem: 1 }
+        }
+        // appendByteString: added_sizes
+        10 => {
+            let s = bs_ex_mem(a0) + bs_ex_mem(a1)
+            ExBudget { cpu: linear(1_000, 571, s), mem: linear(0, 1, s) }
+        }
+        // consByteString: linear_in_y
+        11 => {
+            let y = bs_ex_mem(a1)
+            ExBudget { cpu: linear(72_850, 511, y), mem: linear(1, 1, y) }
+        }
+        // sliceByteString: linear_in_z (len)
+        12 => {
+            let z = bs_ex_mem(a2)
+            ExBudget { cpu: linear(20_467, 1, z), mem: linear(4, 0, z) }
+        }
+        // lengthOfByteString
+        13 => ExBudget { cpu: 22_100, mem: 10 }
+        // indexByteString
+        14 => ExBudget { cpu: 13_169, mem: 4 }
+        // equalsByteString: linear_on_diagonal
+        15 => {
+            let x = bs_ex_mem(a0)
+            let y = bs_ex_mem(a1)
+            let cpu = if x == y { linear(24_548, 294, x) } else { 24_548 }
+            ExBudget { cpu, mem: 1 }
+        }
+        // lessThanByteString / lessThanEqualsByteString
+        16 | 17 => {
+            let s = min_i64(bs_ex_mem(a0), bs_ex_mem(a1))
+            ExBudget { cpu: linear(28_999, 74, s), mem: 1 }
+        }
+        // sha2_256
+        18 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(270_652, 22_588, x), mem: 4 }
+        }
+        // sha3_256
+        19 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(1_457_325, 64_566, x), mem: 4 }
+        }
+        // blake2b_256
+        20 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(201_305, 8_356, x), mem: 4 }
+        }
+        // verifyEd25519Signature
+        21 => {
+            let msg = bs_ex_mem(a1)
+            ExBudget { cpu: linear(5_338_411, 14_333, msg), mem: 10 }
+        }
+        // appendString
+        22 => {
+            let s = str_ex_mem(arena, a0) + str_ex_mem(arena, a1)
+            ExBudget { cpu: linear(1_000, 59_957, s), mem: linear(4, 1, s) }
+        }
+        // equalsString
+        23 => {
+            let x = str_ex_mem(arena, a0)
+            let y = str_ex_mem(arena, a1)
+            let cpu = if x == y { linear(39_184, 1_000, x) } else { 39_184 }
+            ExBudget { cpu, mem: 1 }
+        }
+        // encodeUtf8
+        24 => {
+            let x = str_ex_mem(arena, a0)
+            ExBudget { cpu: linear(1_000, 42_921, x), mem: linear(4, 2, x) }
+        }
+        // decodeUtf8
+        25 => {
+            let x = bs_ex_mem(a0)
+            ExBudget { cpu: linear(91_189, 769, x), mem: linear(4, 2, x) }
+        }
+        // ifThenElse / chooseUnit / trace / fstPair / sndPair / chooseList / mkCons / headList / tailList / nullList / chooseData
+        26 => ExBudget { cpu: 76_049, mem: 1 }
+        27 => ExBudget { cpu: 61_462, mem: 4 }
+        28 => ExBudget { cpu: 59_498, mem: 32 }
+        29 | 30 => ExBudget { cpu: 141_992, mem: 32 }
+        31 => ExBudget { cpu: 132_994, mem: 32 }
+        32 => ExBudget { cpu: 72_362, mem: 32 }
+        33 => ExBudget { cpu: 43_249, mem: 32 }
+        34 => ExBudget { cpu: 41_182, mem: 32 }
+        35 => ExBudget { cpu: 60_091, mem: 32 }
+        36 => ExBudget { cpu: 195_378, mem: 32 }
+        // Data constructors & destructors (37..50)
+        37 => ExBudget { cpu: 22_151, mem: 32 }
+        38 => ExBudget { cpu: 68_246, mem: 32 }
+        39 => ExBudget { cpu: 33_852, mem: 32 }
+        40 => ExBudget { cpu: 15_299, mem: 32 }
+        41 => ExBudget { cpu: 15_994, mem: 32 }
+        42 => ExBudget { cpu: 24_588, mem: 32 }
+        43 => ExBudget { cpu: 24_588, mem: 32 }
+        44 => ExBudget { cpu: 25_933, mem: 32 }
+        45 => ExBudget { cpu: 20_744, mem: 32 }
+        46 => ExBudget { cpu: 20_142, mem: 32 }
+        // equalsData: min_size of Data trees
+        47 => {
+            let s = min_i64(data_ex_mem(arena, a0.handle()), data_ex_mem(arena, a1.handle()))
+            ExBudget { cpu: linear(898_148, 27_279, s), mem: 1 }
+        }
+        48 => ExBudget { cpu: 11_546, mem: 32 }
+        49 | 50 => ExBudget { cpu: 15_000, mem: 32 }
+        // serialiseData
+        51 => {
+            let s = data_ex_mem(arena, a0.handle())
+            ExBudget { cpu: linear(955_506, 213_312, s), mem: linear(0, 2, s) }
+        }
+        _ => ExBudget { cpu: 100_000, mem: 32 }
+    }
+}

@@ -1,0 +1,63 @@
+namespace uplc
+
+/// Pluggable cryptographic primitives service for UPLC builtins.
+/// Defaults to pure-Blood `PureCrypto` (zero C FFI, native + WASM portable),
+/// while allowing native FFI layers (e.g., libsecp256k1 / blst) to be swapped in via `provide`.
+pub service Crypto {
+    fn sha2_256(data: [u8]) -> [u8; 32]
+    fn sha3_256(data: [u8]) -> [u8; 32]
+    fn blake2b_256(data: [u8]) -> [u8; 32]
+    fn verify_ed25519(pk: [u8; 32], msg: [u8], sig: [u8]) -> bool
+}
+
+/// Pure Blood implementation of `uplc.Crypto` backed by `std.crypto` (zero FFI).
+pub layer PureCrypto: Crypto {
+    fn sha2_256(data: [u8]) -> [u8; 32] {
+        std.crypto.sha256(data)
+    }
+
+    fn sha3_256(data: [u8]) -> [u8; 32] {
+        std.crypto.sha3_256(data)
+    }
+
+    fn blake2b_256(data: [u8]) -> [u8; 32] {
+        let out: [u8; 32] = [0u8; 32]
+        std.crypto.blake2b_into(data, mut out) catch {
+            std.crypto.Blake2bError.InvalidOutputLength => return [0u8; 32]
+            std.crypto.Blake2bError.InvalidKeyLength => return [0u8; 32]
+        }
+        out
+    }
+
+    fn verify_ed25519(pk: [u8; 32], msg: [u8], sig: [u8]) -> bool {
+        if sig.len() != 64u64 {
+            return false
+        }
+        std.crypto.ed25519_verify_bytes(pk, msg, sig) is .Valid
+    }
+}
+
+test "pure crypto service sha256 sha3 blake2b ed25519" {
+    provide { PureCrypto } {
+        let empty: [u8] = []
+        let s2 = Crypto.sha2_256(empty)
+        // SHA-256("") = e3b0c442...
+        assert s2[0] == 0xE3u8 && s2[1] == 0xB0u8 && s2[2] == 0xC4u8 && s2[3] == 0x42u8
+
+        let s3 = Crypto.sha3_256(empty)
+        // SHA3-256("") = a7ffc6f8...
+        assert s3[0] == 0xA7u8 && s3[1] == 0xFFu8 && s3[2] == 0xC6u8 && s3[3] == 0xF8u8
+
+        let b2 = Crypto.blake2b_256(empty)
+        // BLAKE2b-256("") = 0e5751c0...
+        assert b2[0] == 0x0Eu8 && b2[1] == 0x57u8 && b2[2] == 0x51u8 && b2[3] == 0xC0u8
+
+        let seed: [u8; 32] = [7u8; 32]
+        let pk = std.crypto.ed25519_public(seed)
+        let msg: [u8] = "nash-uplc"
+        let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+        assert Crypto.verify_ed25519(pk, msg, sig)
+        let bad_msg: [u8] = "wrong"
+        assert !Crypto.verify_ed25519(pk, bad_msg, sig)
+    }
+}

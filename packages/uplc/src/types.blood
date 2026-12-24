@@ -1,0 +1,338 @@
+namespace uplc
+
+/// Sentinel index for absent / empty SoA handles.
+pub const NONE_IDX: u32 = 0xFFFF_FFFFu32
+
+/// Pre-interned canonical TypeIds (O(1) type equality via u32 comparison).
+pub const TY_INTEGER: u32 = 0u32
+pub const TY_BYTESTRING: u32 = 1u32
+pub const TY_STRING: u32 = 2u32
+pub const TY_UNIT: u32 = 3u32
+pub const TY_BOOL: u32 = 4u32
+pub const TY_DATA: u32 = 5u32
+pub const TY_LIST_DATA: u32 = 6u32
+pub const TY_PAIR_DATA_DATA: u32 = 7u32
+pub const TY_LIST_PAIR_DATA_DATA: u32 = 8u32
+pub const TY_PAIR_INTEGER_LIST_DATA: u32 = 9u32
+pub const TY_LIST_INTEGER: u32 = 10u32
+pub const TY_LIST_BYTESTRING: u32 = 11u32
+pub const TY_LIST_STRING: u32 = 12u32
+pub const TY_LIST_UNIT: u32 = 13u32
+pub const TY_LIST_BOOL: u32 = 14u32
+
+/// TypeNode kind discriminants (stored densely in SoA `kind: Vec<u8>`).
+pub const TY_KIND_INTEGER: u8 = 0u8
+pub const TY_KIND_BYTESTRING: u8 = 1u8
+pub const TY_KIND_STRING: u8 = 2u8
+pub const TY_KIND_UNIT: u8 = 3u8
+pub const TY_KIND_BOOL: u8 = 4u8
+pub const TY_KIND_DATA: u8 = 5u8
+pub const TY_KIND_LIST: u8 = 6u8
+pub const TY_KIND_PAIR: u8 = 7u8
+
+/// Flat SoA node for interned Plutus built-in types.
+@derive(Copy, std.SoA)
+pub struct TypeNode {
+    pub kind: u8,
+    pub pad0: u8,
+    pub pad1: u16,
+    pub a: u32,
+    pub b: u32,
+}
+
+/// Hash-consed interning pool of Plutus built-in types.
+/// Guarantees every structurally identical type shares the exact same `u32` TypeId.
+pub struct TypePool {
+    pub nodes: TypeNode.SoA,
+}
+
+pub fn TypePool.new() -> TypePool {
+    let nodes = TypeNode.SoA.with_capacity(32)
+    // 0..5: primitive types
+    nodes.push(TypeNode { kind: TY_KIND_INTEGER, pad0: 0, pad1: 0, a: 0, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_BYTESTRING, pad0: 0, pad1: 0, a: 0, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_STRING, pad0: 0, pad1: 0, a: 0, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_UNIT, pad0: 0, pad1: 0, a: 0, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_BOOL, pad0: 0, pad1: 0, a: 0, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_DATA, pad0: 0, pad1: 0, a: 0, b: 0 })
+    // 6: list(data)
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_DATA, b: 0 })
+    // 7: pair(data, data)
+    nodes.push(TypeNode { kind: TY_KIND_PAIR, pad0: 0, pad1: 0, a: TY_DATA, b: TY_DATA })
+    // 8: list(pair(data, data))
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_PAIR_DATA_DATA, b: 0 })
+    // 9: pair(integer, list(data))
+    nodes.push(TypeNode { kind: TY_KIND_PAIR, pad0: 0, pad1: 0, a: TY_INTEGER, b: TY_LIST_DATA })
+    // 10..14: common primitive lists
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_INTEGER, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_BYTESTRING, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_STRING, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_UNIT, b: 0 })
+    nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: TY_BOOL, b: 0 })
+    TypePool { nodes }
+}
+
+pub fn TypePool.intern_list(mut p: TypePool, elem: u32) -> u32 {
+    let v = p.nodes.view_of()
+    let n = p.nodes.len()
+    for i in 6..n {
+        if v.kind[i] == TY_KIND_LIST && v.a[i] == elem {
+            return i.to_u32()
+        }
+    }
+    let id = n.to_u32()
+    p.nodes.push(TypeNode { kind: TY_KIND_LIST, pad0: 0, pad1: 0, a: elem, b: 0 })
+    id
+}
+
+pub fn TypePool.intern_pair(mut p: TypePool, fst: u32, snd: u32) -> u32 {
+    let v = p.nodes.view_of()
+    let n = p.nodes.len()
+    for i in 6..n {
+        if v.kind[i] == TY_KIND_PAIR && v.a[i] == fst && v.b[i] == snd {
+            return i.to_u32()
+        }
+    }
+    let id = n.to_u32()
+    p.nodes.push(TypeNode { kind: TY_KIND_PAIR, pad0: 0, pad1: 0, a: fst, b: snd })
+    id
+}
+
+pub fn TypePool.kind_of(p: TypePool, ty: u32) -> u8 {
+    p.nodes.view_of().kind[ty.to_u64()]
+}
+
+pub fn TypePool.elem_of(p: TypePool, ty: u32) -> u32 {
+    p.nodes.view_of().a[ty.to_u64()]
+}
+
+pub fn TypePool.pair_fst(p: TypePool, ty: u32) -> u32 {
+    p.nodes.view_of().a[ty.to_u64()]
+}
+
+pub fn TypePool.pair_snd(p: TypePool, ty: u32) -> u32 {
+    p.nodes.view_of().b[ty.to_u64()]
+}
+
+/// Plutus Core semantic version (e.g., 1.0.0 or 1.1.0).
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+pub fn Version.v1_0_0() -> Version {
+    Version { major: 1, minor: 0, patch: 0 }
+}
+
+pub fn Version.v1_1_0() -> Version {
+    Version { major: 1, minor: 1, patch: 0 }
+}
+
+pub fn Version.supports_sop(v: Version) -> bool {
+    v.major > 1 || (v.major == 1 && v.minor >= 1)
+}
+
+/// Plutus ledger language version (controls default cost model & feature gates).
+@derive(Copy, Eq, Show)
+pub enum PlutusVersion {
+    V1,
+    V2,
+    V3,
+}
+
+/// Batch 1 & Batch 2 built-in function tags (Appendix C.3.5, tags 0..=51).
+pub const BI_ADD_INTEGER: u8 = 0u8
+pub const BI_SUBTRACT_INTEGER: u8 = 1u8
+pub const BI_MULTIPLY_INTEGER: u8 = 2u8
+pub const BI_DIVIDE_INTEGER: u8 = 3u8
+pub const BI_QUOTIENT_INTEGER: u8 = 4u8
+pub const BI_REMAINDER_INTEGER: u8 = 5u8
+pub const BI_MOD_INTEGER: u8 = 6u8
+pub const BI_EQUALS_INTEGER: u8 = 7u8
+pub const BI_LESS_THAN_INTEGER: u8 = 8u8
+pub const BI_LESS_THAN_EQUALS_INTEGER: u8 = 9u8
+pub const BI_APPEND_BYTESTRING: u8 = 10u8
+pub const BI_CONS_BYTESTRING: u8 = 11u8
+pub const BI_SLICE_BYTESTRING: u8 = 12u8
+pub const BI_LENGTH_OF_BYTESTRING: u8 = 13u8
+pub const BI_INDEX_BYTESTRING: u8 = 14u8
+pub const BI_EQUALS_BYTESTRING: u8 = 15u8
+pub const BI_LESS_THAN_BYTESTRING: u8 = 16u8
+pub const BI_LESS_THAN_EQUALS_BYTESTRING: u8 = 17u8
+pub const BI_SHA2_256: u8 = 18u8
+pub const BI_SHA3_256: u8 = 19u8
+pub const BI_BLAKE2B_256: u8 = 20u8
+pub const BI_VERIFY_ED25519_SIGNATURE: u8 = 21u8
+pub const BI_APPEND_STRING: u8 = 22u8
+pub const BI_EQUALS_STRING: u8 = 23u8
+pub const BI_ENCODE_UTF8: u8 = 24u8
+pub const BI_DECODE_UTF8: u8 = 25u8
+pub const BI_IF_THEN_ELSE: u8 = 26u8
+pub const BI_CHOOSE_UNIT: u8 = 27u8
+pub const BI_TRACE: u8 = 28u8
+pub const BI_FST_PAIR: u8 = 29u8
+pub const BI_SND_PAIR: u8 = 30u8
+pub const BI_CHOOSE_LIST: u8 = 31u8
+pub const BI_MK_CONS: u8 = 32u8
+pub const BI_HEAD_LIST: u8 = 33u8
+pub const BI_TAIL_LIST: u8 = 34u8
+pub const BI_NULL_LIST: u8 = 35u8
+pub const BI_CHOOSE_DATA: u8 = 36u8
+pub const BI_CONSTR_DATA: u8 = 37u8
+pub const BI_MAP_DATA: u8 = 38u8
+pub const BI_LIST_DATA: u8 = 39u8
+pub const BI_I_DATA: u8 = 40u8
+pub const BI_B_DATA: u8 = 41u8
+pub const BI_UN_CONSTR_DATA: u8 = 42u8
+pub const BI_UN_MAP_DATA: u8 = 43u8
+pub const BI_UN_LIST_DATA: u8 = 44u8
+pub const BI_UN_I_DATA: u8 = 45u8
+pub const BI_UN_B_DATA: u8 = 46u8
+pub const BI_EQUALS_DATA: u8 = 47u8
+pub const BI_MK_PAIR_DATA: u8 = 48u8
+pub const BI_MK_NIL_DATA: u8 = 49u8
+pub const BI_MK_NIL_PAIR_DATA: u8 = 50u8
+pub const BI_SERIALISE_DATA: u8 = 51u8
+
+pub const MAX_BUILTIN_TAG: u8 = 51u8
+
+/// Number of polymorphic type forces required before arguments for builtin `tag`.
+@inline
+pub fn builtin_forces(tag: u8) -> u8 {
+    match tag {
+        26 | 27 | 28 | 32 | 33 | 34 | 35 | 36 => 1u8
+        29 | 30 | 31 => 2u8
+        _ => 0u8
+    }
+}
+
+/// Number of term arguments required for builtin `tag`.
+@inline
+pub fn builtin_arity(tag: u8) -> u8 {
+    match tag {
+        13 | 18 | 19 | 20 | 24 | 25 | 29 | 30 | 33 | 34 | 35 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 49 | 50 | 51 => 1u8
+        12 | 21 | 26 | 31 => 3u8
+        36 => 6u8
+        _ => 2u8
+    }
+}
+
+/// Canonical textual name of builtin `tag`.
+pub fn builtin_name(tag: u8) -> str {
+    match tag {
+        0 => "addInteger"
+        1 => "subtractInteger"
+        2 => "multiplyInteger"
+        3 => "divideInteger"
+        4 => "quotientInteger"
+        5 => "remainderInteger"
+        6 => "modInteger"
+        7 => "equalsInteger"
+        8 => "lessThanInteger"
+        9 => "lessThanEqualsInteger"
+        10 => "appendByteString"
+        11 => "consByteString"
+        12 => "sliceByteString"
+        13 => "lengthOfByteString"
+        14 => "indexByteString"
+        15 => "equalsByteString"
+        16 => "lessThanByteString"
+        17 => "lessThanEqualsByteString"
+        18 => "sha2_256"
+        19 => "sha3_256"
+        20 => "blake2b_256"
+        21 => "verifyEd25519Signature"
+        22 => "appendString"
+        23 => "equalsString"
+        24 => "encodeUtf8"
+        25 => "decodeUtf8"
+        26 => "ifThenElse"
+        27 => "chooseUnit"
+        28 => "trace"
+        29 => "fstPair"
+        30 => "sndPair"
+        31 => "chooseList"
+        32 => "mkCons"
+        33 => "headList"
+        34 => "tailList"
+        35 => "nullList"
+        36 => "chooseData"
+        37 => "constrData"
+        38 => "mapData"
+        39 => "listData"
+        40 => "iData"
+        41 => "bData"
+        42 => "unConstrData"
+        43 => "unMapData"
+        44 => "unListData"
+        45 => "unIData"
+        46 => "unBData"
+        47 => "equalsData"
+        48 => "mkPairData"
+        49 => "mkNilData"
+        50 => "mkNilPairData"
+        51 => "serialiseData"
+        _ => "unknownBuiltin"
+    }
+}
+
+/// Parse a canonical textual builtin name into its 7-bit Flat tag.
+pub fn builtin_from_name(name: str) -> Option<u8> {
+    match name {
+        "addInteger" => .Some(0u8)
+        "subtractInteger" => .Some(1u8)
+        "multiplyInteger" => .Some(2u8)
+        "divideInteger" => .Some(3u8)
+        "quotientInteger" => .Some(4u8)
+        "remainderInteger" => .Some(5u8)
+        "modInteger" => .Some(6u8)
+        "equalsInteger" => .Some(7u8)
+        "lessThanInteger" => .Some(8u8)
+        "lessThanEqualsInteger" => .Some(9u8)
+        "appendByteString" => .Some(10u8)
+        "consByteString" => .Some(11u8)
+        "sliceByteString" => .Some(12u8)
+        "lengthOfByteString" => .Some(13u8)
+        "indexByteString" => .Some(14u8)
+        "equalsByteString" => .Some(15u8)
+        "lessThanByteString" => .Some(16u8)
+        "lessThanEqualsByteString" => .Some(17u8)
+        "sha2_256" => .Some(18u8)
+        "sha3_256" => .Some(19u8)
+        "blake2b_256" => .Some(20u8)
+        "verifyEd25519Signature" => .Some(21u8)
+        "appendString" => .Some(22u8)
+        "equalsString" => .Some(23u8)
+        "encodeUtf8" => .Some(24u8)
+        "decodeUtf8" => .Some(25u8)
+        "ifThenElse" => .Some(26u8)
+        "chooseUnit" => .Some(27u8)
+        "trace" => .Some(28u8)
+        "fstPair" => .Some(29u8)
+        "sndPair" => .Some(30u8)
+        "chooseList" => .Some(31u8)
+        "mkCons" => .Some(32u8)
+        "headList" => .Some(33u8)
+        "tailList" => .Some(34u8)
+        "nullList" => .Some(35u8)
+        "chooseData" => .Some(36u8)
+        "constrData" => .Some(37u8)
+        "mapData" => .Some(38u8)
+        "listData" => .Some(39u8)
+        "iData" => .Some(40u8)
+        "bData" => .Some(41u8)
+        "unConstrData" => .Some(42u8)
+        "unMapData" => .Some(43u8)
+        "unListData" => .Some(44u8)
+        "unIData" => .Some(45u8)
+        "unBData" => .Some(46u8)
+        "equalsData" => .Some(47u8)
+        "mkPairData" => .Some(48u8)
+        "mkNilData" => .Some(49u8)
+        "mkNilPairData" => .Some(50u8)
+        "serialiseData" => .Some(51u8)
+        _ => .None
+    }
+}
