@@ -951,9 +951,10 @@ test "expModInteger CIP-0109 bounds and check ordering" {
 
     provide { PureCrypto } {
         let a = VmArena.new()
-        // modulus == 2^8191 - 1 succeeds; 2^8191 fails InvalidModulus
+        // modulus == 2^8191 - 1 succeeds; 2^8191 fails InvalidModulus before 0^neg
         assert eval_expmod_direct(mut a, cm, zero, one, max_i) == .Ok(0i64)
         assert eval_expmod_direct(mut a, cm, two, one, pow_8191) == .Err(.InvalidModulus)
+        assert eval_expmod_direct(mut a, cm, zero, below_min, pow_8191) == .Err(.InvalidModulus)
 
         // modulus == 1 returns 0 even when base and exp are out of bounds
         assert eval_expmod_direct(mut a, cm, pow_8191, below_min, one) == .Ok(0i64)
@@ -961,14 +962,16 @@ test "expModInteger CIP-0109 bounds and check ordering" {
         // base == 0 && exp < 0 fails ExpModNotInvertible before oob check
         assert eval_expmod_direct(mut a, cm, zero, below_min, five) == .Err(.ExpModNotInvertible)
 
-        // base boundary: -2^8191 allowed, -2^8191 - 1 and 2^8191 rejected
+        // base boundary: -2^8191 and 2^8191 - 1 allowed; -2^8191 - 1 and 2^8191 rejected
         assert eval_expmod_direct(mut a, cm, min_i, one, five) == .Ok(2i64)
+        assert eval_expmod_direct(mut a, cm, max_i, one, five) == .Ok(2i64)
         assert eval_expmod_direct(mut a, cm, below_min, one, five) == .Err(.InvalidModulus)
         assert eval_expmod_direct(mut a, cm, pow_8191, one, five) == .Err(.InvalidModulus)
 
-        // exp boundary: -2^8191 allowed, -2^8191 - 1 and 2^8191 rejected
-        // 2^4 == 1 (mod 5) and 4 | 2^8191, so 2^(-2^8191) == 1 (mod 5)
+        // exp boundary: -2^8191 and 2^8191 - 1 allowed; -2^8191 - 1 and 2^8191 rejected
+        // 2^4 == 1 (mod 5) and 4 | 2^8191, so 2^(-2^8191) == 1 (mod 5) and 2^(2^8191 - 1) == 2^3 == 3 (mod 5)
         assert eval_expmod_direct(mut a, cm, two, min_i, five) == .Ok(1i64)
+        assert eval_expmod_direct(mut a, cm, two, max_i, five) == .Ok(3i64)
         assert eval_expmod_direct(mut a, cm, two, below_min, five) == .Err(.InvalidModulus)
         assert eval_expmod_direct(mut a, cm, two, pow_8191, five) == .Err(.InvalidModulus)
     }
@@ -976,6 +979,7 @@ test "expModInteger CIP-0109 bounds and check ordering" {
 
 test "flush_budget_uniform saturates huge step costs" {
     let huge = 4_611_686_018_427_387_904i64 // 2^62; 3 * huge wraps signed i64 if unchecked
+    let i64_max = 9_223_372_036_854_775_807i64
     let step = ExBudget { cpu: huge, mem: 0i64 }
     let costs = MachineCosts {
         startup: ExBudget { cpu: 0i64, mem: 0i64 },
@@ -989,12 +993,52 @@ test "flush_budget_uniform saturates huge step costs" {
         constr_cost: step,
         case_cost: step,
     }
+    let mem_step = ExBudget { cpu: 0i64, mem: i64_max }
+    let mem_costs = MachineCosts {
+        startup: ExBudget { cpu: 0i64, mem: 0i64 },
+        var_cost: mem_step,
+        const_cost: mem_step,
+        lam_cost: mem_step,
+        delay_cost: mem_step,
+        force_cost: mem_step,
+        apply_cost: mem_step,
+        builtin_cost: mem_step,
+        constr_cost: mem_step,
+        case_cost: mem_step,
+    }
     provide { PureCrypto } {
         let arena = VmArena.new()
         let ast = parse_program("(program 1.1.0 [(lam x x) (con integer 7)])", mut arena)?
         let ir = compile_ir(ast, true)
         let res = try run_ir(ir, mut arena, ExBudget { cpu: 1_000_000i64, mem: 1_000_000i64 }, costs, .V3)
         assert res == .Err(.OutOfBudget)
+
+        // Also fails when budget is i64::MAX (naive saturating_sub cancels i64::MAX - i64::MAX to 0).
+        let ir2 = compile_ir(ast, true)
+        let res2 = try run_ir(ir2, mut arena, ExBudget { cpu: i64_max, mem: 1_000_000i64 }, costs, .V3)
+        assert res2 == .Err(.OutOfBudget)
+
+        let ir3 = compile_ir(ast, true)
+        let res3 = try run_ir(ir3, mut arena, ExBudget { cpu: 1_000_000i64, mem: i64_max }, mem_costs, .V3)
+        assert res3 == .Err(.OutOfBudget)
+
+        // Exact fit at cpu_rem == i64::MAX with step_cpu == 0 still succeeds.
+        let zero_step = ExBudget { cpu: 0i64, mem: 0i64 }
+        let zero_costs = MachineCosts {
+            startup: zero_step,
+            var_cost: zero_step,
+            const_cost: zero_step,
+            lam_cost: zero_step,
+            delay_cost: zero_step,
+            force_cost: zero_step,
+            apply_cost: zero_step,
+            builtin_cost: zero_step,
+            constr_cost: zero_step,
+            case_cost: zero_step,
+        }
+        let ir4 = compile_ir(ast, true)
+        let res4 = try run_ir(ir4, mut arena, ExBudget { cpu: i64_max, mem: i64_max }, zero_costs, .V3)
+        assert res4.is_ok()
     }
 }
 
@@ -1007,6 +1051,10 @@ test "EnvSlot supports more than 65535 nested De Bruijn bindings" {
     }
     assert arena.env_lookup(env, 1u32) == .Some(Val.from_small_int(65_539i64))
     assert arena.env_lookup(env, 2u32) == .Some(Val.from_small_int(65_538i64))
+    assert arena.env_lookup(env, 32_768u32) == .Some(Val.from_small_int(32_772i64))
+    assert arena.env_lookup(env, 65_535u32) == .Some(Val.from_small_int(5i64))
+    assert arena.env_lookup(env, 65_536u32) == .Some(Val.from_small_int(4i64))
+    assert arena.env_lookup(env, 65_537u32) == .Some(Val.from_small_int(3i64))
     assert arena.env_lookup(env, 65_540u32) == .Some(Val.from_small_int(0i64))
     assert arena.env_lookup(env, 65_541u32) == .None
 }
