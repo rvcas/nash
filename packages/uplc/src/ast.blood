@@ -12,7 +12,15 @@ pub const TERM_BUILTIN: u8 = 7u8
 pub const TERM_CONSTR: u8 = 8u8
 pub const TERM_CASE: u8 = 9u8
 
-/// Flat SoA UPLC AST node (zero Box/recursive allocations).
+/// Out-of-line metadata for `TERM_CONSTR` so every `TermNode` stays 12 bytes.
+@derive(Copy)
+pub struct AstConstrMeta {
+    pub tag: u64,
+    pub off: u32,
+    pub len: u32,
+}
+
+/// Compact 12-byte flat UPLC AST node (zero Box/recursive allocations, 2x denser in L1/L2).
 /// - `TERM_VAR`: `a` = 1-based De Bruijn index
 /// - `TERM_DELAY`: `a` = body TermId
 /// - `TERM_LAM`: `a` = body TermId
@@ -20,92 +28,104 @@ pub const TERM_CASE: u8 = 9u8
 /// - `TERM_CONST`: `a` = index into `ProgramAst.consts`
 /// - `TERM_FORCE`: `a` = inner TermId
 /// - `TERM_ERROR`: unused
-/// - `TERM_BUILTIN`: `a` = builtin tag (`0..=51`)
-/// - `TERM_CONSTR`: `extra` = constructor tag (`u64`), `a` = fields_off in `children`, `b` = fields_len
-/// - `TERM_CASE`: `a` = scrutinee TermId, `b` = branches_off in `children`, `extra` = branches_len
-@derive(Copy, std.SoA)
+/// - `TERM_BUILTIN`: `a` = builtin tag (`0..=105`)
+/// - `TERM_CONSTR`: `a` = index into `ProgramAst.constr_metas`
+/// - `TERM_CASE`: `a` = scrutinee TermId, `b` = branches_off in `children`, `aux16` = branches_len
+@derive(Copy)
 pub struct TermNode {
     pub tag: u8,
     pub pad0: u8,
-    pub pad1: u16,
+    pub aux16: u16,
     pub a: u32,
     pub b: u32,
-    pub extra: u64,
 }
 
-/// A decoded/parsed UPLC program represented in flat SoA arrays.
+/// A decoded/parsed UPLC program represented in flat contiguous arrays.
 /// Constant values live inside the paired `VmArena` referenced by `consts: Vec<Val>`.
 pub struct ProgramAst {
     pub version: Version,
     pub root: u32,
-    pub terms: TermNode.SoA,
+    pub terms: Vec<TermNode>,
     pub children: Vec<u32>,
     pub consts: Vec<Val>,
+    pub constr_metas: Vec<AstConstrMeta>,
 }
 
 pub fn ProgramAst.new(version: Version) -> ProgramAst {
+    ProgramAst.with_capacity(version, 256u64)
+}
+
+pub fn ProgramAst.with_capacity(version: Version, est_terms: u64) -> ProgramAst {
     ProgramAst {
         version,
         root: NONE_IDX,
-        terms: TermNode.SoA.with_capacity(256),
-        children: Vec.with_capacity<u32>(128),
-        consts: Vec.with_capacity<Val>(64),
+        terms: Vec.with_capacity<TermNode>(est_terms),
+        children: Vec.with_capacity<u32>(32),
+        consts: Vec.with_capacity<Val>(est_terms / 8u64 + 32u64),
+        constr_metas: Vec.with_capacity<AstConstrMeta>(8),
     }
 }
 
+@inline
 pub fn ProgramAst.add_var(mut p: ProgramAst, db_index: u32) -> u32 {
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_VAR, pad0: 0, pad1: 0, a: db_index, b: 0, extra: 0 })
+    p.terms.push(TermNode { tag: TERM_VAR, pad0: 0, aux16: 0, a: db_index, b: 0 })
     id
 }
 
+@inline
 pub fn ProgramAst.add_delay(mut p: ProgramAst, body: u32) -> u32 {
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_DELAY, pad0: 0, pad1: 0, a: body, b: 0, extra: 0 })
+    p.terms.push(TermNode { tag: TERM_DELAY, pad0: 0, aux16: 0, a: body, b: 0 })
     id
 }
 
+@inline
 pub fn ProgramAst.add_lam(mut p: ProgramAst, body: u32) -> u32 {
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_LAM, pad0: 0, pad1: 0, a: body, b: 0, extra: 0 })
+    p.terms.push(TermNode { tag: TERM_LAM, pad0: 0, aux16: 0, a: body, b: 0 })
     id
 }
 
+@inline
 pub fn ProgramAst.add_apply(mut p: ProgramAst, fun: u32, arg: u32) -> u32 {
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_APPLY, pad0: 0, pad1: 0, a: fun, b: arg, extra: 0 })
+    p.terms.push(TermNode { tag: TERM_APPLY, pad0: 0, aux16: 0, a: fun, b: arg })
     id
 }
 
+@inline
 pub fn ProgramAst.add_const(mut p: ProgramAst, val: Val) -> u32 {
     let cid = p.consts.len().to_u32()
     p.consts.push(val)
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_CONST, pad0: 0, pad1: 0, a: cid, b: 0, extra: 0 })
+    p.terms.push(TermNode { tag: TERM_CONST, pad0: 0, aux16: 0, a: cid, b: 0 })
     id
 }
 
+@inline
 pub fn ProgramAst.add_force(mut p: ProgramAst, inner: u32) -> u32 {
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_FORCE, pad0: 0, pad1: 0, a: inner, b: 0, extra: 0 })
+    p.terms.push(TermNode { tag: TERM_FORCE, pad0: 0, aux16: 0, a: inner, b: 0 })
     id
 }
 
+@inline
 pub fn ProgramAst.add_error(mut p: ProgramAst) -> u32 {
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_ERROR, pad0: 0, pad1: 0, a: 0, b: 0, extra: 0 })
+    p.terms.push(TermNode { tag: TERM_ERROR, pad0: 0, aux16: 0, a: 0, b: 0 })
     id
 }
 
+@inline
 pub fn ProgramAst.add_builtin(mut p: ProgramAst, builtin_tag: u8) -> u32 {
     let id = p.terms.len().to_u32()
     p.terms.push(TermNode {
         tag: TERM_BUILTIN,
         pad0: 0,
-        pad1: 0,
+        aux16: 0,
         a: builtin_tag.to_u32(),
         b: 0,
-        extra: 0,
     })
     id
 }
@@ -116,8 +136,10 @@ pub fn ProgramAst.add_constr(mut p: ProgramAst, tag: u64, fields: [u32]) -> u32 
     for i in 0..fields.len() {
         p.children.push(fields[i])
     }
+    let mid = p.constr_metas.len().to_u32()
+    p.constr_metas.push(AstConstrMeta { tag, off, len })
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_CONSTR, pad0: 0, pad1: 0, a: off, b: len, extra: tag })
+    p.terms.push(TermNode { tag: TERM_CONSTR, pad0: 0, aux16: 0, a: mid, b: 0 })
     id
 }
 
@@ -128,7 +150,7 @@ pub fn ProgramAst.add_case(mut p: ProgramAst, scrut: u32, branches: [u32]) -> u3
         p.children.push(branches[i])
     }
     let id = p.terms.len().to_u32()
-    p.terms.push(TermNode { tag: TERM_CASE, pad0: 0, pad1: 0, a: scrut, b: off, extra: len })
+    p.terms.push(TermNode { tag: TERM_CASE, pad0: 0, aux16: len.to_u16(), a: scrut, b: off })
     id
 }
 
@@ -139,6 +161,7 @@ pub fn ProgramAst.check_closed(p: ProgramAst) -> bool {
     }
     let tv = p.terms.view_of()
     let cv = p.children.view_of()
+    let cm = p.constr_metas.view_of()
     let stack_node = Vec.with_capacity<u32>(64)
     let stack_depth = Vec.with_capacity<u32>(64)
     stack_node.push(p.root)
@@ -146,36 +169,37 @@ pub fn ProgramAst.check_closed(p: ProgramAst) -> bool {
     while !stack_node.is_empty() {
         let tid = stack_node.pop() catch { NotFound => break }
         let depth = stack_depth.pop() catch { NotFound => break }
-        let idx = tid.to_u64()
-        match tv.tag[idx] {
+        let node = tv[tid.to_u64()]
+        match node.tag {
             0 => {
                 // TERM_VAR: 1 <= db_index <= depth
-                let db = tv.a[idx]
+                let db = node.a
                 if db == 0u32 || db > depth {
                     return false
                 }
             }
             1 | 5 => {
                 // TERM_DELAY | TERM_FORCE
-                stack_node.push(tv.a[idx])
+                stack_node.push(node.a)
                 stack_depth.push(depth)
             }
             2 => {
                 // TERM_LAM
-                stack_node.push(tv.a[idx])
+                stack_node.push(node.a)
                 stack_depth.push(depth + 1u32)
             }
             3 => {
                 // TERM_APPLY
-                stack_node.push(tv.b[idx])
+                stack_node.push(node.b)
                 stack_depth.push(depth)
-                stack_node.push(tv.a[idx])
+                stack_node.push(node.a)
                 stack_depth.push(depth)
             }
             8 => {
                 // TERM_CONSTR
-                let off = tv.a[idx].to_u64()
-                let len = tv.b[idx].to_u64()
+                let meta = cm[node.a.to_u64()]
+                let off = meta.off.to_u64()
+                let len = meta.len.to_u64()
                 for i in 0..len {
                     stack_node.push(cv[off + i])
                     stack_depth.push(depth)
@@ -183,13 +207,13 @@ pub fn ProgramAst.check_closed(p: ProgramAst) -> bool {
             }
             9 => {
                 // TERM_CASE
-                let off = tv.b[idx].to_u64()
-                let len = tv.extra[idx]
+                let off = node.b.to_u64()
+                let len = node.aux16.to_u64()
                 for i in 0..len {
                     stack_node.push(cv[off + i])
                     stack_depth.push(depth)
                 }
-                stack_node.push(tv.a[idx])
+                stack_node.push(node.a)
                 stack_depth.push(depth)
             }
             _ => {}

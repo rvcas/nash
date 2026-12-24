@@ -944,7 +944,7 @@ pub fn eval_builtin(
                 _ => fail .InvalidDataVariant
             }
         }
-        // 37: constrData(tag, list_of_data)
+        // 37: constrData(tag, list_of_data) — zero temporary heap Vec!
         37 => {
             let ctag: u64 = if a0.tag() == VAL_SMALL_INT {
                 let n = a0.as_small_int()
@@ -960,53 +960,62 @@ pub fn eval_builtin(
             if elem_ty != TY_DATA {
                 fail .BuiltinTypeMismatch(fun)
             }
-            let len = arena.list_vals.view_of().len[lid].to_u64()
-            let fields = Vec.with_capacity<u32>(len)
+            let len = arena.list_vals.view_of().len[lid]
+            let off = arena.data_children.len().to_u32()
+            arena.data_children.reserve(len.to_u64())
             let cell = arena.list_vals.view_of().head[lid]
             while cell != NONE_IDX {
                 let v = arena.list_cells.view_of().val[cell.to_u64()]
-                fields.push(v.handle())
+                arena.data_children.push(v.handle())
                 cell = arena.list_cells.view_of().next[cell.to_u64()]
             }
-            Val.from_data(arena.mk_data_constr(ctag, fields.view_of()))
+            let did = arena.data_nodes.len().to_u32()
+            arena.data_nodes.push(DataNode { tag: DATA_CONSTR, pad0: 0, pad1: 0, off, len, payload: ctag })
+            Val.from_data(did)
         }
-        // 38: mapData(list_of_pair_data_data)
+        // 38: mapData(list_of_pair_data_data) — zero temporary heap Vec!
         38 => {
             let lid = a0.handle().to_u64()
             let elem_ty = arena.list_vals.view_of().elem_ty[lid]
             if elem_ty != TY_PAIR_DATA_DATA {
                 fail .BuiltinTypeMismatch(fun)
             }
-            let len = arena.list_vals.view_of().len[lid].to_u64()
-            let kvs = Vec.with_capacity<u32>(len * 2u64)
+            let len = arena.list_vals.view_of().len[lid]
+            let off = arena.data_children.len().to_u32()
+            arena.data_children.reserve(len.to_u64() * 2u64)
             let cell = arena.list_vals.view_of().head[lid]
             while cell != NONE_IDX {
                 let pv_val = arena.list_cells.view_of().val[cell.to_u64()]
                 let pidx = pv_val.handle().to_u64()
                 let k = arena.pair_vals.view_of().fst[pidx]
                 let v = arena.pair_vals.view_of().snd[pidx]
-                kvs.push(k.handle())
-                kvs.push(v.handle())
+                arena.data_children.push(k.handle())
+                arena.data_children.push(v.handle())
                 cell = arena.list_cells.view_of().next[cell.to_u64()]
             }
-            Val.from_data(arena.mk_data_map(kvs.view_of()))
+            let did = arena.data_nodes.len().to_u32()
+            arena.data_nodes.push(DataNode { tag: DATA_MAP, pad0: 0, pad1: 0, off, len: len * 2u32, payload: 0 })
+            Val.from_data(did)
         }
-        // 39: listData(list_of_data)
+        // 39: listData(list_of_data) — zero temporary heap Vec!
         39 => {
             let lid = a0.handle().to_u64()
             let elem_ty = arena.list_vals.view_of().elem_ty[lid]
             if elem_ty != TY_DATA {
                 fail .BuiltinTypeMismatch(fun)
             }
-            let len = arena.list_vals.view_of().len[lid].to_u64()
-            let items = Vec.with_capacity<u32>(len)
+            let len = arena.list_vals.view_of().len[lid]
+            let off = arena.data_children.len().to_u32()
+            arena.data_children.reserve(len.to_u64())
             let cell = arena.list_vals.view_of().head[lid]
             while cell != NONE_IDX {
                 let v = arena.list_cells.view_of().val[cell.to_u64()]
-                items.push(v.handle())
+                arena.data_children.push(v.handle())
                 cell = arena.list_cells.view_of().next[cell.to_u64()]
             }
-            Val.from_data(arena.mk_data_list(items.view_of()))
+            let did = arena.data_nodes.len().to_u32()
+            arena.data_nodes.push(DataNode { tag: DATA_LIST, pad0: 0, pad1: 0, off, len, payload: 0 })
+            Val.from_data(did)
         }
         // 40: iData(int)
         40 => {
@@ -1019,7 +1028,7 @@ pub fn eval_builtin(
         }
         // 41: bData(bs) — O(1) ZERO-COPY span!
         41 => Val.from_data(arena.mk_data_bytes_span(a0.handle(), a0.hi28()))
-        // 42: unConstrData(data) -> pair(integer, list(data))
+        // 42: unConstrData(data) -> pair(integer, list(data)) — ZERO temporary heap Vec!
         42 => {
             let did = a0.handle().to_u64()
             let dv = arena.data_nodes.view_of()
@@ -1029,19 +1038,15 @@ pub fn eval_builtin(
             let ctag = dv.payload[did]
             let off = dv.off[did].to_u64()
             let len = dv.len[did].to_u64()
-            let vals = Vec.with_capacity<Val>(len)
-            for i in 0..len {
-                vals.push(Val.from_data(arena.data_children[off + i]))
-            }
             let tag_val = if ctag <= SMALL_INT_MAX.to_u64() {
                 Val.from_small_int(ctag.to_i64())
             } else {
                 arena.intern_bigint(std.bigint.BigInt.from_u64(ctag))
             }
-            let list_val = arena.mk_list_from_vals(TY_DATA, vals.view_of())
+            let list_val = arena.mk_list_from_data_children(off, len)
             arena.mk_pair(TY_INTEGER, TY_LIST_DATA, tag_val, list_val)
         }
-        // 43: unMapData(data) -> list(pair(data, data))
+        // 43: unMapData(data) -> list(pair(data, data)) — ZERO temporary heap Vec!
         43 => {
             let did = a0.handle().to_u64()
             let dv = arena.data_nodes.view_of()
@@ -1050,16 +1055,9 @@ pub fn eval_builtin(
             }
             let off = dv.off[did].to_u64()
             let len = dv.len[did].to_u64()
-            let pair_count = len / 2u64
-            let pairs = Vec.with_capacity<Val>(pair_count)
-            for i in 0..pair_count {
-                let k = Val.from_data(arena.data_children[off + i * 2u64])
-                let v = Val.from_data(arena.data_children[off + i * 2u64 + 1u64])
-                pairs.push(arena.mk_pair(TY_DATA, TY_DATA, k, v))
-            }
-            arena.mk_list_from_vals(TY_PAIR_DATA_DATA, pairs.view_of())
+            arena.mk_pair_list_from_data_children(off, len)
         }
-        // 44: unListData(data) -> list(data)
+        // 44: unListData(data) -> list(data) — ZERO temporary heap Vec!
         44 => {
             let did = a0.handle().to_u64()
             let dv = arena.data_nodes.view_of()
@@ -1068,11 +1066,7 @@ pub fn eval_builtin(
             }
             let off = dv.off[did].to_u64()
             let len = dv.len[did].to_u64()
-            let vals = Vec.with_capacity<Val>(len)
-            for i in 0..len {
-                vals.push(Val.from_data(arena.data_children[off + i]))
-            }
-            arena.mk_list_from_vals(TY_DATA, vals.view_of())
+            arena.mk_list_from_data_children(off, len)
         }
         // 45: unIData(data) -> integer
         45 => {

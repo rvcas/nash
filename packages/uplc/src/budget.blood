@@ -105,9 +105,24 @@ pub fn str_ex_mem(arena: VmArena, v: Val) -> i64 {
     chars
 }
 
-/// Costing size of a Plutus `Data` tree (iterative sum of node memory, matching `memoryUsage` in plutus-core).
+/// Costing size of a Plutus `Data` tree (zero-alloc leaf fast path + iterative sum).
 pub fn data_ex_mem(arena: VmArena, root: u32) -> i64 {
     let dv = arena.data_nodes.view_of()
+    let ridx = root.to_u64()
+    let rtag = dv.tag[ridx]
+    if rtag == DATA_SMALL_INT {
+        return 5i64
+    }
+    if rtag == DATA_BIG_INT {
+        let bits = arena.bigints[dv.off[ridx].to_u64()].bit_len()
+        let words = if bits == 0u64 { 1i64 } else { ((bits + 63u64) / 64u64).to_i64() }
+        return 4i64 + words
+    }
+    if rtag == DATA_BYTES {
+        let len = dv.len[ridx].to_u64()
+        let words = if len == 0u64 { 1i64 } else { ((len - 1u64) / 8u64 + 1u64).to_i64() }
+        return 4i64 + words
+    }
     let cv = arena.data_children.view_of()
     let stack = Vec.with_capacity<u32>(32)
     stack.push(root)

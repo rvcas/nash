@@ -108,6 +108,7 @@ pub const FRAME_APPLY_ARG_VAR: u8 = 6u8   // payload = (env << 32) | db_idx
 pub const FRAME_APPLY_ARG_CONST: u8 = 7u8 // payload = const_idx
 pub const FRAME_APPLY_ARG_LAM: u8 = 8u8   // payload = (env << 32) | body_pc
 pub const FRAME_APPLY_ARG_DELAY: u8 = 9u8 // payload = (env << 32) | body_pc
+pub const FRAME_BIND: u8 = 10u8           // payload = (env << 32) | body_pc (from OP_APPLY_LAMBDA)
 
 /// Compact 16-byte CEK stack frame (4 frames per 64B cache line; 1 push / 1 pop).
 @derive(Copy)
@@ -302,19 +303,16 @@ pub fn VmArena.env_push(mut a: VmArena, parent_env: u32, val: Val) -> u32 {
     new_id
 }
 
-/// Look up 1-based De Bruijn index `idx` in `env_id` in O(log idx) hops (O(1) for idx == 1).
-@inline
-pub fn VmArena.env_lookup(a: VmArena, env_id: u32, idx: u32) -> Option<Val> {
-    let slot = a.envs[env_id.to_u64()]
-    let cur_depth = env_meta_depth(slot.meta)
-    if idx == 0u32 || idx > cur_depth {
-        return .None
-    }
-    if idx == 1u32 {
-        return .Some(slot.val)
-    }
+/// Cold Myers skip-list traversal for De Bruijn `idx >= 3` (kept out-of-line for L1i density).
+priv fn env_lookup_deep(
+    a: VmArena,
+    env_id: u32,
+    cur_depth: u32,
+    start_meta: u64,
+    idx: u32,
+) -> Option<Val> {
     let target_depth = cur_depth - (idx - 1u32)
-    let cur_meta = slot.meta
+    let cur_meta = start_meta
     let cur_id = env_id
     while env_meta_depth(cur_meta) > target_depth {
         let sk = env_meta_skip(cur_meta)
@@ -329,6 +327,23 @@ pub fn VmArena.env_lookup(a: VmArena, env_id: u32, idx: u32) -> Option<Val> {
         }
     }
     .Some(a.envs[cur_id.to_u64()].val)
+}
+
+/// Look up 1-based De Bruijn index `idx` in `env_id` in O(log idx) hops (inline O(1) for idx 1 & 2).
+@inline
+pub fn VmArena.env_lookup(a: VmArena, env_id: u32, idx: u32) -> Option<Val> {
+    let slot = a.envs[env_id.to_u64()]
+    let cur_depth = env_meta_depth(slot.meta)
+    if idx == 0u32 || idx > cur_depth {
+        return .None
+    }
+    if idx == 1u32 {
+        return .Some(slot.val)
+    }
+    if idx == 2u32 {
+        return .Some(a.envs[env_meta_parent(slot.meta).to_u64()].val)
+    }
+    env_lookup_deep(a, env_id, cur_depth, slot.meta, idx)
 }
 
 /// Intern an `i64` as inline `SmallInt` when possible, else spill to `bigints`.
@@ -593,14 +608,76 @@ pub fn VmArena.mk_data_constr(mut a: VmArena, tag: u64, fields: [u32]) -> u32 {
     id
 }
 
-/// Structural equality for two Plutus `Data` nodes (iterative worklist — zero stack overflow).
+/// Build a `list(data)` directly from `a.data_children[off..off+len]` with ZERO temporary heap Vec.
+pub fn VmArena.mk_list_from_data_children(mut a: VmArena, off: u64, len: u64) -> Val {
+    let head = NONE_IDX
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        let cid = a.list_cells.len().to_u32()
+        let v = Val.from_data(a.data_children[off + i])
+        a.list_cells.push(ListCell { val: v, next: head })
+        head = cid
+    }
+    let id = a.list_vals.len().to_u32()
+    a.list_vals.push(ListVal { elem_ty: TY_DATA, head, len: len.to_u32() })
+    Val.from_list(id)
+}
+
+/// Build a `list(pair(data, data))` directly from interleaved `a.data_children[off..off+len]`
+/// with ZERO temporary heap Vec.
+pub fn VmArena.mk_pair_list_from_data_children(mut a: VmArena, off: u64, len: u64) -> Val {
+    let pair_count = len / 2u64
+    let head = NONE_IDX
+    let i = pair_count
+    while i > 0u64 {
+        i -= 1u64
+        let k = Val.from_data(a.data_children[off + i * 2u64])
+        let v = Val.from_data(a.data_children[off + i * 2u64 + 1u64])
+        let pid = a.pair_vals.len().to_u32()
+        a.pair_vals.push(PairVal { fst_ty: TY_DATA, snd_ty: TY_DATA, fst: k, snd: v })
+        let cid = a.list_cells.len().to_u32()
+        a.list_cells.push(ListCell { val: Val.from_pair(pid), next: head })
+        head = cid
+    }
+    let id = a.list_vals.len().to_u32()
+    a.list_vals.push(ListVal { elem_ty: TY_PAIR_DATA_DATA, head, len: pair_count.to_u32() })
+    Val.from_list(id)
+}
+
+/// Structural equality for two Plutus `Data` nodes (zero-alloc leaf fast path + iterative worklist).
 pub fn VmArena.data_equals(a: VmArena, lhs: u32, rhs: u32) -> bool {
     if lhs == rhs {
         return true
     }
     let dv = a.data_nodes.view_of()
-    let cv = a.data_children.view_of()
     let bv = a.byte_slab.view_of()
+    let li = lhs.to_u64()
+    let ri = rhs.to_u64()
+    let tl = dv.tag[li]
+    let tr = dv.tag[ri]
+    if tl == tr {
+        if tl == DATA_SMALL_INT {
+            return dv.payload[li] == dv.payload[ri]
+        }
+        if tl == DATA_BYTES {
+            let n = dv.len[li].to_u64()
+            if n != dv.len[ri].to_u64() {
+                return false
+            }
+            let ox = dv.off[li].to_u64()
+            let oy = dv.off[ri].to_u64()
+            for i in 0..n {
+                if bv[ox + i] != bv[oy + i] {
+                    return false
+                }
+            }
+            return true
+        }
+    } else if !((tl == DATA_SMALL_INT || tl == DATA_BIG_INT) && (tr == DATA_SMALL_INT || tr == DATA_BIG_INT)) {
+        return false
+    }
+    let cv = a.data_children.view_of()
     let stack_a = Vec.with_capacity<u32>(32)
     let stack_b = Vec.with_capacity<u32>(32)
     stack_a.push(lhs)

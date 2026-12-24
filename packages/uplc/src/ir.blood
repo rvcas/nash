@@ -29,6 +29,12 @@ pub const OP_APPLY_VAR: u8 = 13u8     // arg = db_idx; pushes FRAME_APPLY_ARG_VA
 pub const OP_APPLY_CONST: u8 = 14u8   // arg = const_idx; pushes FRAME_APPLY_ARG_CONST, falls through
 pub const OP_APPLY_LAM: u8 = 15u8     // arg = body_pc; pushes FRAME_APPLY_ARG_LAM, falls through
 pub const OP_APPLY_DELAY: u8 = 16u8   // arg = body_pc; pushes FRAME_APPLY_ARG_DELAY, falls through
+pub const OP_FORCE_DELAY: u8 = 17u8   // fuses (force (delay body)); falls straight into body at pc + 1
+pub const OP_APPLY_LAMBDA: u8 = 18u8  // arg = body_pc; fuses [(lam body) arg] -> FRAME_BIND, falls into arg
+pub const OP_LET_VAR: u8 = 19u8       // arg = db_idx; fuses [(lam body) (var k)], zero frames, falls into body
+pub const OP_LET_CONST: u8 = 20u8     // arg = const_idx; fuses [(lam body) (con c)], zero frames, falls into body
+pub const OP_LET_LAM: u8 = 21u8       // arg = arg_body_pc; fuses [(lam body) (lam a)], zero frames, falls into body
+pub const OP_LET_DELAY: u8 = 22u8     // arg = arg_body_pc; fuses [(lam body) (delay a)], zero frames, falls into body
 
 /// Constructor descriptor stored out-of-line for `OP_CONSTR` (with >= 1 fields).
 /// Field 0 is emitted inline immediately after `OP_CONSTR`; remaining fields `1..n` live in
@@ -75,12 +81,11 @@ priv fn emit_spine(
     let cv = ast.children.view_of()
     let tid = start_tid
     loop {
-        let idx = tid.to_u64()
-        let tag = tv.tag[idx]
-        match tag {
+        let node = tv[tid.to_u64()]
+        match node.tag {
             0 => {
                 // TERM_VAR
-                ir.code.push(Instr { op: OP_VAR, aux8: 0, aux16: 0, arg: tv.a[idx] })
+                ir.code.push(Instr { op: OP_VAR, aux8: 0, aux16: 0, arg: node.a })
                 break
             }
             1 => {
@@ -88,7 +93,7 @@ priv fn emit_spine(
                 let pc = ir.code.len().to_u32()
                 ir.code.push(Instr { op: OP_DELAY, aux8: 0, aux16: 0, arg: 0 })
                 deferred.push(DeferredBlock {
-                    term_id: tv.a[idx],
+                    term_id: node.a,
                     patch_kind: PATCH_INSTR_ARG,
                     patch_idx: pc,
                 })
@@ -99,7 +104,7 @@ priv fn emit_spine(
                 let pc = ir.code.len().to_u32()
                 ir.code.push(Instr { op: OP_LAM, aux8: 0, aux16: 0, arg: 0 })
                 deferred.push(DeferredBlock {
-                    term_id: tv.a[idx],
+                    term_id: node.a,
                     patch_kind: PATCH_INSTR_ARG,
                     patch_idx: pc,
                 })
@@ -107,34 +112,78 @@ priv fn emit_spine(
             }
             3 => {
                 // TERM_APPLY(fn_tid, arg_tid)
-                let fn_tid = tv.a[idx]
-                let arg_tid = tv.b[idx]
+                let fn_tid = node.a
+                let arg_tid = node.b
                 if optimize {
-                    let aidx = arg_tid.to_u64()
-                    let atag = tv.tag[aidx]
-                    if atag == TERM_VAR {
-                        ir.code.push(Instr { op: OP_APPLY_VAR, aux8: 0, aux16: 0, arg: tv.a[aidx] })
+                    let fnode = tv[fn_tid.to_u64()]
+                    let anode = tv[arg_tid.to_u64()]
+                    if fnode.tag == TERM_LAM {
+                        // Direct beta-redex (`let x = arg in body`): eliminate closure + 2 frames!
+                        let body_tid = fnode.a
+                        if anode.tag == TERM_VAR {
+                            ir.code.push(Instr { op: OP_LET_VAR, aux8: 0, aux16: 0, arg: anode.a })
+                            tid = body_tid
+                            continue
+                        } else if anode.tag == TERM_CONST {
+                            ir.code.push(Instr { op: OP_LET_CONST, aux8: 0, aux16: 0, arg: anode.a })
+                            tid = body_tid
+                            continue
+                        } else if anode.tag == TERM_LAM {
+                            let pc = ir.code.len().to_u32()
+                            ir.code.push(Instr { op: OP_LET_LAM, aux8: 0, aux16: 0, arg: 0 })
+                            deferred.push(DeferredBlock {
+                                term_id: anode.a,
+                                patch_kind: PATCH_INSTR_ARG,
+                                patch_idx: pc,
+                            })
+                            tid = body_tid
+                            continue
+                        } else if anode.tag == TERM_DELAY {
+                            let pc = ir.code.len().to_u32()
+                            ir.code.push(Instr { op: OP_LET_DELAY, aux8: 0, aux16: 0, arg: 0 })
+                            deferred.push(DeferredBlock {
+                                term_id: anode.a,
+                                patch_kind: PATCH_INSTR_ARG,
+                                patch_idx: pc,
+                            })
+                            tid = body_tid
+                            continue
+                        } else {
+                            // General `let x = expr in body`: push FRAME_BIND(body_pc, env), fall into arg!
+                            let pc = ir.code.len().to_u32()
+                            ir.code.push(Instr { op: OP_APPLY_LAMBDA, aux8: 0, aux16: 0, arg: 0 })
+                            deferred.push(DeferredBlock {
+                                term_id: body_tid,
+                                patch_kind: PATCH_INSTR_ARG,
+                                patch_idx: pc,
+                            })
+                            tid = arg_tid
+                            continue
+                        }
+                    }
+                    if anode.tag == TERM_VAR {
+                        ir.code.push(Instr { op: OP_APPLY_VAR, aux8: 0, aux16: 0, arg: anode.a })
                         tid = fn_tid
                         continue
-                    } else if atag == TERM_CONST {
-                        ir.code.push(Instr { op: OP_APPLY_CONST, aux8: 0, aux16: 0, arg: tv.a[aidx] })
+                    } else if anode.tag == TERM_CONST {
+                        ir.code.push(Instr { op: OP_APPLY_CONST, aux8: 0, aux16: 0, arg: anode.a })
                         tid = fn_tid
                         continue
-                    } else if atag == TERM_LAM {
+                    } else if anode.tag == TERM_LAM {
                         let pc = ir.code.len().to_u32()
                         ir.code.push(Instr { op: OP_APPLY_LAM, aux8: 0, aux16: 0, arg: 0 })
                         deferred.push(DeferredBlock {
-                            term_id: tv.a[aidx],
+                            term_id: anode.a,
                             patch_kind: PATCH_INSTR_ARG,
                             patch_idx: pc,
                         })
                         tid = fn_tid
                         continue
-                    } else if atag == TERM_DELAY {
+                    } else if anode.tag == TERM_DELAY {
                         let pc = ir.code.len().to_u32()
                         ir.code.push(Instr { op: OP_APPLY_DELAY, aux8: 0, aux16: 0, arg: 0 })
                         deferred.push(DeferredBlock {
-                            term_id: tv.a[aidx],
+                            term_id: anode.a,
                             patch_kind: PATCH_INSTR_ARG,
                             patch_idx: pc,
                         })
@@ -153,29 +202,31 @@ priv fn emit_spine(
             }
             4 => {
                 // TERM_CONST
-                ir.code.push(Instr { op: OP_CONST, aux8: 0, aux16: 0, arg: tv.a[idx] })
+                ir.code.push(Instr { op: OP_CONST, aux8: 0, aux16: 0, arg: node.a })
                 break
             }
             5 => {
                 // TERM_FORCE(inner)
-                let inner = tv.a[idx]
+                let inner = node.a
                 if optimize {
-                    let iidx = inner.to_u64()
-                    let itag = tv.tag[iidx]
-                    if itag == TERM_VAR {
-                        ir.code.push(Instr { op: OP_FORCE_VAR, aux8: 0, aux16: 0, arg: tv.a[iidx] })
+                    let inode = tv[inner.to_u64()]
+                    if inode.tag == TERM_DELAY {
+                        ir.code.push(Instr { op: OP_FORCE_DELAY, aux8: 0, aux16: 0, arg: 0 })
+                        tid = inode.a
+                        continue
+                    } else if inode.tag == TERM_VAR {
+                        ir.code.push(Instr { op: OP_FORCE_VAR, aux8: 0, aux16: 0, arg: inode.a })
                         break
-                    } else if itag == TERM_BUILTIN {
-                        let btag = tv.a[iidx].to_u8()
+                    } else if inode.tag == TERM_BUILTIN {
+                        let btag = inode.a.to_u8()
                         if builtin_forces(btag) >= 1u8 {
                             ir.code.push(Instr { op: OP_FORCE_BUILTIN, aux8: btag, aux16: 1u16, arg: 0 })
                             break
                         }
-                    } else if itag == TERM_FORCE {
-                        let inner2 = tv.a[iidx]
-                        let i2idx = inner2.to_u64()
-                        if tv.tag[i2idx] == TERM_BUILTIN {
-                            let btag = tv.a[i2idx].to_u8()
+                    } else if inode.tag == TERM_FORCE {
+                        let i2node = tv[inode.a.to_u64()]
+                        if i2node.tag == TERM_BUILTIN {
+                            let btag = i2node.a.to_u8()
                             if builtin_forces(btag) >= 2u8 {
                                 ir.code.push(Instr { op: OP_FORCE_BUILTIN, aux8: btag, aux16: 2u16, arg: 0 })
                                 break
@@ -193,7 +244,7 @@ priv fn emit_spine(
             }
             7 => {
                 // TERM_BUILTIN
-                let btag = tv.a[idx].to_u8()
+                let btag = node.a.to_u8()
                 let forces = builtin_forces(btag).to_u16()
                 let arity = builtin_arity(btag).to_u16()
                 ir.code.push(Instr {
@@ -206,9 +257,10 @@ priv fn emit_spine(
             }
             8 => {
                 // TERM_CONSTR
-                let ctag = tv.extra[idx]
-                let off = tv.a[idx].to_u64()
-                let len = tv.b[idx].to_u64()
+                let meta = ast.constr_metas[node.a.to_u64()]
+                let ctag = meta.tag
+                let off = meta.off.to_u64()
+                let len = meta.len.to_u64()
                 if len == 0u64 {
                     let tidx = ir.constr_tags.len().to_u32()
                     ir.constr_tags.push(ctag)
@@ -234,9 +286,9 @@ priv fn emit_spine(
             }
             9 => {
                 // TERM_CASE
-                let scrut = tv.a[idx]
-                let off = tv.b[idx].to_u64()
-                let len = tv.extra[idx]
+                let scrut = node.a
+                let off = node.b.to_u64()
+                let len = node.aux16.to_u64()
                 let boff = ir.branch_pcs.len().to_u32()
                 for i in 0..len {
                     let bslot = ir.branch_pcs.len().to_u32()
@@ -250,7 +302,7 @@ priv fn emit_spine(
                 ir.code.push(Instr {
                     op: OP_CASE,
                     aux8: 0,
-                    aux16: len.to_u16(),
+                    aux16: node.aux16,
                     arg: boff,
                 })
                 // Scrutinee falls through directly at pc + 1!
@@ -264,9 +316,8 @@ priv fn emit_spine(
     }
 }
 
-/// Compile a flat SoA `ProgramAst` into a linearized 8-byte bytecode `ProgramIR`.
-/// When `optimize` is true, fuses exact-CEK superinstructions (`OP_FORCE_BUILTIN`,
-/// `OP_FORCE_VAR`, `OP_APPLY_VAR/CONST/LAM/DELAY`) with identical semantics and ExBudget.
+/// Compile a flat `ProgramAst` into a linearized 8-byte bytecode `ProgramIR`.
+/// When `optimize` is true, fuses exact-CEK superinstructions with identical semantics and ExBudget.
 pub fn compile_ir(ast: ProgramAst, optimize: bool) -> ProgramIR {
     let est = ast.terms.len()
     let consts = Vec.with_capacity<Val>(ast.consts.len())
@@ -282,7 +333,7 @@ pub fn compile_ir(ast: ProgramAst, optimize: bool) -> ProgramIR {
         constr_tags: Vec.with_capacity<u64>(16),
         constr_descs: ConstrDesc.SoA.with_capacity(16),
     }
-    let deferred = Vec.with_capacity<DeferredBlock>(est)
+    let deferred = Vec.with_capacity<DeferredBlock>(est / 2u64 + 16u64)
     emit_spine(ast, ast.root, optimize, mut ir, mut deferred)
     let cursor = 0u64
     while cursor < deferred.len() {
@@ -340,6 +391,12 @@ pub fn disassemble_ir(ir: ProgramIR) -> str {
             14 => { out.push_str("APPLY_CONST #"); out.push_u64(ins.arg.to_u64()) }
             15 => { out.push_str("APPLY_LAM @"); out.push_u64(ins.arg.to_u64()) }
             16 => { out.push_str("APPLY_DELAY @"); out.push_u64(ins.arg.to_u64()) }
+            17 => out.push_str("FORCE_DELAY")
+            18 => { out.push_str("APPLY_LAMBDA @"); out.push_u64(ins.arg.to_u64()) }
+            19 => { out.push_str("LET_VAR "); out.push_u64(ins.arg.to_u64()) }
+            20 => { out.push_str("LET_CONST #"); out.push_u64(ins.arg.to_u64()) }
+            21 => { out.push_str("LET_LAM @"); out.push_u64(ins.arg.to_u64()) }
+            22 => { out.push_str("LET_DELAY @"); out.push_u64(ins.arg.to_u64()) }
             _ => out.push_str("UNKNOWN")
         }
         out.push_byte(10u8)

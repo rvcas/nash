@@ -743,3 +743,81 @@ test "warm vm evaluation performs zero heap allocations" {
         assert third == 144i64
     }
 }
+
+test "beta-redex and force-delay superinstructions match raw cek budget" {
+    // Exercises OP_LET_CONST, OP_LET_VAR, OP_LET_LAM, OP_LET_DELAY, OP_APPLY_LAMBDA, and OP_FORCE_DELAY
+    let prog = """
+    (program 1.1.0
+      [(lam a
+        [(lam b
+          [(lam f
+            [(lam d
+              [(lam c
+                [(builtin addInteger) (force (delay [f c])) (force d)])
+               [(builtin addInteger) a b]])
+             (delay (con integer 10))])
+           (lam x [(builtin multiplyInteger) x (con integer 2)])])
+         a])
+       (con integer 8)])
+    """
+    // (8 + 8) * 2 + 10 = 42, checked differentially raw vs opt with V3 uniform costs
+    let (v_str, budget_v3, _) = eval_differential(prog, .V3)
+    assert v_str == "42"
+    assert budget_v3.cpu > 0i64
+
+    // Also verify exact raw vs opt parity under a custom non-uniform MachineCosts!
+    let custom_costs = MachineCosts {
+        startup: ExBudget { cpu: 100, mem: 10 },
+        var_cost: ExBudget { cpu: 11, mem: 1 },
+        const_cost: ExBudget { cpu: 13, mem: 2 },
+        lam_cost: ExBudget { cpu: 17, mem: 3 },
+        delay_cost: ExBudget { cpu: 19, mem: 4 },
+        force_cost: ExBudget { cpu: 23, mem: 5 },
+        apply_cost: ExBudget { cpu: 29, mem: 6 },
+        builtin_cost: ExBudget { cpu: 31, mem: 7 },
+        constr_cost: ExBudget { cpu: 37, mem: 8 },
+        case_cost: ExBudget { cpu: 41, mem: 9 },
+    }
+    provide { PureCrypto } {
+        let a_raw = VmArena.new()
+        let ast_raw = parse_program(prog, mut a_raw)?
+        let ir_raw = compile_ir(ast_raw, false)
+        let r_raw = run_ir(ir_raw, mut a_raw, ExBudget.default_tx(), custom_costs, .V3)?
+
+        let a_opt = VmArena.new()
+        let ast_opt = parse_program(prog, mut a_opt)?
+        let ir_opt = compile_ir(ast_opt, true)
+        let r_opt = run_ir(ir_opt, mut a_opt, ExBudget.default_tx(), custom_costs, .V3)?
+
+        assert r_raw.value.as_small_int() == 42i64
+        assert r_opt.value.as_small_int() == 42i64
+        assert r_raw.spent == r_opt.spent
+    }
+}
+
+test "warm data unpack and repack performs zero heap allocations" {
+    let data_work = """
+    (program 1.1.0
+      [(lam d
+        [(lam p
+          [(lam fs
+            [(builtin unIData) [(force (builtin headList)) fs]])
+           [(force (force (builtin sndPair))) p]])
+         [(builtin unConstrData) d]])
+       [(builtin constrData) (con integer 0)
+         [(force (builtin mkCons)) [(builtin iData) (con integer 42)]
+           [(force (builtin mkCons)) [(builtin bData) (con bytestring #deadbeef)]
+             [(builtin mkNilData) (con unit ())]]]]])
+    """
+    provide { PureCrypto } {
+        let arena = VmArena.new()
+        let ast = parse_program(data_work, mut arena)?
+        let ir = compile_ir(ast, true)
+        let mark = arena.mark()
+        let first = run_ir(ir, mut arena, ExBudget.default_tx(), MachineCosts.v3_default(), .V3)?
+        assert first.value.as_small_int() == 42i64
+        let second = run_warm_zero_alloc(ir, mut arena, mark)?
+        assert second == 42i64
+    }
+}
+

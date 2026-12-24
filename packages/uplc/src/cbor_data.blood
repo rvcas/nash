@@ -154,21 +154,78 @@ pub fn bigint_to_be_bytes(n: std.bigint.BigInt) -> Vec<u8> {
     out
 }
 
-priv fn cbor_decode_list_items(
+/// Read CBOR restricted bytes (major 2, definite <=64B or indefinite of <=64B chunks)
+/// directly into `arena.byte_slab`, returning `(off, len)` with ZERO intermediate heap Vec!
+priv fn cbor_read_bytes_to_slab(
     mut r: CborReader,
     data: [u8],
     mut arena: VmArena,
-) -> Vec<u32> fails { CborError } {
+) -> (u32, u32) fails { CborError } {
+    let (major, arg, indef) = cbor_read_head(mut r, data)?
+    if major != 2u8 {
+        fail .InvalidMajor(major)
+    }
+    let start_off = arena.byte_slab.len().to_u32()
+    if !indef {
+        if arg > 64u64 {
+            fail .ByteStringTooLong(arg)
+        }
+        if r.pos + arg > data.len() {
+            fail .UnexpectedEof
+        }
+        arena.byte_slab.reserve(arg)
+        for i in 0..arg {
+            arena.byte_slab.push(data[r.pos + i])
+        }
+        r.pos += arg
+        return (start_off, arg.to_u32())
+    }
+    let total = 0u64
+    loop {
+        if r.pos >= data.len() {
+            fail .UnexpectedEof
+        }
+        if data[r.pos] == 0xFFu8 {
+            r.pos += 1
+            break
+        }
+        let (cm, clen, cindef) = cbor_read_head(mut r, data)?
+        if cm != 2u8 || cindef {
+            fail .InvalidMajor(cm)
+        }
+        if clen > 64u64 {
+            fail .ByteStringTooLong(clen)
+        }
+        if r.pos + clen > data.len() {
+            fail .UnexpectedEof
+        }
+        arena.byte_slab.reserve(clen)
+        for i in 0..clen {
+            arena.byte_slab.push(data[r.pos + i])
+        }
+        r.pos += clen
+        total += clen
+    }
+    (start_off, total.to_u32())
+}
+
+priv fn cbor_decode_list_items_into(
+    mut r: CborReader,
+    data: [u8],
+    mut arena: VmArena,
+    mut scratch: Vec<u32>,
+) -> u64 fails { CborError } {
     let (major, len, indef) = cbor_read_head(mut r, data)?
     if major != 4u8 {
         fail .InvalidMajor(major)
     }
-    let items = Vec.with_capacity<u32>(if indef { 8u64 } else { len })
+    let start = scratch.len()
     if !indef {
         for _ in 0..len {
-            items.push(cbor_decode_node(mut r, data, mut arena)?)
+            let child = cbor_decode_node(mut r, data, mut arena, mut scratch)?
+            scratch.push(child)
         }
-        return items
+        return start
     }
     loop {
         if r.pos >= data.len() {
@@ -178,15 +235,17 @@ priv fn cbor_decode_list_items(
             r.pos += 1
             break
         }
-        items.push(cbor_decode_node(mut r, data, mut arena)?)
+        let child = cbor_decode_node(mut r, data, mut arena, mut scratch)?
+        scratch.push(child)
     }
-    items
+    start
 }
 
 priv fn cbor_decode_node(
     mut r: CborReader,
     data: [u8],
     mut arena: VmArena,
+    mut scratch: Vec<u32>,
 ) -> u32 fails { CborError } {
     let saved_pos = r.pos
     let (major, arg, indef) = cbor_read_head(mut r, data)?
@@ -211,23 +270,24 @@ priv fn cbor_decode_node(
         }
         2 => {
             r.pos = saved_pos
-            let buf = Vec.with_capacity<u8>(64)
-            cbor_read_restricted_bytes(mut r, data, mut buf)?
-            arena.mk_data_bytes(buf.view_of())
+            let (off, len) = cbor_read_bytes_to_slab(mut r, data, mut arena)?
+            arena.mk_data_bytes_span(off, len)
         }
         4 => {
             r.pos = saved_pos
-            let items = cbor_decode_list_items(mut r, data, mut arena)?
-            arena.mk_data_list(items.view_of())
+            let start = cbor_decode_list_items_into(mut r, data, mut arena, mut scratch)?
+            let id = arena.mk_data_list(scratch.view_of()[start..scratch.len()])
+            scratch.truncate(start)
+            id
         }
         5 => {
-            let pairs = Vec.with_capacity<u32>(if indef { 8u64 } else { arg * 2u64 })
+            let start = scratch.len()
             if !indef {
                 for _ in 0..arg {
-                    let k = cbor_decode_node(mut r, data, mut arena)?
-                    let v = cbor_decode_node(mut r, data, mut arena)?
-                    pairs.push(k)
-                    pairs.push(v)
+                    let k = cbor_decode_node(mut r, data, mut arena, mut scratch)?
+                    let v = cbor_decode_node(mut r, data, mut arena, mut scratch)?
+                    scratch.push(k)
+                    scratch.push(v)
                 }
             } else {
                 loop {
@@ -238,13 +298,15 @@ priv fn cbor_decode_node(
                         r.pos += 1
                         break
                     }
-                    let k = cbor_decode_node(mut r, data, mut arena)?
-                    let v = cbor_decode_node(mut r, data, mut arena)?
-                    pairs.push(k)
-                    pairs.push(v)
+                    let k = cbor_decode_node(mut r, data, mut arena, mut scratch)?
+                    let v = cbor_decode_node(mut r, data, mut arena, mut scratch)?
+                    scratch.push(k)
+                    scratch.push(v)
                 }
             }
-            arena.mk_data_map(pairs.view_of())
+            let id = arena.mk_data_map(scratch.view_of()[start..scratch.len()])
+            scratch.truncate(start)
+            id
         }
         6 => {
             if indef { fail .InvalidAddInfo(31u8) }
@@ -260,12 +322,16 @@ priv fn cbor_decode_node(
                 arena.mk_data_bigint(move bi)
             } else if arg >= 121u64 && arg <= 127u64 {
                 let tag = arg - 121u64
-                let fields = cbor_decode_list_items(mut r, data, mut arena)?
-                arena.mk_data_constr(tag, fields.view_of())
+                let start = cbor_decode_list_items_into(mut r, data, mut arena, mut scratch)?
+                let id = arena.mk_data_constr(tag, scratch.view_of()[start..scratch.len()])
+                scratch.truncate(start)
+                id
             } else if arg >= 1280u64 && arg <= 1400u64 {
                 let tag = (arg - 1280u64) + 7u64
-                let fields = cbor_decode_list_items(mut r, data, mut arena)?
-                arena.mk_data_constr(tag, fields.view_of())
+                let start = cbor_decode_list_items_into(mut r, data, mut arena, mut scratch)?
+                let id = arena.mk_data_constr(tag, scratch.view_of()[start..scratch.len()])
+                scratch.truncate(start)
+                id
             } else if arg == 102u64 {
                 let (lm, ll, li) = cbor_read_head(mut r, data)?
                 if lm != 4u8 || li || ll != 2u64 {
@@ -275,8 +341,10 @@ priv fn cbor_decode_node(
                 if tm != 0u8 || ti {
                     fail .InvalidConstrForm
                 }
-                let fields = cbor_decode_list_items(mut r, data, mut arena)?
-                arena.mk_data_constr(tag, fields.view_of())
+                let start = cbor_decode_list_items_into(mut r, data, mut arena, mut scratch)?
+                let id = arena.mk_data_constr(tag, scratch.view_of()[start..scratch.len()])
+                scratch.truncate(start)
+                id
             } else {
                 fail .InvalidTag(arg)
             }
@@ -288,7 +356,8 @@ priv fn cbor_decode_node(
 /// Decode CBOR-encoded Plutus `Data` directly into `arena.data_nodes`.
 pub fn cbor_decode_data(data: [u8], mut arena: VmArena) -> u32 fails { CborError } {
     let r = CborReader { pos: 0 }
-    let root = cbor_decode_node(mut r, data, mut arena)?
+    let scratch = Vec.with_capacity<u32>(64)
+    let root = cbor_decode_node(mut r, data, mut arena, mut scratch)?
     if r.pos != data.len() {
         fail .TrailingBytes
     }
