@@ -1,0 +1,9 @@
+/// Nash programming language compiler targeting UPLC 1.2+.
+Package {
+    name: "nash"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "uplc" }
+    ]
+}

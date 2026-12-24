@@ -1,0 +1,1499 @@
+namespace nash
+
+/// Recursive-descent & precedence-climbing parser for Nash.
+pub struct Parser {
+    pub file_id: u32,
+    pub src: str,
+    pub tokens: Vec<Token>,
+    pub pos: u64,
+    pub module: ParsedModule,
+}
+
+pub fn Parser.new(move lex_out: LexOutput, module_path: str) -> Parser {
+    let fid = lex_out.file_id
+    Parser {
+        file_id: fid,
+        src: lex_out.src,
+        tokens: lex_out.tokens,
+        pos: 0u64,
+        module: ParsedModule.new(fid, module_path),
+    }
+}
+
+@inline
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        p.tokens[p.tokens.len() - 1u64]
+    }
+}
+
+@inline
+priv fn Parser.peek_kind(p: Parser) -> u8 {
+    p.peek().kind
+}
+
+@inline
+priv fn Parser.peek_at(p: Parser, offset: u64) -> u8 {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx].kind
+    } else {
+        TK_EOF
+    }
+}
+
+@inline
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos < p.tokens.len() - 1u64 {
+        p.pos += 1u64
+    }
+    t
+}
+
+@inline
+priv fn Parser.text(p: Parser, tok: Token) -> str {
+    token_text(p.src, tok)
+}
+
+@inline
+priv fn Parser.span(p: Parser) -> Span {
+    p.peek().span(p.file_id)
+}
+
+priv fn Parser.expect(mut p: Parser, kind: u8) -> Token fails { CompileError } {
+    let t = p.peek()
+    if t.kind != kind {
+        let msg = "expected ${token_kind_name(kind)}, found ${token_kind_name(t.kind)}"
+        fail .Error(Diag.new(t.span(p.file_id), msg))
+    }
+    p.advance()
+}
+
+priv fn Parser.skip_newlines(mut p: Parser) {
+    while p.peek_kind() == TK_NEWLINE {
+        let _ = p.advance()
+    }
+}
+
+priv fn Parser.add_type_expr(mut p: Parser, move te: TypeExpr) -> u32 {
+    let id = p.module.type_exprs.len().to_u32()
+    p.module.type_exprs.push(move te)
+    id
+}
+
+priv fn Parser.add_pat(mut p: Parser, move pat: Pat) -> u32 {
+    let id = p.module.pats.len().to_u32()
+    p.module.pats.push(move pat)
+    id
+}
+
+priv fn Parser.add_stmt(mut p: Parser, move st: Stmt) -> u32 {
+    let id = p.module.stmts.len().to_u32()
+    p.module.stmts.push(move st)
+    id
+}
+
+priv fn Parser.add_expr(mut p: Parser, move ex: Expr) -> u32 {
+    let id = p.module.exprs.len().to_u32()
+    p.module.exprs.push(move ex)
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Module Entry Point
+// ---------------------------------------------------------------------------
+
+/// Parse a complete Nash module from source text.
+pub fn parse_module(file_id: u32, module_path: str, src: str) -> ParsedModule fails { CompileError } {
+    let lexed = lex(file_id, src)?
+    let p = Parser.new(move lexed, module_path)
+    p.parse_file()?
+    p.module
+}
+
+priv fn Parser.parse_file(mut p: Parser) fails { CompileError } {
+    p.skip_newlines()
+    while p.peek_kind() != TK_EOF {
+        p.parse_top_decl()?
+        p.skip_newlines()
+    }
+}
+
+priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
+    // Parse leading attributes (`@trusted`, `@list`, `@map`, `@transparent`)
+    let is_trusted = false
+    let layout = DataLayout.DefaultConstr
+    while p.peek_kind() == TK_AT {
+        let at_tok = p.advance()
+        let name_tok = p.expect(TK_LOWER_IDENT)?
+        let attr_name = p.text(name_tok)
+        if attr_name == "trusted" {
+            is_trusted = true
+        } else if attr_name == "list" {
+            layout = .ListLayout
+        } else if attr_name == "map" {
+            layout = .MapLayout
+        } else if attr_name == "transparent" {
+            layout = .Transparent
+        } else {
+            fail .Error(Diag.new(at_tok.span(p.file_id), "unknown top-level attribute '@${attr_name}'"))
+        }
+        p.skip_newlines()
+    }
+
+    let is_pub = false
+    if p.peek_kind() == TK_KW_PUB {
+        let _ = p.advance()
+        is_pub = true
+    }
+
+    let k = p.peek_kind()
+    if k == TK_KW_IMPORT {
+        p.parse_import(is_pub)?
+        return
+    }
+    if k == TK_KW_TYPE {
+        p.parse_type_decl(is_pub, is_trusted, layout)?
+        return
+    }
+    if k == TK_KW_CONST {
+        p.parse_const_decl(is_pub)?
+        return
+    }
+    if k == TK_KW_FN {
+        p.parse_fn_decl(is_pub)?
+        return
+    }
+    if k == TK_KW_SCRIPT {
+        if is_pub {
+            fail .Error(Diag.new(p.span(), "`script` declarations are implicitly public; remove redundant `pub`"))
+        }
+        p.parse_script_decl()?
+        return
+    }
+    if k == TK_KW_TEST {
+        p.parse_test_decl()?
+        return
+    }
+    if k == TK_KW_FUZZ {
+        p.parse_fuzz_decl()?
+        return
+    }
+    fail .Error(Diag.new(p.span(), "unexpected ${token_kind_name(k)} at top level"))
+}
+
+// ---------------------------------------------------------------------------
+// Imports (exact 3-root grammar from DESIGN.md §2.3)
+// ---------------------------------------------------------------------------
+
+priv fn Parser.parse_import(mut p: Parser, is_pub: bool) fails { CompileError } {
+    let _ = p.expect(TK_KW_IMPORT)?
+    if p.peek_kind() == TK_LPAREN {
+        let _ = p.advance()
+        while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+            let entry = p.parse_import_entry(is_pub)?
+            p.module.imports.push(move entry)
+            if p.peek_kind() == TK_COMMA {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(TK_RPAREN)?
+    } else {
+        let entry = p.parse_import_entry(is_pub)?
+        p.module.imports.push(move entry)
+    }
+}
+
+priv fn Parser.parse_raw_lower(mut p: Parser) -> str fails { CompileError } {
+    let t = p.peek()
+    // Allow lowercase idents and also keywords that might appear as path segments (e.g. `type`, `in`, `for`)
+    if t.kind == TK_LOWER_IDENT || (t.kind >= 20u8 && t.kind <= 52u8) {
+        let tok = p.advance()
+        return p.text(tok)
+    }
+    fail .Error(Diag.new(t.span(p.file_id), "expected lowercase module path segment"))
+}
+
+priv fn Parser.parse_import_entry(mut p: Parser, is_pub: bool) -> ImportEntry fails { CompileError } {
+    let sp = p.span()
+    let root = ImportRoot.Stdlib
+    let path = ""
+
+    if p.peek_kind() == TK_AT {
+        let _ = p.advance()
+        root = .External
+        let author = p.parse_raw_lower()?
+        let _ = p.expect(TK_SLASH)?
+        let pkg = p.parse_raw_lower()?
+        path = "@${author}/${pkg}"
+        while p.peek_kind() == TK_SLASH {
+            let _ = p.advance()
+            let seg = p.parse_raw_lower()?
+            path = "${path}/${seg}"
+        }
+    } else if p.peek_kind() == TK_TILDE {
+        let _ = p.advance()
+        root = .Local
+        path = "~"
+        while p.peek_kind() == TK_SLASH {
+            let _ = p.advance()
+            let seg = p.parse_raw_lower()?
+            path = "${path}/${seg}"
+        }
+    } else {
+        root = .Stdlib
+        let first = p.parse_raw_lower()?
+        path = first
+        while p.peek_kind() == TK_SLASH {
+            let _ = p.advance()
+            let seg = p.parse_raw_lower()?
+            path = "${path}/${seg}"
+        }
+    }
+
+    let kind = ImportTargetKind.Module
+    let alias = ""
+    let names = Vec.new<ImportItem>()
+
+    if p.peek_kind() == TK_KW_AS {
+        let _ = p.advance()
+        let al = p.expect(TK_LOWER_IDENT)?
+        kind = .Alias
+        alias = p.text(al)
+    } else if p.peek_kind() == TK_DOT {
+        let _ = p.advance()
+        if p.peek_kind() == TK_STAR {
+            let _ = p.advance()
+            kind = .Glob
+        } else if p.peek_kind() == TK_LBRACE {
+            let _ = p.advance()
+            kind = .Names
+            while p.peek_kind() != TK_RBRACE && p.peek_kind() != TK_EOF {
+                let ntok = p.peek()
+                let is_upper = ntok.kind == TK_UPPER_IDENT
+                if ntok.kind != TK_LOWER_IDENT && ntok.kind != TK_UPPER_IDENT {
+                    fail .Error(Diag.new(ntok.span(p.file_id), "expected imported item name"))
+                }
+                let _ = p.advance()
+                let iname = p.text(ntok)
+                let ialias = ""
+                if p.peek_kind() == TK_KW_AS {
+                    let _ = p.advance()
+                    let atok = p.peek()
+                    if atok.kind != TK_LOWER_IDENT && atok.kind != TK_UPPER_IDENT {
+                        fail .Error(Diag.new(atok.span(p.file_id), "expected alias name"))
+                    }
+                    let _ = p.advance()
+                    ialias = p.text(atok)
+                }
+                names.push(ImportItem {
+                    name: iname,
+                    alias: ialias,
+                    is_upper,
+                    span: ntok.span(p.file_id),
+                })
+                if p.peek_kind() == TK_COMMA {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(TK_RBRACE)?
+        } else {
+            fail .Error(Diag.new(p.span(), "expected `{...}` or `*` after `.` in import"))
+        }
+    }
+
+    ImportEntry { is_pub, root, path, kind, alias, names, span: sp }
+}
+
+// ---------------------------------------------------------------------------
+// Type Declarations & Type Expressions
+// ---------------------------------------------------------------------------
+
+priv fn Parser.parse_type_params(mut p: Parser) -> Vec<str> fails { CompileError } {
+    let tps = Vec.new<str>()
+    if p.peek_kind() == TK_LT {
+        let _ = p.advance()
+        while p.peek_kind() != TK_GT && p.peek_kind() != TK_EOF {
+            let t = p.expect(TK_UPPER_IDENT)?
+            tps.push(p.text(t))
+            if p.peek_kind() == TK_COMMA {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(TK_GT)?
+    }
+    tps
+}
+
+priv fn Parser.parse_type_expr(mut p: Parser) -> u32 fails { CompileError } {
+    let sp = p.span()
+    if p.peek_kind() == TK_KW_FN {
+        let _ = p.advance()
+        let failable = false
+        if p.peek_kind() == TK_QUESTION {
+            let _ = p.advance()
+            failable = true
+        }
+        let _ = p.expect(TK_LPAREN)?
+        let params = Vec.new<u32>()
+        while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+            params.push(p.parse_type_expr()?)
+            if p.peek_kind() == TK_COMMA {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(TK_RPAREN)?
+        let _ = p.expect(TK_ARROW)?
+        let ret = p.parse_type_expr()?
+        return p.add_type_expr(.FnTy { params, ret, failable, span: sp })
+    }
+
+    let path = Vec.new<str>()
+    let first = p.peek()
+    if first.kind != TK_UPPER_IDENT && first.kind != TK_LOWER_IDENT {
+        fail .Error(Diag.new(first.span(p.file_id), "expected type name"))
+    }
+    let _ = p.advance()
+    path.push(p.text(first))
+    while p.peek_kind() == TK_COLON_COLON {
+        let _ = p.advance()
+        let seg = p.peek()
+        if seg.kind != TK_UPPER_IDENT && seg.kind != TK_LOWER_IDENT {
+            fail .Error(Diag.new(seg.span(p.file_id), "expected type segment after `::`"))
+        }
+        let _ = p.advance()
+        path.push(p.text(seg))
+    }
+
+    let args = Vec.new<u32>()
+    if p.peek_kind() == TK_LT {
+        let _ = p.advance()
+        while p.peek_kind() != TK_GT && p.peek_kind() != TK_EOF {
+            args.push(p.parse_type_expr()?)
+            if p.peek_kind() == TK_COMMA {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(TK_GT)?
+    }
+    p.add_type_expr(.Named { path, args, span: sp })
+}
+
+priv fn Parser.parse_type_decl(mut p: Parser, is_pub: bool, is_trusted: bool, layout: DataLayout) fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_KW_TYPE)?
+    let name_tok = p.expect(TK_UPPER_IDENT)?
+    let name = p.text(name_tok)
+    let type_params = p.parse_type_params()?
+
+    if p.peek_kind() == TK_EQ {
+        let _ = p.advance()
+        if p.peek_kind() == TK_KW_DISTINCT {
+            let _ = p.advance()
+            let base = p.parse_type_expr()?
+            p.module.types.push(TypeDecl {
+                is_pub,
+                is_trusted,
+                layout,
+                name,
+                type_params,
+                body: .Distinct(base),
+                span: sp,
+            })
+            return
+        }
+        let aliased = p.parse_type_expr()?
+        p.module.types.push(TypeDecl {
+            is_pub,
+            is_trusted,
+            layout,
+            name,
+            type_params,
+            body: .Alias(aliased),
+            span: sp,
+        })
+        return
+    }
+
+    let _ = p.expect(TK_COLON)?
+    p.skip_newlines()
+    let _ = p.expect(TK_INDENT)?
+    p.skip_newlines()
+
+    // Distinguish Record (lowercase `field: Type`) vs Enum (uppercase `Variant(...)`)
+    if p.peek_kind() == TK_UPPER_IDENT {
+        let variants = Vec.new<EnumVariant>()
+        while p.peek_kind() != TK_DEDENT && p.peek_kind() != TK_EOF {
+            let vtok = p.expect(TK_UPPER_IDENT)?
+            let vname = p.text(vtok)
+            let vfields = Vec.new<TypeField>()
+            if p.peek_kind() == TK_LPAREN {
+                let _ = p.advance()
+                let fidx: u64 = 0u64
+                while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+                    let fsp = p.span()
+                    if p.peek_kind() == TK_LOWER_IDENT && p.peek_at(1u64) == TK_COLON {
+                        let fnt = p.advance()
+                        let _ = p.advance()
+                        let fty = p.parse_type_expr()?
+                        vfields.push(TypeField { name: p.text(fnt), ty: fty, span: fsp })
+                    } else {
+                        let fty = p.parse_type_expr()?
+                        let fname = "_${std.text.show(fidx)}"
+                        vfields.push(TypeField { name: fname, ty: fty, span: fsp })
+                    }
+                    fidx += 1u64
+                    if p.peek_kind() == TK_COMMA {
+                        let _ = p.advance()
+                    } else {
+                        break
+                    }
+                }
+                let _ = p.expect(TK_RPAREN)?
+            }
+            variants.push(EnumVariant { name: vname, fields: vfields, span: vtok.span(p.file_id) })
+            p.skip_newlines()
+        }
+        let _ = p.expect(TK_DEDENT)?
+        p.module.types.push(TypeDecl {
+            is_pub,
+            is_trusted,
+            layout,
+            name,
+            type_params,
+            body: .Enum(variants),
+            span: sp,
+        })
+    } else {
+        let fields = Vec.new<TypeField>()
+        while p.peek_kind() != TK_DEDENT && p.peek_kind() != TK_EOF {
+            let ftok = p.expect(TK_LOWER_IDENT)?
+            let _ = p.expect(TK_COLON)?
+            let fty = p.parse_type_expr()?
+            fields.push(TypeField { name: p.text(ftok), ty: fty, span: ftok.span(p.file_id) })
+            p.skip_newlines()
+        }
+        let _ = p.expect(TK_DEDENT)?
+        p.module.types.push(TypeDecl {
+            is_pub,
+            is_trusted,
+            layout,
+            name,
+            type_params,
+            body: .Record(fields),
+            span: sp,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Const, Fn, Script, Test, Fuzz Declarations
+// ---------------------------------------------------------------------------
+
+priv fn Parser.parse_param_list(mut p: Parser) -> Vec<Param> fails { CompileError } {
+    let _ = p.expect(TK_LPAREN)?
+    let params = Vec.new<Param>()
+    while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+        let ntok = p.expect(TK_LOWER_IDENT)?
+        let _ = p.expect(TK_COLON)?
+        let ty = p.parse_type_expr()?
+        params.push(Param { name: p.text(ntok), ty, span: ntok.span(p.file_id) })
+        if p.peek_kind() == TK_COMMA {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect(TK_RPAREN)?
+    params
+}
+
+priv fn Parser.parse_const_decl(mut p: Parser, is_pub: bool) fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_KW_CONST)?
+    let ntok = p.peek()
+    if ntok.kind != TK_UPPER_IDENT && ntok.kind != TK_LOWER_IDENT {
+        fail .Error(Diag.new(ntok.span(p.file_id), "expected constant name"))
+    }
+    let _ = p.advance()
+    let ty = NO_NODE
+    if p.peek_kind() == TK_COLON {
+        let _ = p.advance()
+        ty = p.parse_type_expr()?
+    }
+    let _ = p.expect(TK_EQ)?
+    let value = p.parse_expr()?
+    p.module.consts.push(ConstDecl { is_pub, name: p.text(ntok), ty, value, span: sp })
+}
+
+priv fn Parser.parse_fn_decl(mut p: Parser, is_pub: bool) fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_KW_FN)?
+    let is_failable = false
+    if p.peek_kind() == TK_QUESTION {
+        let _ = p.advance()
+        is_failable = true
+    }
+    let ntok = p.expect(TK_LOWER_IDENT)?
+    let type_params = p.parse_type_params()?
+    let params = p.parse_param_list()?
+    let ret_ty = NO_NODE
+    if p.peek_kind() == TK_ARROW {
+        let _ = p.advance()
+        ret_ty = p.parse_type_expr()?
+    }
+    let _ = p.expect(TK_COLON)?
+    let body = p.parse_suite()?
+    p.module.fns.push(FnDecl {
+        is_pub,
+        is_failable,
+        name: p.text(ntok),
+        type_params,
+        params,
+        ret_ty,
+        body,
+        span: sp,
+    })
+}
+
+priv fn Parser.parse_script_decl(mut p: Parser) fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_KW_SCRIPT)?
+    let ntok = p.expect(TK_LOWER_IDENT)?
+    let first_params = p.parse_param_list()?
+    let script_params = Vec.new<Param>()
+    let ctx_params = first_params
+    // Support curried script parameters: `script vault(owner: PubKeyHash)(ctx: ScriptContext):`
+    if p.peek_kind() == TK_LPAREN {
+        script_params = move ctx_params
+        ctx_params = p.parse_param_list()?
+    }
+    let _ = p.expect(TK_COLON)?
+    let body = p.parse_suite()?
+    p.module.scripts.push(ScriptDecl {
+        name: p.text(ntok),
+        script_params,
+        ctx_params,
+        body,
+        span: sp,
+    })
+}
+
+priv fn Parser.parse_test_decl(mut p: Parser) fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_KW_TEST)?
+    let ntok = p.expect(TK_STRING)?
+    let raw_bytes = decode_quoted_bytes(p.text(ntok), 0u64, ntok.span(p.file_id))?
+    let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail .Error(Diag.new(ntok.span(p.file_id), "invalid UTF-8 string")) }
+    let _ = p.expect(TK_COLON)?
+    p.skip_newlines()
+    let _ = p.expect(TK_INDENT)?
+    p.skip_newlines()
+
+    let budget = BudgetConstraint.none()
+    if p.peek_kind() == TK_AT {
+        let _ = p.advance()
+        let at_name = p.expect(TK_LOWER_IDENT)?
+        if p.text(at_name) != "budget" {
+            fail .Error(Diag.new(at_name.span(p.file_id), "only @budget(...) is supported inside test blocks"))
+        }
+        let _ = p.expect(TK_LPAREN)?
+        while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+            let ktok = p.expect(TK_LOWER_IDENT)?
+            let key = p.text(ktok)
+            let _ = p.expect(TK_COLON)?
+            let vtok = p.expect(TK_INT)?
+            let val = decode_int_lit(p.text(vtok))
+            if key == "cpu" {
+                budget.has_cpu = true
+                budget.max_cpu = val
+            } else if key == "mem" {
+                budget.has_mem = true
+                budget.max_mem = val
+            } else if key == "size" {
+                budget.has_size = true
+                budget.max_size = val.to_u64()
+            } else {
+                fail .Error(Diag.new(ktok.span(p.file_id), "unknown @budget field '${key}'"))
+            }
+            if p.peek_kind() == TK_COMMA {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(TK_RPAREN)?
+        p.skip_newlines()
+    }
+
+    let stmts = Vec.new<u32>()
+    while p.peek_kind() != TK_DEDENT && p.peek_kind() != TK_EOF {
+        stmts.push(p.parse_stmt()?)
+        p.skip_newlines()
+    }
+    let _ = p.expect(TK_DEDENT)?
+    let body = p.add_expr(.Block { stmts, span: sp })
+    p.module.tests.push(TestDecl { name, budget, body, span: sp })
+}
+
+priv fn Parser.parse_fuzz_decl(mut p: Parser) fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_KW_FUZZ)?
+    let ntok = p.expect(TK_STRING)?
+    let raw_bytes = decode_quoted_bytes(p.text(ntok), 0u64, ntok.span(p.file_id))?
+    let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail .Error(Diag.new(ntok.span(p.file_id), "invalid UTF-8 string")) }
+    let params = p.parse_param_list()?
+    let _ = p.expect(TK_COLON)?
+    let body = p.parse_suite()?
+    p.module.fuzzes.push(FuzzDecl { name, params, body, span: sp })
+}
+
+// ---------------------------------------------------------------------------
+// Suites, Blocks, & Statements
+// ---------------------------------------------------------------------------
+
+priv fn Parser.parse_suite(mut p: Parser) -> u32 fails { CompileError } {
+    if p.peek_kind() == TK_NEWLINE {
+        let sp = p.span()
+        p.skip_newlines()
+        let _ = p.expect(TK_INDENT)?
+        p.skip_newlines()
+        let stmts = Vec.new<u32>()
+        while p.peek_kind() != TK_DEDENT && p.peek_kind() != TK_EOF {
+            stmts.push(p.parse_stmt()?)
+            p.skip_newlines()
+        }
+        let _ = p.expect(TK_DEDENT)?
+        return p.add_expr(.Block { stmts, span: sp })
+    }
+    // Single-line suite: `fn f(x: Int) -> Int: x + 1`
+    p.parse_expr()?
+}
+
+priv fn Parser.parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
+    let sp = p.span()
+    let k = p.peek_kind()
+    if k == TK_KW_LET {
+        let _ = p.advance()
+        let is_fail = false
+        if p.peek_kind() == TK_QUESTION {
+            let _ = p.advance()
+            is_fail = true
+        }
+        let pat = p.parse_pat()?
+        let _ = p.expect(TK_EQ)?
+        let val = p.parse_expr()?
+        if is_fail {
+            return p.add_stmt(.LetFail { pat, value: val, span: sp })
+        }
+        return p.add_stmt(.Let { pat, value: val, span: sp })
+    }
+    if k == TK_KW_ASSERT {
+        let _ = p.advance()
+        let cond = p.parse_expr()?
+        let msg = ""
+        if p.peek_kind() == TK_QUESTION {
+            let _ = p.advance()
+            let mtok = p.expect(TK_STRING)?
+            let mb = decode_quoted_bytes(p.text(mtok), 0u64, mtok.span(p.file_id))?
+            msg = std.text.from_utf8(mb) catch { Malformed => fail .Error(Diag.new(mtok.span(p.file_id), "invalid UTF-8 string")) }
+        }
+        return p.add_stmt(.Assert { cond, msg, span: sp })
+    }
+    if k == TK_KW_ASSUME {
+        let _ = p.advance()
+        let cond = p.parse_expr()?
+        return p.add_stmt(.Assume { cond, span: sp })
+    }
+    let expr = p.parse_expr()?
+    p.add_stmt(.Expr { expr, span: sp })
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+// ---------------------------------------------------------------------------
+
+priv fn Parser.parse_pat(mut p: Parser) -> u32 fails { CompileError } {
+    let sp = p.span()
+    let k = p.peek_kind()
+
+    if k == TK_UNDERSCORE {
+        let _ = p.advance()
+        return p.add_pat(.Wildcard { span: sp })
+    }
+    if k == TK_INT {
+        let t = p.advance()
+        let v = decode_int_lit(p.text(t))
+        return p.add_pat(.IntLit { value: v, span: sp })
+    }
+    if k == TK_MINUS && p.peek_at(1u64) == TK_INT {
+        let _ = p.advance()
+        let t = p.advance()
+        let v = decode_int_lit(p.text(t))
+        return p.add_pat(.IntLit { value: 0i64 - v, span: sp })
+    }
+    if k == TK_KW_TRUE {
+        let _ = p.advance()
+        return p.add_pat(.BoolLit { value: true, span: sp })
+    }
+    if k == TK_KW_FALSE {
+        let _ = p.advance()
+        return p.add_pat(.BoolLit { value: false, span: sp })
+    }
+    if k == TK_HEX_BYTES {
+        let t = p.advance()
+        let b = decode_hex_lit(p.text(t), sp)?
+        return p.add_pat(.BytesLit { value: b, span: sp })
+    }
+    if k == TK_UTF8_BYTES {
+        let t = p.advance()
+        let b = decode_quoted_bytes(p.text(t), 1u64, sp)?
+        return p.add_pat(.BytesLit { value: b, span: sp })
+    }
+    if k == TK_LPAREN {
+        let _ = p.advance()
+        let first = p.parse_pat()?
+        if p.peek_kind() == TK_COMMA {
+            let _ = p.advance()
+            let second = p.parse_pat()?
+            let _ = p.expect(TK_RPAREN)?
+            return p.add_pat(.Pair { fst: first, snd: second, span: sp })
+        }
+        let _ = p.expect(TK_RPAREN)?
+        return first
+    }
+    if k == TK_LBRACKET {
+        let _ = p.advance()
+        let elems = Vec.new<u32>()
+        let tail = NO_NODE
+        while p.peek_kind() != TK_RBRACKET && p.peek_kind() != TK_EOF {
+            elems.push(p.parse_pat()?)
+            if p.peek_kind() == TK_COMMA {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(TK_RBRACKET)?
+        return p.add_pat(.List { elems, tail, span: sp })
+    }
+
+    // Upper-case constructor pattern or module::Ctor(...)
+    if k == TK_UPPER_IDENT || (k == TK_LOWER_IDENT && p.peek_at(1u64) == TK_COLON_COLON) {
+        let path = Vec.new<str>()
+        let t0 = p.advance()
+        path.push(p.text(t0))
+        while p.peek_kind() == TK_COLON_COLON {
+            let _ = p.advance()
+            let seg = p.peek()
+            if seg.kind != TK_UPPER_IDENT && seg.kind != TK_LOWER_IDENT {
+                fail .Error(Diag.new(seg.span(p.file_id), "expected constructor name after `::`"))
+            }
+            let _ = p.advance()
+            path.push(p.text(seg))
+        }
+        let args = Vec.new<u32>()
+        if p.peek_kind() == TK_LPAREN {
+            let _ = p.advance()
+            while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+                args.push(p.parse_pat()?)
+                if p.peek_kind() == TK_COMMA {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(TK_RPAREN)?
+        }
+        return p.add_pat(.Ctor { path, args, span: sp })
+    }
+
+    // Lowercase variable binding (optionally typed: `datum: Pool`)
+    if k == TK_LOWER_IDENT {
+        let t = p.advance()
+        let ty = NO_NODE
+        if p.peek_kind() == TK_COLON {
+            let _ = p.advance()
+            ty = p.parse_type_expr()?
+        }
+        return p.add_pat(.Bind { name: p.text(t), ty, span: sp })
+    }
+
+    fail .Error(Diag.new(sp, "expected pattern, found ${token_kind_name(k)}"))
+}
+
+// ---------------------------------------------------------------------------
+// Expressions (Precedence Climbing + Queries + Multi-line Pipelines)
+// ---------------------------------------------------------------------------
+
+priv fn Parser.parse_expr(mut p: Parser) -> u32 fails { CompileError } {
+    p.parse_fallback()?
+}
+
+/// Deterministic failure fallback: `expr1 else expr2`
+priv fn Parser.parse_fallback(mut p: Parser) -> u32 fails { CompileError } {
+    let lhs = p.parse_pipe()?
+    while p.peek_kind() == TK_KW_ELSE {
+        let sp = p.span()
+        let _ = p.advance()
+        let rhs = p.parse_pipe()?
+        lhs = p.add_expr(.Fallback { lhs, rhs, span: sp })
+    }
+    lhs
+}
+
+/// Pipe-to-last operator: `x |> f(a, b)` (supports multi-line indented pipelines)
+priv fn Parser.parse_pipe(mut p: Parser) -> u32 fails { CompileError } {
+    let lhs = p.parse_or()?
+    let opened_indent = false
+    loop {
+        if p.peek_kind() == TK_PIPE {
+            let sp = p.span()
+            let _ = p.advance()
+            let rhs = p.parse_or()?
+            lhs = p.add_expr(.Pipe { lhs, rhs, span: sp })
+            continue
+        }
+        // Multi-line indented pipe: `\n  |> ...`
+        if p.peek_kind() == TK_NEWLINE && p.peek_at(1u64) == TK_INDENT && p.peek_at(2u64) == TK_PIPE {
+            let _ = p.advance() // NEWLINE
+            let _ = p.advance() // INDENT
+            opened_indent = true
+            let sp = p.span()
+            let _ = p.advance() // |>
+            let rhs = p.parse_or()?
+            lhs = p.add_expr(.Pipe { lhs, rhs, span: sp })
+            continue
+        }
+        if opened_indent && p.peek_kind() == TK_NEWLINE && p.peek_at(1u64) == TK_PIPE {
+            let _ = p.advance() // NEWLINE
+            let sp = p.span()
+            let _ = p.advance() // |>
+            let rhs = p.parse_or()?
+            lhs = p.add_expr(.Pipe { lhs, rhs, span: sp })
+            continue
+        }
+        if !opened_indent && p.peek_kind() == TK_NEWLINE && p.peek_at(1u64) == TK_PIPE {
+            let _ = p.advance() // NEWLINE
+            let sp = p.span()
+            let _ = p.advance() // |>
+            let rhs = p.parse_or()?
+            lhs = p.add_expr(.Pipe { lhs, rhs, span: sp })
+            continue
+        }
+        break
+    }
+    if opened_indent {
+        p.skip_newlines()
+        if p.peek_kind() == TK_DEDENT {
+            let _ = p.advance()
+        }
+    }
+    lhs
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> u32 fails { CompileError } {
+    let lhs = p.parse_and()?
+    while p.peek_kind() == TK_KW_OR {
+        let sp = p.span()
+        let _ = p.advance()
+        p.skip_newlines()
+        let rhs = p.parse_and()?
+        lhs = p.add_expr(.Binary { op: .Or, lhs, rhs, span: sp })
+    }
+    lhs
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> u32 fails { CompileError } {
+    let lhs = p.parse_not()?
+    while p.peek_kind() == TK_KW_AND {
+        let sp = p.span()
+        let _ = p.advance()
+        p.skip_newlines()
+        let rhs = p.parse_not()?
+        lhs = p.add_expr(.Binary { op: .And, lhs, rhs, span: sp })
+    }
+    lhs
+}
+
+priv fn Parser.parse_not(mut p: Parser) -> u32 fails { CompileError } {
+    if p.peek_kind() == TK_KW_NOT {
+        let sp = p.span()
+        let _ = p.advance()
+        let op = p.parse_not()?
+        return p.add_expr(.Unary { op: .Not, operand: op, span: sp })
+    }
+    p.parse_cmp()?
+}
+
+priv fn Parser.parse_cmp(mut p: Parser) -> u32 fails { CompileError } {
+    let lhs = p.parse_concat()?
+    let k = p.peek_kind()
+    if k == TK_EQ_EQ || k == TK_BANG_EQ || k == TK_LT || k == TK_LT_EQ || k == TK_GT || k == TK_GT_EQ || k == TK_KW_IN {
+        let sp = p.span()
+        let _ = p.advance()
+        let rhs = p.parse_concat()?
+        let bop = match k {
+            87 => BinOp.Eq
+            88 => BinOp.Neq
+            89 => BinOp.Lt
+            90 => BinOp.LtEq
+            91 => BinOp.Gt
+            92 => BinOp.GtEq
+            _ => BinOp.In
+        }
+        return p.add_expr(.Binary { op: bop, lhs, rhs, span: sp })
+    }
+    lhs
+}
+
+priv fn Parser.parse_concat(mut p: Parser) -> u32 fails { CompileError } {
+    let lhs = p.parse_add()?
+    while p.peek_kind() == TK_PLUS_PLUS {
+        let sp = p.span()
+        let _ = p.advance()
+        let rhs = p.parse_add()?
+        lhs = p.add_expr(.Binary { op: .Concat, lhs, rhs, span: sp })
+    }
+    lhs
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> u32 fails { CompileError } {
+    let lhs = p.parse_mul()?
+    loop {
+        let k = p.peek_kind()
+        if k == TK_PLUS {
+            let sp = p.span()
+            let _ = p.advance()
+            let rhs = p.parse_mul()?
+            lhs = p.add_expr(.Binary { op: .Add, lhs, rhs, span: sp })
+        } else if k == TK_MINUS {
+            let sp = p.span()
+            let _ = p.advance()
+            let rhs = p.parse_mul()?
+            lhs = p.add_expr(.Binary { op: .Sub, lhs, rhs, span: sp })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> u32 fails { CompileError } {
+    let lhs = p.parse_unary()?
+    loop {
+        let k = p.peek_kind()
+        if k == TK_STAR {
+            let sp = p.span()
+            let _ = p.advance()
+            let rhs = p.parse_unary()?
+            lhs = p.add_expr(.Binary { op: .Mul, lhs, rhs, span: sp })
+        } else if k == TK_SLASH {
+            let sp = p.span()
+            let _ = p.advance()
+            let rhs = p.parse_unary()?
+            lhs = p.add_expr(.Binary { op: .Quot, lhs, rhs, span: sp })
+        } else if k == TK_PERCENT {
+            let sp = p.span()
+            let _ = p.advance()
+            let rhs = p.parse_unary()?
+            lhs = p.add_expr(.Binary { op: .Rem, lhs, rhs, span: sp })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> u32 fails { CompileError } {
+    if p.peek_kind() == TK_MINUS {
+        let sp = p.span()
+        let _ = p.advance()
+        let operand = p.parse_unary()?
+        return p.add_expr(.Unary { op: .Neg, operand, span: sp })
+    }
+    p.parse_postfix()?
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> u32 fails { CompileError } {
+    let expr = p.parse_primary()?
+    loop {
+        let k = p.peek_kind()
+        if k == TK_DOT {
+            let sp = p.span()
+            let _ = p.advance()
+            let ftok = p.peek()
+            if ftok.kind != TK_LOWER_IDENT && !(ftok.kind >= 20u8 && ftok.kind <= 52u8) {
+                fail .Error(Diag.new(ftok.span(p.file_id), "expected field or member name after `.`"))
+            }
+            let _ = p.advance()
+            expr = p.add_expr(.Field { target: expr, name: p.text(ftok), span: sp })
+            continue
+        }
+        if k == TK_LPAREN {
+            let sp = p.span()
+            let _ = p.advance()
+            let args = Vec.new<u32>()
+            while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+                args.push(p.parse_expr()?)
+                if p.peek_kind() == TK_COMMA {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(TK_RPAREN)?
+            expr = p.add_expr(.Call { callee: expr, args, span: sp })
+            continue
+        }
+        if k == TK_LBRACKET {
+            let sp = p.span()
+            let _ = p.advance()
+            let first = p.parse_expr()?
+            if p.peek_kind() == TK_COMMA {
+                let _ = p.advance()
+                let second = p.parse_expr()?
+                let _ = p.expect(TK_RBRACKET)?
+                expr = p.add_expr(.ValueIndex { target: expr, policy: first, token: second, span: sp })
+            } else {
+                let _ = p.expect(TK_RBRACKET)?
+                let guard = NO_NODE
+                if p.peek_kind() == TK_KW_WHERE {
+                    let _ = p.advance()
+                    guard = p.parse_where_body()?
+                }
+                expr = p.add_expr(.Index { target: expr, index: first, guard, span: sp })
+            }
+            continue
+        }
+        break
+    }
+    expr
+}
+
+/// Parse a `where` predicate body (either inline or indented multi-line).
+priv fn Parser.parse_where_body(mut p: Parser) -> u32 fails { CompileError } {
+    if p.peek_kind() == TK_NEWLINE {
+        p.skip_newlines()
+        let _ = p.expect(TK_INDENT)?
+        p.skip_newlines()
+        let pred = p.parse_expr()?
+        p.skip_newlines()
+        let _ = p.expect(TK_DEDENT)?
+        return pred
+    }
+    p.parse_expr()?
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { CompileError } {
+    let sp = p.span()
+    let k = p.peek_kind()
+
+    if k == TK_INT {
+        let t = p.advance()
+        let v = decode_int_lit(p.text(t))
+        return p.add_expr(.IntLit { value: v, span: sp })
+    }
+    if k == TK_KW_TRUE {
+        let _ = p.advance()
+        return p.add_expr(.BoolLit { value: true, span: sp })
+    }
+    if k == TK_KW_FALSE {
+        let _ = p.advance()
+        return p.add_expr(.BoolLit { value: false, span: sp })
+    }
+    if k == TK_HEX_BYTES {
+        let t = p.advance()
+        let b = decode_hex_lit(p.text(t), sp)?
+        return p.add_expr(.BytesLit { value: b, span: sp })
+    }
+    if k == TK_UTF8_BYTES {
+        let t = p.advance()
+        let b = decode_quoted_bytes(p.text(t), 1u64, sp)?
+        return p.add_expr(.BytesLit { value: b, span: sp })
+    }
+    if k == TK_STRING {
+        let t = p.advance()
+        let b = decode_quoted_bytes(p.text(t), 0u64, sp)?
+        let s = std.text.from_utf8(b) catch { Malformed => fail .Error(Diag.new(sp, "invalid UTF-8 string")) }
+        return p.add_expr(.StrLit { value: s, span: sp })
+    }
+    if k == TK_UNDERSCORE {
+        let _ = p.advance()
+        return p.add_expr(.Hole { span: sp })
+    }
+
+    // `if cond: then_br else: else_br`
+    if k == TK_KW_IF {
+        return p.parse_if_expr()?
+    }
+
+    // `match scrut:`
+    if k == TK_KW_MATCH {
+        return p.parse_match_expr()?
+    }
+
+    // First-class queries: `some`, `only`, `all`, `none`, `sum`, `count`, `fold`
+    if k == TK_KW_SOME || k == TK_KW_ONLY || k == TK_KW_ALL || k == TK_KW_NONE
+        || k == TK_KW_SUM || k == TK_KW_COUNT || k == TK_KW_FOLD
+    {
+        return p.parse_query_expr()?
+    }
+
+    // List literal `[e0, e1, ...]`
+    if k == TK_LBRACKET {
+        let _ = p.advance()
+        let elems = Vec.new<u32>()
+        while p.peek_kind() != TK_RBRACKET && p.peek_kind() != TK_EOF {
+            elems.push(p.parse_expr()?)
+            if p.peek_kind() == TK_COMMA {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let _ = p.expect(TK_RBRACKET)?
+        return p.add_expr(.ListLit { elems, span: sp })
+    }
+
+    // Parenthesized expr, unit `()`, pair `(a, b)`, or multi-param lambda `(a, b) -> body`
+    if k == TK_LPAREN {
+        if p.looks_like_paren_lambda() {
+            return p.parse_paren_lambda()?
+        }
+        let _ = p.advance()
+        if p.peek_kind() == TK_RPAREN {
+            let _ = p.advance()
+            return p.add_expr(.UnitLit { span: sp })
+        }
+        let first = p.parse_expr()?
+        if p.peek_kind() == TK_COMMA {
+            let _ = p.advance()
+            let second = p.parse_expr()?
+            let _ = p.expect(TK_RPAREN)?
+            return p.add_expr(.PairLit { fst: first, snd: second, span: sp })
+        }
+        let _ = p.expect(TK_RPAREN)?
+        return first
+    }
+
+    // Single-param lambda `x -> body`
+    if k == TK_LOWER_IDENT && p.peek_at(1u64) == TK_ARROW {
+        let pt = p.advance()
+        let _ = p.advance() // ->
+        let body = p.parse_expr()?
+        let params = Vec.new<LambdaParam>()
+        params.push(LambdaParam { name: p.text(pt), ty: NO_NODE, span: pt.span(p.file_id) })
+        return p.add_expr(.Lambda { params, body, span: sp })
+    }
+
+    // Type/constructor path (`Option::Some`, `v4::Spend`, `Escrow { ... }`)
+    if k == TK_UPPER_IDENT || (k == TK_LOWER_IDENT && p.peek_at(1u64) == TK_COLON_COLON) {
+        let segs = Vec.new<str>()
+        let t0 = p.advance()
+        segs.push(p.text(t0))
+        while p.peek_kind() == TK_COLON_COLON {
+            let _ = p.advance()
+            let seg = p.peek()
+            if seg.kind != TK_UPPER_IDENT && seg.kind != TK_LOWER_IDENT {
+                fail .Error(Diag.new(seg.span(p.file_id), "expected identifier after `::`"))
+            }
+            let _ = p.advance()
+            segs.push(p.text(seg))
+        }
+        if p.peek_kind() == TK_LBRACE {
+            let _ = p.advance()
+            let fields = Vec.new<FieldInit>()
+            while p.peek_kind() != TK_RBRACE && p.peek_kind() != TK_EOF {
+                let ftok = p.expect(TK_LOWER_IDENT)?
+                let fname = p.text(ftok)
+                let fval = NO_NODE
+                if p.peek_kind() == TK_COLON {
+                    let _ = p.advance()
+                    fval = p.parse_expr()?
+                } else {
+                    // Shorthand `Escrow { seller, price }`
+                    fval = p.add_expr(.Var { name: fname.clone(), span: ftok.span(p.file_id) })
+                }
+                fields.push(FieldInit { name: fname, value: fval, span: ftok.span(p.file_id) })
+                if p.peek_kind() == TK_COMMA {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(TK_RBRACE)?
+            return p.add_expr(.RecordLit { path: segs, fields, span: sp })
+        }
+        return p.add_expr(.Path { segs, span: sp })
+    }
+
+    // Plain variable
+    if k == TK_LOWER_IDENT {
+        let t = p.advance()
+        return p.add_expr(.Var { name: p.text(t), span: sp })
+    }
+
+    fail .Error(Diag.new(sp, "expected expression, found ${token_kind_name(k)}"))
+}
+
+priv fn Parser.looks_like_paren_lambda(p: Parser) -> bool {
+    let i = p.pos + 1u64
+    let depth: u32 = 1u32
+    while i < p.tokens.len() && depth > 0u32 {
+        let k = p.tokens[i].kind
+        if k == TK_LPAREN {
+            depth += 1u32
+        } else if k == TK_RPAREN {
+            depth -= 1u32
+        }
+        i += 1u64
+    }
+    if i < p.tokens.len() && p.tokens[i].kind == TK_ARROW {
+        return true
+    }
+    false
+}
+
+priv fn Parser.parse_paren_lambda(mut p: Parser) -> u32 fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_LPAREN)?
+    let params = Vec.new<LambdaParam>()
+    while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+        let ntok = p.expect(TK_LOWER_IDENT)?
+        let ty = NO_NODE
+        if p.peek_kind() == TK_COLON {
+            let _ = p.advance()
+            ty = p.parse_type_expr()?
+        }
+        params.push(LambdaParam { name: p.text(ntok), ty, span: ntok.span(p.file_id) })
+        if p.peek_kind() == TK_COMMA {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect(TK_RPAREN)?
+    let _ = p.expect(TK_ARROW)?
+    let body = p.parse_expr()?
+    p.add_expr(.Lambda { params, body, span: sp })
+}
+
+priv fn Parser.parse_if_expr(mut p: Parser) -> u32 fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_KW_IF)?
+    let cond = p.parse_expr()?
+    let _ = p.expect(TK_COLON)?
+    let then_br = p.parse_suite()?
+    p.skip_newlines()
+    let _ = p.expect(TK_KW_ELSE)?
+    let else_br = if p.peek_kind() == TK_KW_IF {
+        p.parse_if_expr()?
+    } else {
+        let _ = p.expect(TK_COLON)?
+        p.parse_suite()?
+    }
+    p.add_expr(.If { cond, then_br, else_br, span: sp })
+}
+
+priv fn Parser.parse_match_expr(mut p: Parser) -> u32 fails { CompileError } {
+    let sp = p.span()
+    let _ = p.expect(TK_KW_MATCH)?
+    let scrut = p.parse_expr()?
+    let _ = p.expect(TK_COLON)?
+    p.skip_newlines()
+    let _ = p.expect(TK_INDENT)?
+    p.skip_newlines()
+    let arms = Vec.new<MatchArm>()
+    while p.peek_kind() != TK_DEDENT && p.peek_kind() != TK_EOF {
+        let asp = p.span()
+        let pat = p.parse_pat()?
+        let guard = NO_NODE
+        if p.peek_kind() == TK_KW_IF {
+            let _ = p.advance()
+            guard = p.parse_expr()?
+        }
+        let _ = p.expect(TK_ARROW)?
+        let body = p.parse_suite()?
+        arms.push(MatchArm { pat, guard, body, span: asp })
+        p.skip_newlines()
+    }
+    let _ = p.expect(TK_DEDENT)?
+    p.add_expr(.Match { scrut, arms, span: sp })
+}
+
+/// Parse all 7 first-class Nash query forms:
+/// - `some x in xs [by idx] where P`
+/// - `only x in xs where P`
+/// - `all x in xs: P`
+/// - `none x in xs where P`
+/// - `sum expr for x in xs [where P]`
+/// - `count x in xs [where P]`
+/// - `fold init with acc, x in xs [where P]: step`
+priv fn Parser.parse_query_expr(mut p: Parser) -> u32 fails { CompileError } {
+    let sp = p.span()
+    let k = p.advance().kind
+
+    if k == TK_KW_SOME || k == TK_KW_ONLY || k == TK_KW_NONE {
+        let qk = if k == TK_KW_SOME {
+            QueryKind.Some
+        } else if k == TK_KW_ONLY {
+            QueryKind.Only
+        } else {
+            QueryKind.None
+        }
+        let vtok = p.expect(TK_LOWER_IDENT)?
+        let _ = p.expect(TK_KW_IN)?
+        let source = p.parse_postfix()?
+        let by_index = NO_NODE
+        if k == TK_KW_SOME && p.peek_kind() == TK_KW_BY {
+            let _ = p.advance()
+            by_index = p.parse_postfix()?
+        }
+        let _ = p.expect(TK_KW_WHERE)?
+        let pred = p.parse_where_body()?
+        return p.add_expr(.Query {
+            kind: qk,
+            var_name: p.text(vtok),
+            acc_name: "",
+            init_expr: NO_NODE,
+            source,
+            by_index,
+            predicate: pred,
+            body_expr: NO_NODE,
+            span: sp,
+        })
+    }
+
+    if k == TK_KW_ALL {
+        let vtok = p.expect(TK_LOWER_IDENT)?
+        let _ = p.expect(TK_KW_IN)?
+        let source = p.parse_postfix()?
+        let _ = p.expect(TK_COLON)?
+        let pred = p.parse_where_body()?
+        return p.add_expr(.Query {
+            kind: .All,
+            var_name: p.text(vtok),
+            acc_name: "",
+            init_expr: NO_NODE,
+            source,
+            by_index: NO_NODE,
+            predicate: pred,
+            body_expr: NO_NODE,
+            span: sp,
+        })
+    }
+
+    if k == TK_KW_COUNT {
+        let vtok = p.expect(TK_LOWER_IDENT)?
+        let _ = p.expect(TK_KW_IN)?
+        let source = p.parse_postfix()?
+        let pred = NO_NODE
+        let opened = false
+        if p.peek_kind() == TK_NEWLINE && p.peek_at(1u64) == TK_INDENT && p.peek_at(2u64) == TK_KW_WHERE {
+            let _ = p.advance()
+            let _ = p.advance()
+            opened = true
+        }
+        if p.peek_kind() == TK_KW_WHERE {
+            let _ = p.advance()
+            pred = p.parse_where_body()?
+        }
+        if opened {
+            p.skip_newlines()
+            if p.peek_kind() == TK_DEDENT { let _ = p.advance() }
+        }
+        return p.add_expr(.Query {
+            kind: .Count,
+            var_name: p.text(vtok),
+            acc_name: "",
+            init_expr: NO_NODE,
+            source,
+            by_index: NO_NODE,
+            predicate: pred,
+            body_expr: NO_NODE,
+            span: sp,
+        })
+    }
+
+    if k == TK_KW_SUM {
+        let body_expr = p.parse_add()?
+        let opened = false
+        if p.peek_kind() == TK_NEWLINE && p.peek_at(1u64) == TK_INDENT && p.peek_at(2u64) == TK_KW_FOR {
+            let _ = p.advance()
+            let _ = p.advance()
+            opened = true
+        }
+        let _ = p.expect(TK_KW_FOR)?
+        let vtok = p.expect(TK_LOWER_IDENT)?
+        let _ = p.expect(TK_KW_IN)?
+        let source = p.parse_postfix()?
+        let pred = NO_NODE
+        if opened && p.peek_kind() == TK_NEWLINE && p.peek_at(1u64) == TK_KW_WHERE {
+            let _ = p.advance()
+        } else if !opened && p.peek_kind() == TK_NEWLINE && p.peek_at(1u64) == TK_INDENT && p.peek_at(2u64) == TK_KW_WHERE {
+            let _ = p.advance()
+            let _ = p.advance()
+            opened = true
+        }
+        if p.peek_kind() == TK_KW_WHERE {
+            let _ = p.advance()
+            pred = p.parse_where_body()?
+        }
+        if opened {
+            p.skip_newlines()
+            if p.peek_kind() == TK_DEDENT { let _ = p.advance() }
+        }
+        return p.add_expr(.Query {
+            kind: .Sum,
+            var_name: p.text(vtok),
+            acc_name: "",
+            init_expr: NO_NODE,
+            source,
+            by_index: NO_NODE,
+            predicate: pred,
+            body_expr,
+            span: sp,
+        })
+    }
+
+    // `fold init with acc, x in xs [where P]: step`
+    let init_expr = p.parse_add()?
+    let _ = p.expect(TK_KW_WITH)?
+    let acc_tok = p.expect(TK_LOWER_IDENT)?
+    let _ = p.expect(TK_COMMA)?
+    let var_tok = p.expect(TK_LOWER_IDENT)?
+    let _ = p.expect(TK_KW_IN)?
+    let source = p.parse_postfix()?
+    let pred = NO_NODE
+    if p.peek_kind() == TK_KW_WHERE {
+        let _ = p.advance()
+        pred = p.parse_expr()?
+    }
+    let _ = p.expect(TK_COLON)?
+    let step = p.parse_suite()?
+    p.add_expr(.Query {
+        kind: .Fold,
+        var_name: p.text(var_tok),
+        acc_name: p.text(acc_tok),
+        init_expr,
+        source,
+        by_index: NO_NODE,
+        predicate: pred,
+        body_expr: step,
+        span: sp,
+    })
+}

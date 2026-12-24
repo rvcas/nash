@@ -1,5 +1,4 @@
-/// Nash workspace: a programming language on top of Untyped Plutus Core (UPLC),
-/// starting with a data-oriented UPLC virtual machine written in Blood.
+/// Nash workspace: a data-oriented UPLC virtual machine and the Nash compiler written in Blood.
 Workspace {
-    members: ["packages/uplc"]
+    members: ["packages/uplc", "packages/nash"]
 }

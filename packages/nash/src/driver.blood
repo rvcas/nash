@@ -1,0 +1,168 @@
+namespace nash
+
+/// Execution outcome of running a compiled Nash script or test on `packages/uplc`.
+pub struct RunOutcome {
+    pub passed: bool,
+    pub error_msg: str,
+    pub cpu: i64,
+    pub mem: i64,
+    pub steps: u64,
+    pub flat_bytes: u64,
+}
+
+/// Result of running a single Nash `test "..."` declaration (including `@budget` verification).
+pub struct TestRunResult {
+    pub name: str,
+    pub passed: bool,
+    pub budget_ok: bool,
+    pub reason: str,
+    pub cpu: i64,
+    pub mem: i64,
+    pub steps: u64,
+    pub flat_bytes: u64,
+}
+
+/// Source module descriptor `(module_path, source_text)`.
+pub struct SourceUnit {
+    pub module_path: str,
+    pub src: str,
+}
+
+/// Parse and typecheck a single Nash source string as root module `~`.
+pub fn check_source(src: str) -> CheckedProgram fails { CompileError } {
+    let parsed = parse_module(0u32, "~", src)?
+    let mods = Vec.new<ParsedModule>()
+    mods.push(move parsed)
+    check_modules(move mods)?
+}
+
+/// Parse and typecheck multiple Nash modules together.
+pub fn check_sources(units: [SourceUnit]) -> CheckedProgram fails { CompileError } {
+    let mods = Vec.with_capacity<ParsedModule>(units.len())
+    for i in 0..units.len() {
+        let pm = parse_module(i.to_u32(), units[i].module_path, units[i].src)?
+        mods.push(move pm)
+    }
+    check_modules(move mods)?
+}
+
+/// Compile every `script` in a single Nash source string to UPLC 1.2 + Flat bytes.
+pub fn compile_source_scripts(src: str, opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
+    let prog = check_source(src)?
+    compile_all_scripts(move prog, opts)?
+}
+
+/// Compile every `script` across multiple Nash modules to UPLC 1.2 + Flat bytes.
+pub fn compile_sources_scripts(units: [SourceUnit], opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
+    let prog = check_sources(units)?
+    compile_all_scripts(move prog, opts)?
+}
+
+/// Default Plutus V4 (Dijkstra) execution budget (mainnet per-tx cap: 10B CPU / 14M Mem).
+pub fn default_eval_budget() -> uplc.ExBudget {
+    uplc.ExBudget { cpu: 10_000_000_000i64, mem: 14_000_000i64 }
+}
+
+/// Evaluate a compiled Nash script Flat binary applied to CBOR `Data` arguments on our embedded
+/// `packages/uplc` V4 VM (verifying full Flat roundtrip!).
+pub fn eval_flat_script(
+    flat_bytes: [u8],
+    mut arena: uplc.VmArena,
+    data_args: [uplc.Val],
+) -> RunOutcome {
+    let ast = uplc.flat_decode(flat_bytes, mut arena, true) catch {
+        err => return RunOutcome {
+            passed: false,
+            error_msg: "flat decode failed: ${std.text.show(err)}",
+            cpu: 0i64,
+            mem: 0i64,
+            steps: 0u64,
+            flat_bytes: flat_bytes.len(),
+        }
+    }
+    // Apply each argument `(apply ... (const arg_i))`
+    let root = ast.root
+    for i in 0..data_args.len() {
+        let arg_node = ast.add_const(data_args[i])
+        root = ast.add_apply(root, arg_node)
+    }
+    ast.root = root
+    let ir = uplc.compile_ir(ast, true)
+    let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
+    let init_budget = default_eval_budget()
+    provide { uplc.PureCrypto } {
+        let res = uplc.run_ir_with_model(ir, mut arena, init_budget, cm) catch {
+            err => return RunOutcome {
+                passed: false,
+                error_msg: "uplc eval failed: ${std.text.show(err)}",
+                cpu: 0i64,
+                mem: 0i64,
+                steps: 0u64,
+                flat_bytes: flat_bytes.len(),
+            }
+        }
+        RunOutcome {
+            passed: true,
+            error_msg: "",
+            cpu: res.spent.cpu,
+            mem: res.spent.mem,
+            steps: res.steps,
+            flat_bytes: flat_bytes.len(),
+        }
+    }
+}
+
+priv fn execute_compiled_tests(compiled: [CompiledTest]) -> Vec<TestRunResult> {
+    let results = Vec.with_capacity<TestRunResult>(compiled.len())
+    for i in 0..compiled.len() {
+        let tname = compiled[i].artifact.name.clone()
+        let budget = compiled[i].budget
+        let flat_len = compiled[i].artifact.flat_bytes.len()
+        let eval_arena = uplc.VmArena.new()
+        let outcome = eval_flat_script(compiled[i].artifact.flat_bytes, mut eval_arena, Vec.new<uplc.Val>())
+
+        let budget_ok = true
+        let reason = ""
+        if !outcome.passed {
+            reason = outcome.error_msg.clone()
+        } else {
+            if budget.has_cpu && outcome.cpu > budget.max_cpu {
+                budget_ok = false
+                reason = "CPU budget exceeded: ${std.text.show(outcome.cpu)} > ${std.text.show(budget.max_cpu)}"
+            }
+            if budget.has_mem && outcome.mem > budget.max_mem {
+                budget_ok = false
+                reason = "Mem budget exceeded: ${std.text.show(outcome.mem)} > ${std.text.show(budget.max_mem)}"
+            }
+            if budget.has_size && flat_len > budget.max_size {
+                budget_ok = false
+                reason = "Flat size budget exceeded: ${std.text.show(flat_len)}B > ${std.text.show(budget.max_size)}B"
+            }
+        }
+        results.push(TestRunResult {
+            name: tname,
+            passed: outcome.passed && budget_ok,
+            budget_ok,
+            reason,
+            cpu: outcome.cpu,
+            mem: outcome.mem,
+            steps: outcome.steps,
+            flat_bytes: flat_len,
+        })
+    }
+    results
+}
+
+/// Compile and execute all `test "..."` declarations in a single Nash source string.
+pub fn run_source_tests(src: str, opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
+    let prog = check_source(src)?
+    let compiled = compile_all_tests(move prog, opts)?
+    execute_compiled_tests(compiled)
+}
+
+/// Compile and execute all `test "..."` declarations across multiple Nash modules.
+pub fn run_sources_tests(units: [SourceUnit], opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
+    let prog = check_sources(units)?
+    let compiled = compile_all_tests(move prog, opts)?
+    execute_compiled_tests(compiled)
+}

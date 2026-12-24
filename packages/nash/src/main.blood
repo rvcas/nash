@@ -1,0 +1,215 @@
+namespace nash
+
+priv fn println(msg: str) needs { std.sys.Stdio } {
+    let line = std.bytes.of_str("${msg}\n")
+    let _ = std.sys.Stdio.write_out(line) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("nash: stdout write error")
+        }
+    }
+}
+
+/// Load a project directory containing `nash.json` + `<src>/*.nash` modules.
+priv fn load_project_dir(dir: str) -> (NashConfig, Vec<SourceUnit>) needs { std.sys.Fs } fails { CompileError } {
+    let cfg_path = std.path.join(dir, "nash.json")
+    let cfg_text = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${cfg_path}"))
+        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${cfg_path}"))
+    }
+    let cfg = NashConfig.from_json(cfg_text)?
+    let src_dir = std.path.join(dir, cfg.src)
+    let units = Vec.new<SourceUnit>()
+    collect_nash_files(src_dir, "~", mut units)?
+    (cfg, units)
+}
+
+priv fn collect_nash_files(dir: str, mod_prefix: str, mut units: Vec<SourceUnit>) needs { std.sys.Fs } fails { CompileError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory ${dir}"))
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let full = std.path.join(dir, name)
+        if entries[i].kind == .Dir {
+            collect_nash_files(full, "${mod_prefix}/${name}", mut units)?
+        } else if name.ends_with(".nash") {
+            let src = std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${full}"))
+                std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${full}"))
+            }
+            let mod_path = if name == "mod.nash" {
+                mod_prefix.clone()
+            } else {
+                let stem_len = name.len() - 5u64
+                let stem = name[0..stem_len].clone()
+                "${mod_prefix}/${stem}"
+            }
+            units.push(SourceUnit { module_path: mod_path, src })
+        }
+    }
+}
+
+/// CLI entry point:
+/// - `nash check <file.nash | project_dir>`
+/// - `nash build <file.nash | project_dir> [--release] [--optimize balanced|budget|size]`
+/// - `nash test <file.nash | project_dir> [--release]`
+pub fn main() needs { std.sys.Host } {
+    let argv = std.os.args()
+    if argv.len() < 2u64 {
+        println("usage: nash <check|build|test> <file.nash|dir> [--release] [--optimize balanced|budget|size]")
+        return
+    }
+    let cmd = argv[0].clone()
+    let path = argv[1].clone()
+    let release = false
+    let profile_override = ""
+    let i: u64 = 2u64
+    while i < argv.len() {
+        if argv[i] == "--release" {
+            release = true
+        } else if argv[i] == "--optimize" && i + 1u64 < argv.len() {
+            profile_override = argv[i + 1u64].clone()
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    let is_single_file = path.ends_with(".nash")
+    let opts = if release { CodegenOpts.release_balanced() } else { CodegenOpts.dev() }
+
+    if is_single_file {
+        let src = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => {
+                println("error: failed to read ${path}")
+                return
+            }
+            std.Malformed { .. } => {
+                println("error: invalid UTF-8 in ${path}")
+                return
+            }
+        }
+        if profile_override != "" {
+            opts.profile = parse_optimize_profile(profile_override) catch {
+                CompileError.Error(d) => {
+                    println("error: ${d.msg}")
+                    return
+                }
+            }
+        }
+        if cmd == "check" {
+            let _ = check_source(src) catch {
+                CompileError.Error(d) => {
+                    println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
+                    return
+                }
+            }
+            println("ok: ${path}")
+            return
+        }
+        if cmd == "build" {
+            let arts = compile_source_scripts(src, opts) catch {
+                CompileError.Error(d) => {
+                    println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
+                    return
+                }
+            }
+            for k in 0..arts.len() {
+                println(
+                    "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())} bytes (UPLC 1.2 Flat, fused_queries=${std.text.show(arts[k].fused_query_count)})",
+                )
+            }
+            return
+        }
+        if cmd == "test" {
+            let results = run_source_tests(src, opts) catch {
+                CompileError.Error(d) => {
+                    println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
+                    return
+                }
+            }
+            let passed: u64 = 0u64
+            for k in 0..results.len() {
+                let r = results[k]
+                if r.passed {
+                    passed += 1u64
+                    println(
+                        "  PASS ${r.name}  (cpu=${std.text.show(r.cpu)}, mem=${std.text.show(r.mem)}, size=${std.text.show(r.flat_bytes)}B)",
+                    )
+                } else {
+                    println("  FAIL ${r.name}: ${r.reason}")
+                }
+            }
+            println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+            return
+        }
+        println("unknown command '${cmd}'; expected check, build, or test")
+        return
+    }
+
+    let (cfg, units) = load_project_dir(path) catch {
+        CompileError.Error(d) => {
+            println("error: ${d.msg}")
+            return
+        }
+    }
+    opts.profile = cfg.optimize
+    if profile_override != "" {
+        opts.profile = parse_optimize_profile(profile_override) catch {
+            CompileError.Error(d) => {
+                println("error: ${d.msg}")
+                return
+            }
+        }
+    }
+
+    if cmd == "check" {
+        let _ = check_sources(units) catch {
+            CompileError.Error(d) => {
+                println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
+                return
+            }
+        }
+        println("ok: ${path}")
+        return
+    }
+
+    if cmd == "build" {
+        let arts = compile_sources_scripts(units, opts) catch {
+            CompileError.Error(d) => {
+                println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
+                return
+            }
+        }
+        for k in 0..arts.len() {
+            println(
+                "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())} bytes (UPLC 1.2 Flat, fused_queries=${std.text.show(arts[k].fused_query_count)})",
+            )
+        }
+        return
+    }
+
+    if cmd == "test" {
+        let results = run_sources_tests(units, opts) catch {
+            CompileError.Error(d) => {
+                println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
+                return
+            }
+        }
+        let passed: u64 = 0u64
+        for k in 0..results.len() {
+            let r = results[k]
+            if r.passed {
+                passed += 1u64
+                println(
+                    "  PASS ${r.name}  (cpu=${std.text.show(r.cpu)}, mem=${std.text.show(r.mem)}, size=${std.text.show(r.flat_bytes)}B)",
+                )
+            } else {
+                println("  FAIL ${r.name}: ${r.reason}")
+            }
+        }
+        println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+        return
+    }
+
+    println("unknown command '${cmd}'; expected check, build, or test")
+}

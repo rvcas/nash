@@ -1,0 +1,354 @@
+namespace nash
+
+/// Nash compiler internal type representation (flat indexed in `TypeEnv.tys`).
+pub enum Ty {
+    Int,
+    Bytes,
+    Bool,
+    String,
+    Data,
+    Unit,
+    Value,
+    BlsG1,
+    BlsG2,
+    BlsMl,
+    List(u32),
+    Array(u32),
+    Pair(u32, u32),
+    Option(u32),
+    /// User-defined record, enum, or `distinct` newtype (indexed into `TypeEnv.defs`).
+    Named(u32, Vec<u32>),
+    /// Function type with 1-bit failure effect (`total` vs `fail`).
+    Fn {
+        params: Vec<u32>,
+        ret: u32,
+        failable: bool,
+    },
+    /// Unification type variable (index into `TypeEnv.vars`).
+    Var(u32),
+}
+
+/// Resolved field definition in a record or enum variant.
+pub struct ResolvedField {
+    pub name: str,
+    pub ty: u32,
+}
+
+/// Resolved enum variant definition (tag = 0, 1, 2, ...).
+pub struct ResolvedVariant {
+    pub name: str,
+    pub tag: u64,
+    pub fields: Vec<ResolvedField>,
+}
+
+/// Kind of user-defined type definition.
+pub enum ResolvedTypeKind {
+    Record(Vec<ResolvedField>),
+    Enum(Vec<ResolvedVariant>),
+    Distinct(u32),
+}
+
+/// Metadata for a resolved user-defined type (available to typechecker & Data projector).
+pub struct ResolvedTypeDef {
+    pub id: u32,
+    pub module_path: str,
+    pub name: str,
+    pub is_pub: bool,
+    pub is_trusted: bool,
+    pub layout: DataLayout,
+    pub type_params: Vec<str>,
+    pub kind: ResolvedTypeKind,
+}
+
+/// Resolved function signature (module fn, script, or stdlib).
+pub struct ResolvedFnSig {
+    pub module_path: str,
+    pub name: str,
+    pub is_pub: bool,
+    pub is_failable: bool,
+    pub param_names: Vec<str>,
+    pub param_tys: Vec<u32>,
+    pub ret_ty: u32,
+    pub fn_idx: u32,
+}
+
+/// Resolved semantic target attached to every AST `ExprId` by the typechecker.
+@derive(Copy, Eq, Show)
+pub enum CallTarget {
+    None,
+    LocalFn(u32),
+    Script(u32),
+    StdlibFn(u32),
+    /// Prelude builtin: 0=holds, 1=opt, 2=fail, 3=validate, 4=script_bytes
+    Prelude(u8),
+    /// Constructor: `(type_def_id, variant_tag)` (for Record, tag = 0)
+    Ctor(u32, u64),
+    /// Option::Some (0) or Option::None (1)
+    OptionCtor(u8),
+    /// Distinct newtype constructor / unwrap
+    DistinctWrap(u32),
+}
+
+/// Per-expression resolved metadata populated during typechecking.
+@derive(Copy)
+pub struct ExprMeta {
+    pub ty: u32,
+    pub failable: bool,
+    pub target: CallTarget,
+    /// Resolved struct field index (for `Expr.Field` on records), or `NO_NODE`.
+    pub field_idx: u32,
+    /// Resolved struct `def_id` (for `Expr.Field` / `RecordLit`), or `NO_NODE`.
+    pub owner_def: u32,
+}
+
+pub fn ExprMeta.empty() -> ExprMeta {
+    ExprMeta {
+        ty: 0u32,
+        failable: false,
+        target: .None,
+        field_idx: NO_NODE,
+        owner_def: NO_NODE,
+    }
+}
+
+/// Pre-allocated primitive type indices in `TypeEnv.tys`.
+pub const TY_NASH_INT: u32 = 0u32
+pub const TY_NASH_BYTES: u32 = 1u32
+pub const TY_NASH_BOOL: u32 = 2u32
+pub const TY_NASH_STRING: u32 = 3u32
+pub const TY_NASH_DATA: u32 = 4u32
+pub const TY_NASH_UNIT: u32 = 5u32
+pub const TY_NASH_VALUE: u32 = 6u32
+pub const TY_NASH_BLS_G1: u32 = 7u32
+pub const TY_NASH_BLS_G2: u32 = 8u32
+pub const TY_NASH_BLS_ML: u32 = 9u32
+
+/// Arena of Nash types + Hindley-Milner union-find table.
+pub struct TypeArena {
+    pub tys: Vec<Ty>,
+    /// Unification links for `Ty.Var(vid)`: `NO_NODE` means unbound, else target `TyId`.
+    pub var_links: Vec<u32>,
+    pub defs: Vec<ResolvedTypeDef>,
+}
+
+pub fn TypeArena.new() -> TypeArena {
+    let tys = Vec.with_capacity<Ty>(128)
+    tys.push(.Int)    // 0
+    tys.push(.Bytes)  // 1
+    tys.push(.Bool)   // 2
+    tys.push(.String) // 3
+    tys.push(.Data)   // 4
+    tys.push(.Unit)   // 5
+    tys.push(.Value)  // 6
+    tys.push(.BlsG1)  // 7
+    tys.push(.BlsG2)  // 8
+    tys.push(.BlsMl)  // 9
+    TypeArena {
+        tys,
+        var_links: Vec.with_capacity<u32>(64),
+        defs: Vec.new<ResolvedTypeDef>(),
+    }
+}
+
+pub fn TypeArena.alloc(mut a: TypeArena, move ty: Ty) -> u32 {
+    let id = a.tys.len().to_u32()
+    a.tys.push(move ty)
+    id
+}
+
+pub fn TypeArena.fresh_var(mut a: TypeArena) -> u32 {
+    let vid = a.var_links.len().to_u32()
+    a.var_links.push(NO_NODE)
+    a.alloc(.Var(vid))
+}
+
+pub fn TypeArena.mk_list(mut a: TypeArena, elem: u32) -> u32 {
+    a.alloc(.List(elem))
+}
+
+pub fn TypeArena.mk_array(mut a: TypeArena, elem: u32) -> u32 {
+    a.alloc(.Array(elem))
+}
+
+pub fn TypeArena.mk_pair(mut a: TypeArena, fst: u32, snd: u32) -> u32 {
+    a.alloc(.Pair(fst, snd))
+}
+
+pub fn TypeArena.mk_option(mut a: TypeArena, inner: u32) -> u32 {
+    a.alloc(.Option(inner))
+}
+
+pub fn TypeArena.mk_fn(mut a: TypeArena, params: Vec<u32>, ret: u32, failable: bool) -> u32 {
+    a.alloc(.Fn { params: params.clone(), ret, failable })
+}
+
+/// Follow unification links to the canonical `TyId`.
+pub fn TypeArena.resolve(a: TypeArena, tid: u32) -> u32 {
+    let cur = tid
+    loop {
+        match a.tys[cur.to_u64()] {
+            .Var(vid) => {
+                let link = a.var_links[vid.to_u64()]
+                if link == NO_NODE {
+                    return cur
+                }
+                cur = link
+            }
+            _ => return cur,
+        }
+    }
+}
+
+/// Unwrap `distinct` newtypes down to their underlying runtime representation type.
+pub fn TypeArena.underlying(a: TypeArena, tid: u32) -> u32 {
+    let cur = a.resolve(tid)
+    loop {
+        match a.tys[cur.to_u64()] {
+            .Named(did, _) => {
+                match a.defs[did.to_u64()].kind {
+                    .Distinct(base) => {
+                        cur = a.resolve(base)
+                    }
+                    _ => return cur,
+                }
+            }
+            _ => return cur,
+        }
+    }
+}
+
+/// Pretty-print a resolved Nash type for diagnostics.
+pub fn TypeArena.format_ty(a: TypeArena, tid: u32) -> str {
+    let r = a.resolve(tid)
+    match a.tys[r.to_u64()] {
+        .Int => "Int"
+        .Bytes => "Bytes"
+        .Bool => "Bool"
+        .String => "String"
+        .Data => "Data"
+        .Unit => "Unit"
+        .Value => "Value"
+        .BlsG1 => "G1"
+        .BlsG2 => "G2"
+        .BlsMl => "MlResult"
+        .List(e) => "List<${a.format_ty(e)}>"
+        .Array(e) => "Array<${a.format_ty(e)}>"
+        .Pair(x, y) => "Pair<${a.format_ty(x)}, ${a.format_ty(y)}>"
+        .Option(e) => "Option<${a.format_ty(e)}>"
+        .Named(did, _) => a.defs[did.to_u64()].name.clone()
+        .Fn { params: _, ret, failable } => {
+            if failable {
+                "fn?(...) -> ${a.format_ty(ret)}"
+            } else {
+                "fn(...) -> ${a.format_ty(ret)}"
+            }
+        }
+        .Var(vid) => "?T${std.text.show(vid)}"
+    }
+}
+
+/// Hindley-Milner type unification with `total <: fail` function subtyping.
+pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { CompileError } {
+    let r1 = a.resolve(t1)
+    let r2 = a.resolve(t2)
+    if r1 == r2 {
+        return
+    }
+    match a.tys[r1.to_u64()] {
+        .Var(v1) => {
+            a.var_links[v1.to_u64()] = r2
+            return
+        }
+        _ => {}
+    }
+    match a.tys[r2.to_u64()] {
+        .Var(v2) => {
+            a.var_links[v2.to_u64()] = r1
+            return
+        }
+        _ => {}
+    }
+
+    // Structural comparison
+    match a.tys[r1.to_u64()] {
+        .Int => match a.tys[r2.to_u64()] { .Int => return, _ => {} }
+        .Bytes => match a.tys[r2.to_u64()] { .Bytes => return, _ => {} }
+        .Bool => match a.tys[r2.to_u64()] { .Bool => return, _ => {} }
+        .String => match a.tys[r2.to_u64()] { .String => return, _ => {} }
+        .Data => match a.tys[r2.to_u64()] { .Data => return, _ => {} }
+        .Unit => match a.tys[r2.to_u64()] { .Unit => return, _ => {} }
+        .Value => match a.tys[r2.to_u64()] { .Value => return, _ => {} }
+        .BlsG1 => match a.tys[r2.to_u64()] { .BlsG1 => return, _ => {} }
+        .BlsG2 => match a.tys[r2.to_u64()] { .BlsG2 => return, _ => {} }
+        .BlsMl => match a.tys[r2.to_u64()] { .BlsMl => return, _ => {} }
+        .List(e1) => match a.tys[r2.to_u64()] {
+            .List(e2) => {
+                a.unify(e1, e2, span)?
+                return
+            }
+            _ => {}
+        }
+        .Array(e1) => match a.tys[r2.to_u64()] {
+            .Array(e2) => {
+                a.unify(e1, e2, span)?
+                return
+            }
+            _ => {}
+        }
+        .Option(e1) => match a.tys[r2.to_u64()] {
+            .Option(e2) => {
+                a.unify(e1, e2, span)?
+                return
+            }
+            _ => {}
+        }
+        .Pair(a1, b1) => match a.tys[r2.to_u64()] {
+            .Pair(a2, b2) => {
+                a.unify(a1, a2, span)?
+                a.unify(b1, b2, span)?
+                return
+            }
+            _ => {}
+        }
+        .Named(d1, args1) => match a.tys[r2.to_u64()] {
+            .Named(d2, args2) => {
+                if d1 == d2 && args1.len() == args2.len() {
+                    let n = args1.len()
+                    let c1 = Vec.with_capacity<u32>(n)
+                    let c2 = Vec.with_capacity<u32>(n)
+                    for i in 0..n {
+                        c1.push(args1[i])
+                        c2.push(args2[i])
+                    }
+                    for i in 0..n {
+                        a.unify(c1[i], c2[i], span)?
+                    }
+                    return
+                }
+            }
+            _ => {}
+        }
+        .Fn { params: p1, ret: ret1, failable: _ } => match a.tys[r2.to_u64()] {
+            .Fn { params: p2, ret: ret2, failable: _ } => {
+                if p1.len() == p2.len() {
+                    let n = p1.len()
+                    let c1 = Vec.with_capacity<u32>(n)
+                    let c2 = Vec.with_capacity<u32>(n)
+                    for i in 0..n {
+                        c1.push(p1[i])
+                        c2.push(p2[i])
+                    }
+                    for i in 0..n {
+                        a.unify(c1[i], c2[i], span)?
+                    }
+                    a.unify(ret1, ret2, span)?
+                    return
+                }
+            }
+            _ => {}
+        }
+        .Var(_) => {}
+    }
+
+    fail .Error(Diag.new(span, "type mismatch: expected `${a.format_ty(r1)}`, found `${a.format_ty(r2)}`"))
+}

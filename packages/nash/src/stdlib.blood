@@ -1,0 +1,265 @@
+namespace nash
+
+/// Lowering strategy for a bundled stdlib builtin function.
+@derive(Copy, Eq, Show)
+pub enum StdLower {
+    /// Direct UPLC builtin with arguments applied in Nash order `(a0, a1, ...)`.
+    Direct(u8),
+    /// Direct UPLC builtin with 2 arguments swapped: Nash `(a0, a1)` -> UPLC `(a1, a0)`.
+    Swap2(u8),
+    /// Direct UPLC builtin with 3 arguments rotated (data-last -> data-first):
+    /// Nash `(a0, a1, a2)` -> UPLC `(a2, a0, a1)`.
+    Rot3LastFirst(u8),
+    /// Special compiler-synthesized lowering (e.g. `pair.fst` via UPLC 1.2 `case`, `value.empty`,
+    /// `bytes.to_int_be` with bool endian flag, `list.head`/`tail`/`is_empty`/`map`/`filter`/`foldl`).
+    Special(u16),
+}
+
+// Special lowering IDs for bundled stdlib ops that map to UPLC 1.2 `case` or constant flags
+pub const SP_INT_ABS: u16 = 1u16
+pub const SP_INT_MIN: u16 = 2u16
+pub const SP_INT_MAX: u16 = 3u16
+pub const SP_INT_TO_BYTES_BE: u16 = 4u16
+pub const SP_INT_TO_BYTES_LE: u16 = 5u16
+pub const SP_BYTES_TO_INT_BE: u16 = 6u16
+pub const SP_BYTES_TO_INT_LE: u16 = 7u16
+pub const SP_BYTES_BITS_AND: u16 = 8u16
+pub const SP_BYTES_BITS_OR: u16 = 9u16
+pub const SP_BYTES_BITS_XOR: u16 = 10u16
+pub const SP_PAIR_FST: u16 = 11u16
+pub const SP_PAIR_SND: u16 = 12u16
+pub const SP_PAIR_SWAP: u16 = 13u16
+pub const SP_LIST_HEAD: u16 = 14u16
+pub const SP_LIST_TAIL: u16 = 15u16
+pub const SP_LIST_IS_EMPTY: u16 = 16u16
+pub const SP_LIST_LENGTH: u16 = 17u16
+pub const SP_LIST_REVERSE: u16 = 18u16
+pub const SP_LIST_MAP: u16 = 19u16
+pub const SP_LIST_FILTER: u16 = 20u16
+pub const SP_LIST_FOLDL: u16 = 21u16
+pub const SP_VALUE_EMPTY: u16 = 22u16
+pub const SP_VALUE_COIN: u16 = 23u16
+pub const SP_VALUE_SUB: u16 = 24u16
+pub const SP_DEBUG_TRACE: u16 = 25u16
+pub const SP_DEBUG_TRACE_ALWAYS: u16 = 26u16
+
+/// Simple descriptor for a bundled stdlib function signature.
+/// Type codes: 'I'=Int, 'B'=Bytes, 'b'=Bool, 'S'=String, 'D'=Data, 'U'=Unit, 'V'=Value,
+/// '1'=BlsG1, '2'=BlsG2, 'M'=BlsMlResult, 'L'=List<A>, 'A'=Array<A>, 'P'=Pair<A,B>,
+/// 'a'=TyVar A, 'c'=TyVar B, 'i'=List<Int>, 'x'=List<Pair<Data,Data>>, 'd'=List<Data>,
+/// 'k'=List<Bytes>, 'f'=fn(A)->B, 'p'=fn(A)->Bool, 'g'=fn(B,A)->B, 'q'=List<B>, 'u'=Pair<Int,List<Data>>,
+/// 'G'=List<BlsG1>, 'H'=List<BlsG2>.
+pub struct StdFnSpec {
+    pub module: str,
+    pub name: str,
+    pub param_codes: str,
+    pub ret_code: str,
+    pub failable: bool,
+    pub lower: StdLower,
+}
+
+/// Check if a bare module path is a known bundled stdlib module.
+pub fn is_bundled_module(path: str) -> bool {
+    path == "int"
+        || path == "bytes"
+        || path == "bytes/bits"
+        || path == "string"
+        || path == "list"
+        || path == "array"
+        || path == "pair"
+        || path == "value"
+        || path == "data"
+        || path == "crypto"
+        || path == "crypto/hash"
+        || path == "crypto/sig"
+        || path == "crypto/bls12_381"
+        || path == "crypto/bls12_381/g1"
+        || path == "crypto/bls12_381/g2"
+        || path == "option"
+        || path == "debug"
+}
+
+priv fn sf(module: str, name: str, failable: bool, param_codes: str, ret_code: str, lower: StdLower) -> StdFnSpec {
+    StdFnSpec {
+        module: module.clone(),
+        name: name.clone(),
+        param_codes: param_codes.clone(),
+        ret_code: ret_code.clone(),
+        failable,
+        lower,
+    }
+}
+
+/// Return the full catalog of bundled stdlib functions (all 106 UPLC 1.2 builtins wrapped data-last).
+pub fn bundled_stdlib_specs() -> Vec<StdFnSpec> {
+    let v = Vec.with_capacity<StdFnSpec>(128)
+
+    // --- int ---
+    v.push(sf("int", "div", true, "II", "I", .Direct(uplc.BI_DIVIDE_INTEGER)))
+    v.push(sf("int", "mod", true, "II", "I", .Direct(uplc.BI_MOD_INTEGER)))
+    v.push(sf("int", "quot", true, "II", "I", .Direct(uplc.BI_QUOTIENT_INTEGER)))
+    v.push(sf("int", "rem", true, "II", "I", .Direct(uplc.BI_REMAINDER_INTEGER)))
+    v.push(sf("int", "exp_mod", true, "III", "I", .Direct(uplc.BI_EXP_MOD_INTEGER)))
+    v.push(sf("int", "abs", false, "I", "I", .Special(SP_INT_ABS)))
+    v.push(sf("int", "min", false, "II", "I", .Special(SP_INT_MIN)))
+    v.push(sf("int", "max", false, "II", "I", .Special(SP_INT_MAX)))
+    v.push(sf("int", "to_bytes_be", true, "II", "B", .Special(SP_INT_TO_BYTES_BE)))
+    v.push(sf("int", "to_bytes_le", true, "II", "B", .Special(SP_INT_TO_BYTES_LE)))
+
+    // --- bytes ---
+    v.push(sf("bytes", "length", false, "B", "I", .Direct(uplc.BI_LENGTH_OF_BYTESTRING)))
+    v.push(sf("bytes", "cons", true, "IB", "B", .Direct(uplc.BI_CONS_BYTESTRING)))
+    v.push(sf("bytes", "slice", false, "IIB", "B", .Direct(uplc.BI_SLICE_BYTESTRING)))
+    v.push(sf("bytes", "index", true, "IB", "I", .Swap2(uplc.BI_INDEX_BYTESTRING)))
+    v.push(sf("bytes", "append", false, "BB", "B", .Direct(uplc.BI_APPEND_BYTESTRING)))
+    v.push(sf("bytes", "to_int_be", false, "B", "I", .Special(SP_BYTES_TO_INT_BE)))
+    v.push(sf("bytes", "to_int_le", false, "B", "I", .Special(SP_BYTES_TO_INT_LE)))
+    v.push(sf("bytes", "from_int_be", true, "II", "B", .Special(SP_INT_TO_BYTES_BE)))
+    v.push(sf("bytes", "from_int_le", true, "II", "B", .Special(SP_INT_TO_BYTES_LE)))
+    v.push(sf("bytes", "to_utf8", true, "B", "S", .Direct(uplc.BI_DECODE_UTF8)))
+    v.push(sf("bytes", "from_utf8", false, "S", "B", .Direct(uplc.BI_ENCODE_UTF8)))
+
+    // --- bytes/bits ---
+    v.push(sf("bytes/bits", "and", false, "BB", "B", .Special(SP_BYTES_BITS_AND)))
+    v.push(sf("bytes/bits", "or", false, "BB", "B", .Special(SP_BYTES_BITS_OR)))
+    v.push(sf("bytes/bits", "xor", false, "BB", "B", .Special(SP_BYTES_BITS_XOR)))
+    v.push(sf("bytes/bits", "complement", false, "B", "B", .Direct(uplc.BI_COMPLEMENT_BYTESTRING)))
+    v.push(sf("bytes/bits", "read_bit", true, "IB", "b", .Swap2(uplc.BI_READ_BIT)))
+    v.push(sf("bytes/bits", "write_bits", true, "ibB", "B", .Rot3LastFirst(uplc.BI_WRITE_BITS)))
+    v.push(sf("bytes/bits", "replicate", true, "II", "B", .Direct(uplc.BI_REPLICATE_BYTE)))
+    v.push(sf("bytes/bits", "shift", false, "IB", "B", .Swap2(uplc.BI_SHIFT_BYTESTRING)))
+    v.push(sf("bytes/bits", "rotate", false, "IB", "B", .Swap2(uplc.BI_ROTATE_BYTESTRING)))
+    v.push(sf("bytes/bits", "count_set_bits", false, "B", "I", .Direct(uplc.BI_COUNT_SET_BITS)))
+    v.push(sf("bytes/bits", "find_first_set_bit", false, "B", "I", .Direct(uplc.BI_FIND_FIRST_SET_BIT)))
+
+    // --- string ---
+    v.push(sf("string", "append", false, "SS", "S", .Direct(uplc.BI_APPEND_STRING)))
+    v.push(sf("string", "to_bytes", false, "S", "B", .Direct(uplc.BI_ENCODE_UTF8)))
+    v.push(sf("string", "from_bytes", true, "B", "S", .Direct(uplc.BI_DECODE_UTF8)))
+
+    // --- list ---
+    v.push(sf("list", "cons", false, "aL", "L", .Direct(uplc.BI_MK_CONS)))
+    v.push(sf("list", "head", true, "L", "a", .Special(SP_LIST_HEAD)))
+    v.push(sf("list", "tail", true, "L", "L", .Special(SP_LIST_TAIL)))
+    v.push(sf("list", "is_empty", false, "L", "b", .Special(SP_LIST_IS_EMPTY)))
+    v.push(sf("list", "drop", false, "IL", "L", .Direct(uplc.BI_DROP_LIST)))
+    v.push(sf("list", "length", false, "L", "I", .Special(SP_LIST_LENGTH)))
+    v.push(sf("list", "reverse", false, "L", "L", .Special(SP_LIST_REVERSE)))
+    v.push(sf("list", "map", false, "fL", "q", .Special(SP_LIST_MAP)))
+    v.push(sf("list", "filter", false, "pL", "L", .Special(SP_LIST_FILTER)))
+    v.push(sf("list", "foldl", false, "cgL", "c", .Special(SP_LIST_FOLDL)))
+
+    // --- array ---
+    v.push(sf("array", "from_list", false, "L", "A", .Direct(uplc.BI_LIST_TO_ARRAY)))
+    v.push(sf("array", "length", false, "A", "I", .Direct(uplc.BI_LENGTH_OF_ARRAY)))
+    v.push(sf("array", "index", true, "IA", "a", .Swap2(uplc.BI_INDEX_ARRAY)))
+    v.push(sf("array", "multi_index", true, "iA", "L", .Direct(uplc.BI_MULTI_INDEX_ARRAY)))
+
+    // --- pair ---
+    v.push(sf("pair", "fst", false, "P", "a", .Special(SP_PAIR_FST)))
+    v.push(sf("pair", "snd", false, "P", "c", .Special(SP_PAIR_SND)))
+    v.push(sf("pair", "swap", false, "P", "P", .Special(SP_PAIR_SWAP)))
+
+    // --- value (UPLC 1.2 Batches 6 + 7 native Value builtins) ---
+    v.push(sf("value", "empty", false, "", "V", .Special(SP_VALUE_EMPTY)))
+    v.push(sf("value", "coin", true, "BBI", "V", .Special(SP_VALUE_COIN)))
+    v.push(sf("value", "lookup", false, "BBV", "I", .Direct(uplc.BI_LOOKUP_COIN)))
+    v.push(sf("value", "insert", true, "BBIV", "V", .Direct(uplc.BI_INSERT_COIN)))
+    v.push(sf("value", "union", true, "VV", "V", .Direct(uplc.BI_UNION_VALUE)))
+    v.push(sf("value", "contains", true, "VV", "b", .Direct(uplc.BI_VALUE_CONTAINS)))
+    v.push(sf("value", "scale", true, "IV", "V", .Direct(uplc.BI_SCALE_VALUE)))
+    v.push(sf("value", "sub", true, "VV", "V", .Special(SP_VALUE_SUB)))
+    v.push(sf("value", "to_data", false, "V", "D", .Direct(uplc.BI_VALUE_DATA)))
+    v.push(sf("value", "from_data", true, "D", "V", .Direct(uplc.BI_UN_VALUE_DATA)))
+    v.push(sf("value", "policies", false, "V", "k", .Direct(uplc.BI_POLICIES)))
+    v.push(sf("value", "asset_count", false, "V", "I", .Direct(uplc.BI_ASSET_COUNT)))
+    v.push(sf("value", "keep_policies", true, "kV", "V", .Direct(uplc.BI_KEEP_POLICIES)))
+    v.push(sf("value", "drop_policies", true, "kV", "V", .Direct(uplc.BI_DROP_POLICIES)))
+
+    // --- data ---
+    v.push(sf("data", "serialise", false, "D", "B", .Direct(uplc.BI_SERIALISE_DATA)))
+    v.push(sf("data", "equals", false, "DD", "b", .Direct(uplc.BI_EQUALS_DATA)))
+    v.push(sf("data", "constr", false, "Id", "D", .Direct(uplc.BI_CONSTR_DATA)))
+    v.push(sf("data", "map", false, "x", "D", .Direct(uplc.BI_MAP_DATA)))
+    v.push(sf("data", "list", false, "d", "D", .Direct(uplc.BI_LIST_DATA)))
+    v.push(sf("data", "int", false, "I", "D", .Direct(uplc.BI_I_DATA)))
+    v.push(sf("data", "bytes", false, "B", "D", .Direct(uplc.BI_B_DATA)))
+    v.push(sf("data", "un_constr", true, "D", "u", .Direct(uplc.BI_UN_CONSTR_DATA)))
+    v.push(sf("data", "un_map", true, "D", "x", .Direct(uplc.BI_UN_MAP_DATA)))
+    v.push(sf("data", "un_list", true, "D", "d", .Direct(uplc.BI_UN_LIST_DATA)))
+    v.push(sf("data", "un_int", true, "D", "I", .Direct(uplc.BI_UN_I_DATA)))
+    v.push(sf("data", "un_bytes", true, "D", "B", .Direct(uplc.BI_UN_B_DATA)))
+
+    // --- crypto/hash (+ re-exported in crypto) ---
+    v.push(sf("crypto/hash", "blake2b_256", false, "B", "B", .Direct(uplc.BI_BLAKE2B_256)))
+    v.push(sf("crypto/hash", "blake2b_224", false, "B", "B", .Direct(uplc.BI_BLAKE2B_224)))
+    v.push(sf("crypto/hash", "sha2_256", false, "B", "B", .Direct(uplc.BI_SHA2_256)))
+    v.push(sf("crypto/hash", "sha3_256", false, "B", "B", .Direct(uplc.BI_SHA3_256)))
+    v.push(sf("crypto/hash", "keccak_256", false, "B", "B", .Direct(uplc.BI_KECCAK_256)))
+    v.push(sf("crypto/hash", "ripemd_160", false, "B", "B", .Direct(uplc.BI_RIPEMD_160)))
+
+    // --- crypto/sig (+ re-exported in crypto) ---
+    v.push(sf("crypto/sig", "verify_ed25519", true, "BBB", "b", .Direct(uplc.BI_VERIFY_ED25519_SIGNATURE)))
+    v.push(sf("crypto/sig", "verify_ecdsa_secp256k1", true, "BBB", "b", .Direct(uplc.BI_VERIFY_ECDSA_SECP256K1_SIGNATURE)))
+    v.push(sf("crypto/sig", "verify_schnorr_secp256k1", true, "BBB", "b", .Direct(uplc.BI_VERIFY_SCHNORR_SECP256K1_SIGNATURE)))
+
+    // --- crypto convenience re-exports ---
+    v.push(sf("crypto", "blake2b_256", false, "B", "B", .Direct(uplc.BI_BLAKE2B_256)))
+    v.push(sf("crypto", "blake2b_224", false, "B", "B", .Direct(uplc.BI_BLAKE2B_224)))
+    v.push(sf("crypto", "sha2_256", false, "B", "B", .Direct(uplc.BI_SHA2_256)))
+    v.push(sf("crypto", "sha3_256", false, "B", "B", .Direct(uplc.BI_SHA3_256)))
+    v.push(sf("crypto", "keccak_256", false, "B", "B", .Direct(uplc.BI_KECCAK_256)))
+    v.push(sf("crypto", "ripemd_160", false, "B", "B", .Direct(uplc.BI_RIPEMD_160)))
+    v.push(sf("crypto", "verify_ed25519", true, "BBB", "b", .Direct(uplc.BI_VERIFY_ED25519_SIGNATURE)))
+    v.push(sf("crypto", "verify_ecdsa_secp256k1", true, "BBB", "b", .Direct(uplc.BI_VERIFY_ECDSA_SECP256K1_SIGNATURE)))
+    v.push(sf("crypto", "verify_schnorr_secp256k1", true, "BBB", "b", .Direct(uplc.BI_VERIFY_SCHNORR_SECP256K1_SIGNATURE)))
+
+    // --- crypto/bls12_381 ---
+    v.push(sf("crypto/bls12_381", "miller_loop", false, "12", "M", .Direct(uplc.BI_BLS12_381_MILLER_LOOP)))
+    v.push(sf("crypto/bls12_381", "mul_ml_result", false, "MM", "M", .Direct(uplc.BI_BLS12_381_MUL_ML_RESULT)))
+    v.push(sf("crypto/bls12_381", "final_verify", false, "MM", "b", .Direct(uplc.BI_BLS12_381_FINAL_VERIFY)))
+
+    // --- crypto/bls12_381/g1 ---
+    v.push(sf("crypto/bls12_381/g1", "add", false, "11", "1", .Direct(uplc.BI_BLS12_381_G1_ADD)))
+    v.push(sf("crypto/bls12_381/g1", "neg", false, "1", "1", .Direct(uplc.BI_BLS12_381_G1_NEG)))
+    v.push(sf("crypto/bls12_381/g1", "scale", false, "I1", "1", .Direct(uplc.BI_BLS12_381_G1_SCALAR_MUL)))
+    v.push(sf("crypto/bls12_381/g1", "msm", false, "iG", "1", .Direct(uplc.BI_BLS12_381_G1_MULTI_SCALAR_MUL)))
+    v.push(sf("crypto/bls12_381/g1", "compress", false, "1", "B", .Direct(uplc.BI_BLS12_381_G1_COMPRESS)))
+    v.push(sf("crypto/bls12_381/g1", "uncompress", true, "B", "1", .Direct(uplc.BI_BLS12_381_G1_UNCOMPRESS)))
+    v.push(sf("crypto/bls12_381/g1", "hash_to_group", true, "BB", "1", .Direct(uplc.BI_BLS12_381_G1_HASH_TO_GROUP)))
+    v.push(sf("crypto/bls12_381/g1", "equal", false, "11", "b", .Direct(uplc.BI_BLS12_381_G1_EQUAL)))
+
+    // --- crypto/bls12_381/g2 ---
+    v.push(sf("crypto/bls12_381/g2", "add", false, "22", "2", .Direct(uplc.BI_BLS12_381_G2_ADD)))
+    v.push(sf("crypto/bls12_381/g2", "neg", false, "2", "2", .Direct(uplc.BI_BLS12_381_G2_NEG)))
+    v.push(sf("crypto/bls12_381/g2", "scale", false, "I2", "2", .Direct(uplc.BI_BLS12_381_G2_SCALAR_MUL)))
+    v.push(sf("crypto/bls12_381/g2", "msm", false, "iH", "2", .Direct(uplc.BI_BLS12_381_G2_MULTI_SCALAR_MUL)))
+    v.push(sf("crypto/bls12_381/g2", "compress", false, "2", "B", .Direct(uplc.BI_BLS12_381_G2_COMPRESS)))
+    v.push(sf("crypto/bls12_381/g2", "uncompress", true, "B", "2", .Direct(uplc.BI_BLS12_381_G2_UNCOMPRESS)))
+    v.push(sf("crypto/bls12_381/g2", "hash_to_group", true, "BB", "2", .Direct(uplc.BI_BLS12_381_G2_HASH_TO_GROUP)))
+    v.push(sf("crypto/bls12_381/g2", "equal", false, "22", "b", .Direct(uplc.BI_BLS12_381_G2_EQUAL)))
+
+    // --- debug ---
+    v.push(sf("debug", "trace", false, "Sa", "a", .Special(SP_DEBUG_TRACE)))
+    v.push(sf("debug", "trace_always", false, "Sa", "a", .Special(SP_DEBUG_TRACE_ALWAYS)))
+
+    v
+}
+
+/// Look up a bundled stdlib function by `(module_path, fn_name)`.
+pub fn lookup_stdlib_fn(module: str, name: str) -> Option<StdFnSpec> {
+    let all = bundled_stdlib_specs()
+    for i in 0..all.len() {
+        if all[i].module == module && all[i].name == name {
+            return .Some(StdFnSpec {
+                module: all[i].module.clone(),
+                name: all[i].name.clone(),
+                param_codes: all[i].param_codes.clone(),
+                ret_code: all[i].ret_code.clone(),
+                failable: all[i].failable,
+                lower: all[i].lower,
+            })
+        }
+    }
+    .None
+}

@@ -1,0 +1,518 @@
+namespace nash
+
+/// Lexed token stream plus decoded byte/string/int payloads indexed by token index.
+pub struct LexOutput {
+    pub file_id: u32,
+    pub src: str,
+    pub tokens: Vec<Token>,
+}
+
+@inline
+priv fn is_alpha_lower(c: u8) -> bool {
+    c >= 97u8 && c <= 122u8
+}
+
+@inline
+priv fn is_alpha_upper(c: u8) -> bool {
+    c >= 65u8 && c <= 90u8
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+@inline
+priv fn is_ident_cont(c: u8) -> bool {
+    is_alpha_lower(c) || is_alpha_upper(c) || is_digit(c) || c == 95u8
+}
+
+@inline
+priv fn is_hex_digit(c: u8) -> bool {
+    is_digit(c) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+}
+
+@inline
+pub fn hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c - 97u8 + 10u8
+    }
+    c - 65u8 + 10u8
+}
+
+priv fn keyword_kind(s: str) -> u8 {
+    if s == "import" { return TK_KW_IMPORT }
+    if s == "pub" { return TK_KW_PUB }
+    if s == "as" { return TK_KW_AS }
+    if s == "type" { return TK_KW_TYPE }
+    if s == "distinct" { return TK_KW_DISTINCT }
+    if s == "const" { return TK_KW_CONST }
+    if s == "fn" { return TK_KW_FN }
+    if s == "script" { return TK_KW_SCRIPT }
+    if s == "test" { return TK_KW_TEST }
+    if s == "fuzz" { return TK_KW_FUZZ }
+    if s == "let" { return TK_KW_LET }
+    if s == "assert" { return TK_KW_ASSERT }
+    if s == "match" { return TK_KW_MATCH }
+    if s == "if" { return TK_KW_IF }
+    if s == "else" { return TK_KW_ELSE }
+    if s == "and" { return TK_KW_AND }
+    if s == "or" { return TK_KW_OR }
+    if s == "not" { return TK_KW_NOT }
+    if s == "in" { return TK_KW_IN }
+    if s == "true" { return TK_KW_TRUE }
+    if s == "false" { return TK_KW_FALSE }
+    if s == "some" { return TK_KW_SOME }
+    if s == "only" { return TK_KW_ONLY }
+    if s == "all" { return TK_KW_ALL }
+    if s == "none" { return TK_KW_NONE }
+    if s == "sum" { return TK_KW_SUM }
+    if s == "count" { return TK_KW_COUNT }
+    if s == "fold" { return TK_KW_FOLD }
+    if s == "for" { return TK_KW_FOR }
+    if s == "by" { return TK_KW_BY }
+    if s == "where" { return TK_KW_WHERE }
+    if s == "with" { return TK_KW_WITH }
+    if s == "assume" { return TK_KW_ASSUME }
+    if s == "_" { return TK_UNDERSCORE }
+    TK_LOWER_IDENT
+}
+
+priv fn push_tok(mut toks: Vec<Token>, kind: u8, off: u64, len: u64, line: u32, col: u32) {
+    toks.push(Token {
+        kind,
+        pad0: 0u8,
+        pad1: 0u16,
+        off: off.to_u32(),
+        len: len.to_u32(),
+        line,
+        col,
+    })
+}
+
+/// Extract the exact source slice for a token.
+pub fn token_text(src: str, tok: Token) -> str {
+    let bytes = std.bytes.of_str(src)
+    let start = tok.off.to_u64()
+    let end = start + tok.len.to_u64()
+    let sub = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        sub.push(bytes[i])
+    }
+    src[start..end].clone()
+}
+
+/// Decode a Nash integer literal (stripping `_` digit separators).
+pub fn decode_int_lit(text: str) -> i64 {
+    let bytes = std.bytes.of_str(text)
+    let acc: i64 = 0i64
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == 95u8 {
+            continue
+        }
+        acc = acc * 10i64 + (c - 48u8).to_i64()
+    }
+    acc
+}
+
+/// Decode a `#dead_beef` hex literal into raw bytes.
+pub fn decode_hex_lit(text: str, span: Span) -> Vec<u8> fails { CompileError } {
+    let bytes = std.bytes.of_str(text)
+    let nibbles = Vec.with_capacity<u8>(bytes.len())
+    // Skip leading '#'
+    for i in 1..bytes.len() {
+        let c = bytes[i]
+        if c == 95u8 {
+            continue
+        }
+        if !is_hex_digit(c) {
+            fail .Error(Diag.new(span, "invalid hex digit in bytes literal"))
+        }
+        nibbles.push(hex_nibble(c))
+    }
+    if nibbles.len() % 2u64 != 0u64 {
+        fail .Error(Diag.new(span, "hex bytes literal must have an even number of hex digits"))
+    }
+    let out = Vec.with_capacity<u8>(nibbles.len() / 2u64)
+    let idx: u64 = 0u64
+    while idx < nibbles.len() {
+        out.push((nibbles[idx] << 4u8) | nibbles[idx + 1u64])
+        idx += 2u64
+    }
+    out
+}
+
+/// Decode a `"..."` or `#"..."` string/UTF-8 bytes literal (unescaping `\n`, `\t`, `\r`, `\\`, `\"`).
+pub fn decode_quoted_bytes(text: str, start_quote: u64, span: Span) -> Vec<u8> fails { CompileError } {
+    let bytes = std.bytes.of_str(text)
+    let out = Vec.with_capacity<u8>(bytes.len())
+    let i = start_quote + 1u64
+    let end = bytes.len() - 1u64
+    while i < end {
+        let c = bytes[i]
+        if c == 92u8 {
+            i += 1u64
+            if i >= end {
+                fail .Error(Diag.new(span, "unterminated escape sequence"))
+            }
+            let esc = bytes[i]
+            match esc {
+                110 => out.push(10u8)  // \n
+                114 => out.push(13u8)  // \r
+                116 => out.push(9u8)   // \t
+                92 => out.push(92u8)   // \\
+                34 => out.push(34u8)   // \"
+                48 => out.push(0u8)    // \0
+                _ => fail .Error(Diag.new(span, "unsupported escape sequence"))
+            }
+        } else {
+            out.push(c)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Indent-aware Nash lexer (offside rule, suppressed inside `()`, `[]`, `{}`).
+pub fn lex(file_id: u32, src: str) -> LexOutput fails { CompileError } {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let toks = Vec.with_capacity<Token>(n / 3u64 + 16u64)
+    let indent_stack = Vec.with_capacity<u32>(32)
+    indent_stack.push(0u32)
+
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let at_line_start = true
+    let delim_depth: u32 = 0u32
+
+    while i < n {
+        // Handle leading indentation at line start when not inside delimiters.
+        if at_line_start {
+            let line_start_i = i
+            let spaces: u32 = 0u32
+            while i < n {
+                let c = bytes[i]
+                if c == 32u8 {
+                    spaces += 1u32
+                    i += 1u64
+                    col += 1u32
+                } else if c == 9u8 {
+                    let sp = Span { file_id, off: i.to_u32(), len: 1u32, line, col }
+                    fail .Error(Diag.new(sp, "tabs are not allowed for indentation; use spaces"))
+                } else {
+                    break
+                }
+            }
+            // Blank line or `--` comment-only line -> skip without changing indent stack.
+            if i >= n {
+                break
+            }
+            let c0 = bytes[i]
+            if c0 == 10u8 || c0 == 13u8 {
+                if c0 == 13u8 && i + 1u64 < n && bytes[i + 1u64] == 10u8 {
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+                line += 1u32
+                col = 1u32
+                continue
+            }
+            if c0 == 45u8 && i + 1u64 < n && bytes[i + 1u64] == 45u8 {
+                while i < n && bytes[i] != 10u8 {
+                    i += 1u64
+                }
+                if i < n {
+                    i += 1u64
+                }
+                line += 1u32
+                col = 1u32
+                continue
+            }
+
+            at_line_start = false
+            if delim_depth == 0u32 {
+                let top = indent_stack[indent_stack.len() - 1u64]
+                if spaces > top {
+                    indent_stack.push(spaces)
+                    push_tok(mut toks, TK_INDENT, line_start_i, (i - line_start_i), line, 1u32)
+                } else if spaces < top {
+                    while indent_stack.len() > 1u64 && indent_stack[indent_stack.len() - 1u64] > spaces {
+                        let _ = indent_stack.pop() catch { NotFound => 0u32 }
+                        push_tok(mut toks, TK_DEDENT, line_start_i, 0u64, line, col)
+                    }
+                    if indent_stack[indent_stack.len() - 1u64] != spaces {
+                        let sp = Span { file_id, off: line_start_i.to_u32(), len: spaces, line, col }
+                        fail .Error(Diag.new(sp, "inconsistent dedent level"))
+                    }
+                }
+            }
+        }
+
+        if i >= n {
+            break
+        }
+
+        let c = bytes[i]
+        // Horizontal whitespace
+        if c == 32u8 || c == 9u8 {
+            i += 1u64
+            col += 1u32
+            continue
+        }
+
+        // Line comment `-- ...`
+        if c == 45u8 && i + 1u64 < n && bytes[i + 1u64] == 45u8 {
+            while i < n && bytes[i] != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+
+        // Newline
+        if c == 10u8 || c == 13u8 {
+            let nl_off = i
+            if c == 13u8 && i + 1u64 < n && bytes[i + 1u64] == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            if delim_depth == 0u32 && !toks.is_empty() {
+                let last_k = toks[toks.len() - 1u64].kind
+                if last_k != TK_NEWLINE && last_k != TK_INDENT {
+                    push_tok(mut toks, TK_NEWLINE, nl_off, 1u64, line, col)
+                }
+            }
+            line += 1u32
+            col = 1u32
+            at_line_start = true
+            continue
+        }
+
+        let start = i
+        let start_col = col
+
+        // Bytes literals: `#"..."` (UTF-8) or `#dead_beef` (hex)
+        if c == 35u8 {
+            if i + 1u64 < n && bytes[i + 1u64] == 34u8 {
+                i += 2u64
+                col += 2u32
+                let closed = false
+                while i < n {
+                    let ch = bytes[i]
+                    if ch == 92u8 && i + 1u64 < n {
+                        i += 2u64
+                        col += 2u32
+                    } else if ch == 34u8 {
+                        i += 1u64
+                        col += 1u32
+                        closed = true
+                        break
+                    } else if ch == 10u8 {
+                        break
+                    } else {
+                        i += 1u64
+                        col += 1u32
+                    }
+                }
+                if !closed {
+                    fail .Error(Diag.new(Span { file_id, off: start.to_u32(), len: (i - start).to_u32(), line, col: start_col }, "unterminated UTF-8 bytes literal"))
+                }
+                push_tok(mut toks, TK_UTF8_BYTES, start, i - start, line, start_col)
+                continue
+            }
+            i += 1u64
+            col += 1u32
+            while i < n && (is_hex_digit(bytes[i]) || bytes[i] == 95u8) {
+                i += 1u64
+                col += 1u32
+            }
+            push_tok(mut toks, TK_HEX_BYTES, start, i - start, line, start_col)
+            continue
+        }
+
+        // String literal `"..."`
+        if c == 34u8 {
+            i += 1u64
+            col += 1u32
+            let closed = false
+            while i < n {
+                let ch = bytes[i]
+                if ch == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    col += 2u32
+                } else if ch == 34u8 {
+                    i += 1u64
+                    col += 1u32
+                    closed = true
+                    break
+                } else if ch == 10u8 {
+                    break
+                } else {
+                    i += 1u64
+                    col += 1u32
+                }
+            }
+            if !closed {
+                fail .Error(Diag.new(Span { file_id, off: start.to_u32(), len: (i - start).to_u32(), line, col: start_col }, "unterminated string literal"))
+            }
+            push_tok(mut toks, TK_STRING, start, i - start, line, start_col)
+            continue
+        }
+
+        // Integer literal `123_456`
+        if is_digit(c) {
+            while i < n && (is_digit(bytes[i]) || bytes[i] == 95u8) {
+                i += 1u64
+                col += 1u32
+            }
+            push_tok(mut toks, TK_INT, start, i - start, line, start_col)
+            continue
+        }
+
+        // Upper-case identifier (Type or Constructor)
+        if is_alpha_upper(c) {
+            while i < n && is_ident_cont(bytes[i]) {
+                i += 1u64
+                col += 1u32
+            }
+            push_tok(mut toks, TK_UPPER_IDENT, start, i - start, line, start_col)
+            continue
+        }
+
+        // Lower-case identifier or keyword (or `_`)
+        if is_alpha_lower(c) || c == 95u8 {
+            while i < n && is_ident_cont(bytes[i]) {
+                i += 1u64
+                col += 1u32
+            }
+            let sub = Vec.with_capacity<u8>(i - start)
+            for k in start..i {
+                sub.push(bytes[k])
+            }
+            let word = src[start..i].clone()
+            let kk = keyword_kind(word)
+            push_tok(mut toks, kk, start, i - start, line, start_col)
+            continue
+        }
+
+        // Two-character tokens
+        let c1: u8 = if i + 1u64 < n { bytes[i + 1u64] } else { 0u8 }
+        if c == 58u8 && c1 == 58u8 {
+            push_tok(mut toks, TK_COLON_COLON, start, 2u64, line, start_col)
+            i += 2u64
+            col += 2u32
+            continue
+        }
+        if c == 45u8 && c1 == 62u8 {
+            push_tok(mut toks, TK_ARROW, start, 2u64, line, start_col)
+            i += 2u64
+            col += 2u32
+            continue
+        }
+        if c == 124u8 && c1 == 62u8 {
+            push_tok(mut toks, TK_PIPE, start, 2u64, line, start_col)
+            i += 2u64
+            col += 2u32
+            continue
+        }
+        if c == 43u8 && c1 == 43u8 {
+            push_tok(mut toks, TK_PLUS_PLUS, start, 2u64, line, start_col)
+            i += 2u64
+            col += 2u32
+            continue
+        }
+        if c == 61u8 && c1 == 61u8 {
+            push_tok(mut toks, TK_EQ_EQ, start, 2u64, line, start_col)
+            i += 2u64
+            col += 2u32
+            continue
+        }
+        if c == 33u8 && c1 == 61u8 {
+            push_tok(mut toks, TK_BANG_EQ, start, 2u64, line, start_col)
+            i += 2u64
+            col += 2u32
+            continue
+        }
+        if c == 60u8 && c1 == 61u8 {
+            push_tok(mut toks, TK_LT_EQ, start, 2u64, line, start_col)
+            i += 2u64
+            col += 2u32
+            continue
+        }
+        if c == 62u8 && c1 == 61u8 {
+            push_tok(mut toks, TK_GT_EQ, start, 2u64, line, start_col)
+            i += 2u64
+            col += 2u32
+            continue
+        }
+
+        // Single-character delimiters & operators
+        match c {
+            40 => {
+                delim_depth += 1u32
+                push_tok(mut toks, TK_LPAREN, start, 1u64, line, start_col)
+            }
+            41 => {
+                if delim_depth > 0u32 { delim_depth -= 1u32 }
+                push_tok(mut toks, TK_RPAREN, start, 1u64, line, start_col)
+            }
+            91 => {
+                delim_depth += 1u32
+                push_tok(mut toks, TK_LBRACKET, start, 1u64, line, start_col)
+            }
+            93 => {
+                if delim_depth > 0u32 { delim_depth -= 1u32 }
+                push_tok(mut toks, TK_RBRACKET, start, 1u64, line, start_col)
+            }
+            123 => {
+                delim_depth += 1u32
+                push_tok(mut toks, TK_LBRACE, start, 1u64, line, start_col)
+            }
+            125 => {
+                if delim_depth > 0u32 { delim_depth -= 1u32 }
+                push_tok(mut toks, TK_RBRACE, start, 1u64, line, start_col)
+            }
+            44 => push_tok(mut toks, TK_COMMA, start, 1u64, line, start_col)
+            46 => push_tok(mut toks, TK_DOT, start, 1u64, line, start_col)
+            58 => push_tok(mut toks, TK_COLON, start, 1u64, line, start_col)
+            63 => push_tok(mut toks, TK_QUESTION, start, 1u64, line, start_col)
+            64 => push_tok(mut toks, TK_AT, start, 1u64, line, start_col)
+            126 => push_tok(mut toks, TK_TILDE, start, 1u64, line, start_col)
+            43 => push_tok(mut toks, TK_PLUS, start, 1u64, line, start_col)
+            45 => push_tok(mut toks, TK_MINUS, start, 1u64, line, start_col)
+            42 => push_tok(mut toks, TK_STAR, start, 1u64, line, start_col)
+            47 => push_tok(mut toks, TK_SLASH, start, 1u64, line, start_col)
+            37 => push_tok(mut toks, TK_PERCENT, start, 1u64, line, start_col)
+            61 => push_tok(mut toks, TK_EQ, start, 1u64, line, start_col)
+            60 => push_tok(mut toks, TK_LT, start, 1u64, line, start_col)
+            62 => push_tok(mut toks, TK_GT, start, 1u64, line, start_col)
+            _ => {
+                fail .Error(Diag.new(Span { file_id, off: start.to_u32(), len: 1u32, line, col: start_col }, "unexpected character"))
+            }
+        }
+        i += 1u64
+        col += 1u32
+    }
+
+    // Flush trailing newline and open indentation levels cleanly at EOF.
+    if !toks.is_empty() {
+        let last_k = toks[toks.len() - 1u64].kind
+        if last_k != TK_NEWLINE && last_k != TK_DEDENT {
+            push_tok(mut toks, TK_NEWLINE, n, 0u64, line, col)
+        }
+    }
+    while indent_stack.len() > 1u64 {
+        let _ = indent_stack.pop() catch { NotFound => 0u32 }
+        push_tok(mut toks, TK_DEDENT, n, 0u64, line, col)
+    }
+    push_tok(mut toks, TK_EOF, n, 0u64, line, col)
+
+    LexOutput { file_id, src: src.clone(), tokens: toks }
+}

@@ -1,0 +1,78 @@
+namespace nash
+
+/// Cost-model extraction profile for the optimizer.
+@derive(Copy, Eq, Show)
+pub enum OptimizeProfile {
+    Balanced,
+    Budget,
+    Size,
+}
+
+/// Parsed root `nash.json` project configuration.
+pub struct NashConfig {
+    pub name: str,
+    pub version: str,
+    pub src: str,
+    pub optimize: OptimizeProfile,
+    pub dependencies: Map<str, str>,
+}
+
+pub fn NashConfig.default() -> NashConfig {
+    NashConfig {
+        name: "@local/app",
+        version: "0.1.0",
+        src: "src",
+        optimize: .Balanced,
+        dependencies: Map.new<str, str>(),
+    }
+}
+
+pub fn parse_optimize_profile(s: str) -> OptimizeProfile fails { CompileError } {
+    if s == "balanced" {
+        return .Balanced
+    }
+    if s == "budget" {
+        return .Budget
+    }
+    if s == "size" {
+        return .Size
+    }
+    fail .Error(Diag.new(Span.empty(), "invalid optimize profile in nash.json: expected 'balanced', 'budget', or 'size'"))
+}
+
+priv fn read_opt_json_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let field = try { cur.field(key)? } catch { std.json.Bad { .. } => return .None }
+    let val = try { field.as_str()? } catch { std.json.Bad { .. } => return .None }
+    .Some(val)
+}
+
+/// Parse a `nash.json` string into a `NashConfig`.
+pub fn NashConfig.from_json(json_text: str) -> NashConfig fails { CompileError } {
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw)
+
+    let name = match read_opt_json_str(cur, "name") {
+        .Some(v) => v
+        .None => "@local/app"
+    }
+    let version = match read_opt_json_str(cur, "version") {
+        .Some(v) => v
+        .None => "0.1.0"
+    }
+    let src = match read_opt_json_str(cur, "src") {
+        .Some(v) => v
+        .None => "src"
+    }
+    let optimize = match read_opt_json_str(cur, "optimize") {
+        .Some(v) => parse_optimize_profile(v)?
+        .None => OptimizeProfile.Balanced
+    }
+
+    NashConfig {
+        name,
+        version,
+        src,
+        optimize,
+        dependencies: Map.new<str, str>(),
+    }
+}

@@ -1,0 +1,212 @@
+namespace nash
+
+/// Source span in a Nash module file.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub file_id: u32,
+    pub off: u32,
+    pub len: u32,
+    pub line: u32,
+    pub col: u32,
+}
+
+pub fn Span.empty() -> Span {
+    Span { file_id: 0u32, off: 0u32, len: 0u32, line: 1u32, col: 1u32 }
+}
+
+/// Compiler diagnostic with source span and human-readable message.
+@derive(Show)
+pub struct Diag {
+    pub span: Span,
+    pub msg: str,
+}
+
+pub fn Diag.new(span: Span, msg: str) -> Diag {
+    Diag { span, msg: msg.clone() }
+}
+
+/// Compiler error carrying a structured diagnostic.
+pub enum CompileError {
+    Error(Diag),
+}
+
+// ---------------------------------------------------------------------------
+// Token tags (flat u8 discriminants — zero heap allocations per token)
+// ---------------------------------------------------------------------------
+
+pub const TK_EOF: u8 = 0u8
+pub const TK_NEWLINE: u8 = 1u8
+pub const TK_INDENT: u8 = 2u8
+pub const TK_DEDENT: u8 = 3u8
+
+// Identifiers & literals
+pub const TK_LOWER_IDENT: u8 = 10u8
+pub const TK_UPPER_IDENT: u8 = 11u8
+pub const TK_INT: u8 = 12u8
+pub const TK_HEX_BYTES: u8 = 13u8
+pub const TK_UTF8_BYTES: u8 = 14u8
+pub const TK_STRING: u8 = 15u8
+
+// Keywords
+pub const TK_KW_IMPORT: u8 = 20u8
+pub const TK_KW_PUB: u8 = 21u8
+pub const TK_KW_AS: u8 = 22u8
+pub const TK_KW_TYPE: u8 = 23u8
+pub const TK_KW_DISTINCT: u8 = 24u8
+pub const TK_KW_CONST: u8 = 25u8
+pub const TK_KW_FN: u8 = 26u8
+pub const TK_KW_SCRIPT: u8 = 27u8
+pub const TK_KW_TEST: u8 = 28u8
+pub const TK_KW_FUZZ: u8 = 29u8
+pub const TK_KW_LET: u8 = 30u8
+pub const TK_KW_ASSERT: u8 = 31u8
+pub const TK_KW_MATCH: u8 = 32u8
+pub const TK_KW_IF: u8 = 33u8
+pub const TK_KW_ELSE: u8 = 34u8
+pub const TK_KW_AND: u8 = 35u8
+pub const TK_KW_OR: u8 = 36u8
+pub const TK_KW_NOT: u8 = 37u8
+pub const TK_KW_IN: u8 = 38u8
+pub const TK_KW_TRUE: u8 = 39u8
+pub const TK_KW_FALSE: u8 = 40u8
+pub const TK_KW_SOME: u8 = 41u8
+pub const TK_KW_ONLY: u8 = 42u8
+pub const TK_KW_ALL: u8 = 43u8
+pub const TK_KW_NONE: u8 = 44u8
+pub const TK_KW_SUM: u8 = 45u8
+pub const TK_KW_COUNT: u8 = 46u8
+pub const TK_KW_FOLD: u8 = 47u8
+pub const TK_KW_FOR: u8 = 48u8
+pub const TK_KW_BY: u8 = 49u8
+pub const TK_KW_WHERE: u8 = 50u8
+pub const TK_KW_WITH: u8 = 51u8
+pub const TK_KW_ASSUME: u8 = 52u8
+
+// Punctuation & delimiters
+pub const TK_LPAREN: u8 = 60u8
+pub const TK_RPAREN: u8 = 61u8
+pub const TK_LBRACKET: u8 = 62u8
+pub const TK_RBRACKET: u8 = 63u8
+pub const TK_LBRACE: u8 = 64u8
+pub const TK_RBRACE: u8 = 65u8
+pub const TK_COMMA: u8 = 66u8
+pub const TK_DOT: u8 = 67u8
+pub const TK_COLON: u8 = 68u8
+pub const TK_COLON_COLON: u8 = 69u8
+pub const TK_ARROW: u8 = 70u8
+pub const TK_PIPE: u8 = 71u8
+pub const TK_QUESTION: u8 = 72u8
+pub const TK_AT: u8 = 73u8
+pub const TK_TILDE: u8 = 74u8
+pub const TK_UNDERSCORE: u8 = 75u8
+
+// Operators
+pub const TK_PLUS: u8 = 80u8
+pub const TK_PLUS_PLUS: u8 = 81u8
+pub const TK_MINUS: u8 = 82u8
+pub const TK_STAR: u8 = 83u8
+pub const TK_SLASH: u8 = 84u8
+pub const TK_PERCENT: u8 = 85u8
+pub const TK_EQ: u8 = 86u8
+pub const TK_EQ_EQ: u8 = 87u8
+pub const TK_BANG_EQ: u8 = 88u8
+pub const TK_LT: u8 = 89u8
+pub const TK_LT_EQ: u8 = 90u8
+pub const TK_GT: u8 = 91u8
+pub const TK_GT_EQ: u8 = 92u8
+
+/// Compact flat token referencing a slice in the source buffer.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: u8,
+    pub pad0: u8,
+    pub pad1: u16,
+    pub off: u32,
+    pub len: u32,
+    pub line: u32,
+    pub col: u32,
+}
+
+@inline
+pub fn Token.span(t: Token, file_id: u32) -> Span {
+    Span { file_id, off: t.off, len: t.len, line: t.line, col: t.col }
+}
+
+/// Human-readable name for a token tag (for diagnostics).
+pub fn token_kind_name(k: u8) -> str {
+    match k {
+        0 => "end of file"
+        1 => "newline"
+        2 => "indent"
+        3 => "dedent"
+        10 => "identifier"
+        11 => "type/constructor name"
+        12 => "integer literal"
+        13 => "hex bytes literal"
+        14 => "utf8 bytes literal"
+        15 => "string literal"
+        20 => "'import'"
+        21 => "'pub'"
+        22 => "'as'"
+        23 => "'type'"
+        24 => "'distinct'"
+        25 => "'const'"
+        26 => "'fn'"
+        27 => "'script'"
+        28 => "'test'"
+        29 => "'fuzz'"
+        30 => "'let'"
+        31 => "'assert'"
+        32 => "'match'"
+        33 => "'if'"
+        34 => "'else'"
+        35 => "'and'"
+        36 => "'or'"
+        37 => "'not'"
+        38 => "'in'"
+        39 => "'true'"
+        40 => "'false'"
+        41 => "'some'"
+        42 => "'only'"
+        43 => "'all'"
+        44 => "'none'"
+        45 => "'sum'"
+        46 => "'count'"
+        47 => "'fold'"
+        48 => "'for'"
+        49 => "'by'"
+        50 => "'where'"
+        51 => "'with'"
+        52 => "'assume'"
+        60 => "'('"
+        61 => "')'"
+        62 => "'['"
+        63 => "']'"
+        64 => "'{'"
+        65 => "'}'"
+        66 => "','"
+        67 => "'.'"
+        68 => "':'"
+        69 => "'::'"
+        70 => "'->'"
+        71 => "'|>'"
+        72 => "'?'"
+        73 => "'@'"
+        74 => "'~'"
+        75 => "'_'"
+        80 => "'+'"
+        81 => "'++'"
+        82 => "'-'"
+        83 => "'*'"
+        84 => "'/'"
+        85 => "'%'"
+        86 => "'='"
+        87 => "'=='"
+        88 => "'!='"
+        89 => "'<'"
+        90 => "'<='"
+        91 => "'>'"
+        92 => "'>='"
+        _ => "token"
+    }
+}

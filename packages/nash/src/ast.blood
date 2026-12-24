@@ -1,0 +1,346 @@
+namespace nash
+
+pub const NO_NODE: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// Imports (3 disjoint roots per DESIGN.md §2.3)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ImportRoot {
+    Stdlib,
+    Local,
+    External,
+}
+
+pub struct ImportItem {
+    pub name: str,
+    pub alias: str,
+    pub is_upper: bool,
+    pub span: Span,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImportTargetKind {
+    Module,
+    Alias,
+    Names,
+    Glob,
+}
+
+pub struct ImportEntry {
+    pub is_pub: bool,
+    pub root: ImportRoot,
+    pub path: str,
+    pub kind: ImportTargetKind,
+    pub alias: str,
+    pub names: Vec<ImportItem>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------------------
+// Type expressions (flat arena indexed by TypeExprId = u32)
+// ---------------------------------------------------------------------------
+
+pub enum TypeExpr {
+    /// Named type with optional module prefix & generic arguments: `Int`, `v4::Tx`, `List<Int>`
+    Named {
+        path: Vec<str>,
+        args: Vec<u32>,
+        span: Span,
+    },
+    /// Function type: `fn(A, B) -> R` or `fn?(A) -> R`
+    FnTy {
+        params: Vec<u32>,
+        ret: u32,
+        failable: bool,
+        span: Span,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Patterns (flat arena indexed by PatId = u32)
+// ---------------------------------------------------------------------------
+
+pub enum Pat {
+    Wildcard { span: Span },
+    Bind { name: str, ty: u32, span: Span },
+    IntLit { value: i64, span: Span },
+    BoolLit { value: bool, span: Span },
+    BytesLit { value: Vec<u8>, span: Span },
+    Ctor { path: Vec<str>, args: Vec<u32>, span: Span },
+    Pair { fst: u32, snd: u32, span: Span },
+    List { elems: Vec<u32>, tail: u32, span: Span },
+}
+
+// ---------------------------------------------------------------------------
+// Binary & unary operators
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Quot,
+    Rem,
+    Concat,
+    Eq,
+    Neq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+    In,
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueryKind {
+    Some,
+    Only,
+    All,
+    None,
+    Sum,
+    Count,
+    Fold,
+}
+
+// ---------------------------------------------------------------------------
+// Statements & Match Arms
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct MatchArm {
+    pub pat: u32,
+    pub guard: u32,
+    pub body: u32,
+    pub span: Span,
+}
+
+pub enum Stmt {
+    Let { pat: u32, value: u32, span: Span },
+    LetFail { pat: u32, value: u32, span: Span },
+    Assert { cond: u32, msg: str, span: Span },
+    Assume { cond: u32, span: Span },
+    Expr { expr: u32, span: Span },
+}
+
+// ---------------------------------------------------------------------------
+// Expressions (flat arena indexed by ExprId = u32)
+// ---------------------------------------------------------------------------
+
+pub struct FieldInit {
+    pub name: str,
+    pub value: u32,
+    pub span: Span,
+}
+
+pub struct LambdaParam {
+    pub name: str,
+    pub ty: u32,
+    pub span: Span,
+}
+
+pub enum Expr {
+    IntLit { value: i64, span: Span },
+    BoolLit { value: bool, span: Span },
+    BytesLit { value: Vec<u8>, span: Span },
+    StrLit { value: str, span: Span },
+    UnitLit { span: Span },
+    Hole { span: Span },
+    Var { name: str, span: Span },
+    /// Type/constructor path (`Option::Some`, `Action::Cancel`, `v4::Spend`)
+    Path { segs: Vec<str>, span: Span },
+    /// Field access OR module value access (`out.address`, `bytes.length`)
+    Field { target: u32, name: str, span: Span },
+    /// Function/constructor call (`f(a, b)`, `bytes.slice(0, 28, bs)`)
+    Call { callee: u32, args: Vec<u32>, span: Span },
+    /// Record literal (`Escrow { seller: s, price: 10 }`)
+    RecordLit { path: Vec<str>, fields: Vec<FieldInit>, span: Span },
+    /// List literal (`[1, 2, 3]`)
+    ListLit { elems: Vec<u32>, span: Span },
+    /// Pair literal (`(a, b)`)
+    PairLit { fst: u32, snd: u32, span: Span },
+    /// Single index with optional inline guard: `xs[i]` or `tx.inputs[i] where ...`
+    Index { target: u32, index: u32, guard: u32, span: Span },
+    /// Value 2D index: `v[policy, token]`
+    ValueIndex { target: u32, policy: u32, token: u32, span: Span },
+    Unary { op: UnaryOp, operand: u32, span: Span },
+    Binary { op: BinOp, lhs: u32, rhs: u32, span: Span },
+    /// Pipe operator `lhs |> rhs` (pipe-to-last with `_` hole override)
+    Pipe { lhs: u32, rhs: u32, span: Span },
+    /// Deterministic failure fallback `lhs else rhs`
+    Fallback { lhs: u32, rhs: u32, span: Span },
+    /// Conditional `if cond: then_br else: else_br`
+    If { cond: u32, then_br: u32, else_br: u32, span: Span },
+    /// Pattern match
+    Match { scrut: u32, arms: Vec<MatchArm>, span: Span },
+    /// Lambda `x -> body` or `(a, b) -> body`
+    Lambda { params: Vec<LambdaParam>, body: u32, span: Span },
+    /// Indented block of statements (last stmt may be value expr)
+    Block { stmts: Vec<u32>, span: Span },
+    /// First-class query (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`)
+    Query {
+        kind: QueryKind,
+        var_name: str,
+        acc_name: str,
+        init_expr: u32,
+        source: u32,
+        by_index: u32,
+        predicate: u32,
+        body_expr: u32,
+        span: Span,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Declarations
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum DataLayout {
+    DefaultConstr,
+    ListLayout,
+    MapLayout,
+    Transparent,
+}
+
+pub struct TypeField {
+    pub name: str,
+    pub ty: u32,
+    pub span: Span,
+}
+
+pub struct EnumVariant {
+    pub name: str,
+    pub fields: Vec<TypeField>,
+    pub span: Span,
+}
+
+pub enum TypeBody {
+    Record(Vec<TypeField>),
+    Enum(Vec<EnumVariant>),
+    Distinct(u32),
+    Alias(u32),
+}
+
+pub struct TypeDecl {
+    pub is_pub: bool,
+    pub is_trusted: bool,
+    pub layout: DataLayout,
+    pub name: str,
+    pub type_params: Vec<str>,
+    pub body: TypeBody,
+    pub span: Span,
+}
+
+pub struct Param {
+    pub name: str,
+    pub ty: u32,
+    pub span: Span,
+}
+
+pub struct FnDecl {
+    pub is_pub: bool,
+    pub is_failable: bool,
+    pub name: str,
+    pub type_params: Vec<str>,
+    pub params: Vec<Param>,
+    pub ret_ty: u32,
+    pub body: u32,
+    pub span: Span,
+}
+
+pub struct ScriptDecl {
+    pub name: str,
+    pub script_params: Vec<Param>,
+    pub ctx_params: Vec<Param>,
+    pub body: u32,
+    pub span: Span,
+}
+
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub name: str,
+    pub ty: u32,
+    pub value: u32,
+    pub span: Span,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BudgetConstraint {
+    pub has_cpu: bool,
+    pub max_cpu: i64,
+    pub has_mem: bool,
+    pub max_mem: i64,
+    pub has_size: bool,
+    pub max_size: u64,
+}
+
+pub fn BudgetConstraint.none() -> BudgetConstraint {
+    BudgetConstraint {
+        has_cpu: false,
+        max_cpu: 0i64,
+        has_mem: false,
+        max_mem: 0i64,
+        has_size: false,
+        max_size: 0u64,
+    }
+}
+
+pub struct TestDecl {
+    pub name: str,
+    pub budget: BudgetConstraint,
+    pub body: u32,
+    pub span: Span,
+}
+
+pub struct FuzzDecl {
+    pub name: str,
+    pub params: Vec<Param>,
+    pub body: u32,
+    pub span: Span,
+}
+
+/// Complete parsed Nash module backed by flat contiguous AST arenas.
+pub struct ParsedModule {
+    pub file_id: u32,
+    pub module_path: str,
+    pub imports: Vec<ImportEntry>,
+    pub types: Vec<TypeDecl>,
+    pub consts: Vec<ConstDecl>,
+    pub fns: Vec<FnDecl>,
+    pub scripts: Vec<ScriptDecl>,
+    pub tests: Vec<TestDecl>,
+    pub fuzzes: Vec<FuzzDecl>,
+    pub type_exprs: Vec<TypeExpr>,
+    pub pats: Vec<Pat>,
+    pub stmts: Vec<Stmt>,
+    pub exprs: Vec<Expr>,
+}
+
+pub fn ParsedModule.new(file_id: u32, module_path: str) -> ParsedModule {
+    ParsedModule {
+        file_id,
+        module_path: module_path.clone(),
+        imports: Vec.new<ImportEntry>(),
+        types: Vec.new<TypeDecl>(),
+        consts: Vec.new<ConstDecl>(),
+        fns: Vec.new<FnDecl>(),
+        scripts: Vec.new<ScriptDecl>(),
+        tests: Vec.new<TestDecl>(),
+        fuzzes: Vec.new<FuzzDecl>(),
+        type_exprs: Vec.with_capacity<TypeExpr>(64),
+        pats: Vec.with_capacity<Pat>(64),
+        stmts: Vec.with_capacity<Stmt>(128),
+        exprs: Vec.with_capacity<Expr>(256),
+    }
+}

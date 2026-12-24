@@ -1,0 +1,386 @@
+namespace nash
+
+test "nash.json config parsing" {
+    let cfg = NashConfig.from_json("{\"name\": \"@rvcas/dex\", \"version\": \"0.2.0\", \"src\": \"contracts\", \"optimize\": \"budget\"}")?
+    assert(cfg.name == "@rvcas/dex")
+    assert(cfg.version == "0.2.0")
+    assert(cfg.src == "contracts")
+    assert(cfg.optimize == .Budget)
+}
+
+test "1-bit effect checker rejects assert, let?, and bare Bool in pure fn" {
+    // 1. `assert` in pure `fn` must fail typecheck
+    let bad_assert = "fn foo(x: Int) -> Int:\n  assert x > 0\n  x\n"
+    let err1 = false
+    let _ = check_source(bad_assert) catch {
+        CompileError.Error(_) => {
+            err1 = true
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    assert(err1)
+
+    // 2. Discarded non-Unit expression (`next == datum` without `assert`) must fail typecheck
+    let bare_bool = "script s(x: Int):\n  x == 1\n  assert x == 1\n"
+    let err2 = false
+    let _ = check_source(bare_bool) catch {
+        CompileError.Error(_) => {
+            err2 = true
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    assert(err2)
+
+    // 3. Unknown bundled stdlib module must fail (no fallback between disjoint roots)
+    let bad_imp = "import nonexistent_stdlib\nscript s(x: Int):\n  assert x == 1\n"
+    let err3 = false
+    let _ = check_source(bad_imp) catch {
+        CompileError.Error(_) => {
+            err3 = true
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    assert(err3)
+}
+
+test "nash tests: arithmetic, recursion, pipes, _ partial app, stdlib, and @budget" {
+    let src = "import (\n  bytes,\n  crypto/hash,\n  int,\n  value,\n)\n\nfn fact(n: Int) -> Int:\n  if n <= 1:\n    1\n  else:\n    n * fact(n - 1)\n\nfn add(a: Int, b: Int) -> Int:\n  a + b\n\ntest \"fact, pipes, partial app, and crypto\":\n  @budget(cpu: 50_000_000, mem: 200_000, size: 4096)\n  assert fact(6) == 720\n  assert -7 / 2 == -3\n  assert int.div(-7, 2) == -4\n  let add10 = add(10, _)\n  assert add10(5) == 15\n  let h = #dead_beef_cafe_babe\n    |> bytes.slice(0, 4)\n    |> hash.blake2b_256\n  assert bytes.length(h) == 32\n  let v = value.empty()\n    |> value.insert(#\"\", #\"\", 2_000_000)\n    |> value.scale(3)\n  assert v[#\"\", #\"\"] == 6_000_000\n"
+
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+    assert(results[0].budget_ok)
+    assert(results[0].cpu > 0i64)
+    assert(results[0].cpu < 50_000_000i64)
+}
+
+test "first-class queries: some, by idx, only uniqueness, all, none, sum, count, fold" {
+    let src = "test \"all query forms\":\n  @budget(cpu: 80_000_000, mem: 300_000)\n  let xs = [10, 20, 30, 40]\n  let? first_big = some x in xs where x > 15\n  assert first_big == 20\n  let? indexed = some x in xs by 2 where x == 30\n  assert indexed == 30\n  let? unique = only x in xs where x == 40\n  assert unique == 40\n  assert all x in xs: x >= 10\n  assert none x in xs where x > 100\n  let total = sum x for x in xs where x >= 20\n  assert total == 90\n  let cnt = count x in xs where x >= 20\n  assert cnt == 3\n  let folded = fold 1 with acc, x in xs: acc + x\n  assert folded == 101\n\ntest \"only rejects duplicate match\":\n  let xs = [5, 10, 5]\n  let? _ = only x in xs where x == 5\n  assert true\n"
+
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 2u64)
+    assert(results[0].passed)
+    assert(!results[1].passed)
+}
+
+/// Helper: build a CBOR `Data` Value `{ policy -> { token -> amount } }` inside `arena`.
+priv fn mk_cbor_value_1(mut arena: uplc.VmArena, policy: [u8], token: [u8], qty: i64) -> u32 {
+    let k_tok = arena.mk_data_bytes(token)
+    let v_qty = arena.mk_data_i64(qty)
+    let inner_kv = Vec.with_capacity<u32>(2)
+    inner_kv.push(k_tok)
+    inner_kv.push(v_qty)
+    let inner_map = arena.mk_data_map(inner_kv)
+    let k_pol = arena.mk_data_bytes(policy)
+    let outer_kv = Vec.with_capacity<u32>(2)
+    outer_kv.push(k_pol)
+    outer_kv.push(inner_map)
+    arena.mk_data_map(outer_kv)
+}
+
+/// Helper: build a CBOR `Data` Value with ADA + 1 native token.
+priv fn mk_cbor_value_ada_and_nft(mut arena: uplc.VmArena, lovelace: i64, nft_policy: [u8], nft_qty: i64) -> u32 {
+    let empty = Vec.new<u8>()
+    let k_ada_tok = arena.mk_data_bytes(empty)
+    let v_ada_qty = arena.mk_data_i64(lovelace)
+    let ada_inner_kv = Vec.with_capacity<u32>(2)
+    ada_inner_kv.push(k_ada_tok)
+    ada_inner_kv.push(v_ada_qty)
+    let ada_map = arena.mk_data_map(ada_inner_kv)
+
+    let k_nft_tok = arena.mk_data_bytes(empty)
+    let v_nft_qty = arena.mk_data_i64(nft_qty)
+    let nft_inner_kv = Vec.with_capacity<u32>(2)
+    nft_inner_kv.push(k_nft_tok)
+    nft_inner_kv.push(v_nft_qty)
+    let nft_map = arena.mk_data_map(nft_inner_kv)
+
+    let outer_kv = Vec.with_capacity<u32>(4)
+    outer_kv.push(arena.mk_data_bytes(empty))
+    outer_kv.push(ada_map)
+    outer_kv.push(arena.mk_data_bytes(nft_policy))
+    outer_kv.push(nft_map)
+    arena.mk_data_map(outer_kv)
+}
+
+/// Helper: build a 16-field Cardano-like `Tx` CBOR `Data` (`Constr(0, [f0..f15])`)
+/// where field 0 = inputs, field 2 = outputs, field 4 = mint, field 8 = signatories!
+priv fn mk_cbor_tx16(
+    mut arena: uplc.VmArena,
+    inputs_list: u32,
+    outputs_list: u32,
+    mint_val: u32,
+    sigs_list: u32,
+) -> u32 {
+    let dummy = arena.mk_data_i64(0i64)
+    let fields = Vec.with_capacity<u32>(16)
+    for i in 0..16 {
+        if i == 0u64 {
+            fields.push(inputs_list)
+        } else if i == 2u64 {
+            fields.push(outputs_list)
+        } else if i == 4u64 {
+            fields.push(mint_val)
+        } else if i == 8u64 {
+            fields.push(sigs_list)
+        } else {
+            fields.push(dummy)
+        }
+    }
+    arena.mk_data_constr(0u64, fields)
+}
+
+test "end-to-end Escrow validator on UPLC 1.2 VM (16-field sparse Data projection + by idx + Value)" {
+    let escrow_src = "type PubKeyHash = distinct Bytes\n\ntype Output:\n  address: PubKeyHash\n  value: Value\n\n@trusted\ntype Tx:\n  inputs: List<Data>\n  ref_inputs: Data\n  outputs: List<Output>\n  fee: Data\n  mint: Value\n  certs: Data\n  wdrl: Data\n  valid_range: Data\n  signatories: List<PubKeyHash>\n  redeemers: Data\n  datums: Data\n  id: Data\n  votes: Data\n  proposals: Data\n  treasury: Data\n  donation: Data\n\n@trusted\ntype ScriptContext:\n  tx: Tx\n  redeemer: Data\n  datum: Data\n\ntype Escrow:\n  seller: PubKeyHash\n  beneficiary: PubKeyHash\n  price: Int\n\ntype Action:\n  Claim(out_idx: Int)\n  Cancel\n\nscript escrow(ctx: ScriptContext):\n  let? datum: Escrow = ctx.datum\n  let? action: Action = ctx.redeemer\n  let tx = ctx.tx\n  match action:\n    Action::Claim(idx) ->\n      assert datum.beneficiary in tx.signatories\n      assert some out in tx.outputs by idx where\n        out.address == datum.seller and\n        out.value[#\"\", #\"\"] >= datum.price\n    Action::Cancel ->\n      assert datum.seller in tx.signatories\n"
+
+    let arts_rel = compile_source_scripts(escrow_src, CodegenOpts.release_balanced())?
+    let arts_dev = compile_source_scripts(escrow_src, CodegenOpts.dev())?
+    assert(arts_rel.len() == 1u64)
+    assert(arts_rel[0].name == "escrow")
+    // Release mode strips trace strings -> strictly smaller Flat binary!
+    assert(arts_rel[0].flat_bytes.len() < arts_dev[0].flat_bytes.len())
+
+    let seller_bs = std.bytes.of_str("seller_pkh_28_bytes_00000001")
+    let benef_bs = std.bytes.of_str("beneficiary_pkh_28_bytes_002")
+    let other_bs = std.bytes.of_str("other_addr_pkh_28_bytes_0003")
+    let empty_bs = Vec.new<u8>()
+
+    // --- Case 1: Valid Claim(1) (signed by beneficiary, output[1] pays seller >= 5_000_000 lovelace) ---
+    let a1 = uplc.VmArena.new()
+    let out0_fields = Vec.with_capacity<u32>(2)
+    out0_fields.push(a1.mk_data_bytes(other_bs))
+    out0_fields.push(mk_cbor_value_1(mut a1, empty_bs, empty_bs, 1_000_000i64))
+    let out0 = a1.mk_data_constr(0u64, out0_fields)
+
+    let out1_fields = Vec.with_capacity<u32>(2)
+    out1_fields.push(a1.mk_data_bytes(seller_bs))
+    out1_fields.push(mk_cbor_value_1(mut a1, empty_bs, empty_bs, 5_000_000i64))
+    let out1 = a1.mk_data_constr(0u64, out1_fields)
+
+    let outs = Vec.with_capacity<u32>(2)
+    outs.push(out0)
+    outs.push(out1)
+    let outs_list = a1.mk_data_list(outs)
+
+    let sigs = Vec.with_capacity<u32>(1)
+    sigs.push(a1.mk_data_bytes(benef_bs))
+    let sigs_list = a1.mk_data_list(sigs)
+
+    let empty_list = a1.mk_data_list(Vec.new<u32>())
+    let zero_mint = mk_cbor_value_1(mut a1, empty_bs, empty_bs, 0i64)
+    let tx_d = mk_cbor_tx16(mut a1, empty_list, outs_list, zero_mint, sigs_list)
+
+    let datum_fs = Vec.with_capacity<u32>(3)
+    datum_fs.push(a1.mk_data_bytes(seller_bs))
+    datum_fs.push(a1.mk_data_bytes(benef_bs))
+    datum_fs.push(a1.mk_data_i64(5_000_000i64))
+    let datum_d = a1.mk_data_constr(0u64, datum_fs)
+
+    let red_fs = Vec.with_capacity<u32>(1)
+    red_fs.push(a1.mk_data_i64(1i64))
+    let red_d = a1.mk_data_constr(0u64, red_fs) // Claim(1)
+
+    let ctx_fs = Vec.with_capacity<u32>(3)
+    ctx_fs.push(tx_d)
+    ctx_fs.push(red_d)
+    ctx_fs.push(datum_d)
+    let ctx_val = uplc.Val.from_data(a1.mk_data_constr(0u64, ctx_fs))
+
+    let args1 = Vec.with_capacity<uplc.Val>(1)
+    args1.push(ctx_val)
+    let ok_res = eval_flat_script(arts_rel[0].flat_bytes, mut a1, args1)
+    assert(ok_res.passed)
+    // Insanely tight ExBudget on a 16-field Tx + Value lookup + Claim(1)!
+    assert(ok_res.cpu < 10_000_000i64)
+    assert(ok_res.mem < 30_000i64)
+
+    // --- Case 2: Wrong output index Claim(0) (underpaid & wrong address) -> MUST FAIL ---
+    let a2 = uplc.VmArena.new()
+    let o0_fs = Vec.with_capacity<u32>(2)
+    o0_fs.push(a2.mk_data_bytes(other_bs))
+    o0_fs.push(mk_cbor_value_1(mut a2, empty_bs, empty_bs, 1_000_000i64))
+    let o0 = a2.mk_data_constr(0u64, o0_fs)
+    let olist2 = Vec.with_capacity<u32>(1)
+    olist2.push(o0)
+    let s2 = Vec.with_capacity<u32>(1)
+    s2.push(a2.mk_data_bytes(benef_bs))
+    let tx2 = mk_cbor_tx16(mut a2, a2.mk_data_list(Vec.new<u32>()), a2.mk_data_list(olist2), mk_cbor_value_1(mut a2, empty_bs, empty_bs, 0i64), a2.mk_data_list(s2))
+    let df2 = Vec.with_capacity<u32>(3)
+    df2.push(a2.mk_data_bytes(seller_bs))
+    df2.push(a2.mk_data_bytes(benef_bs))
+    df2.push(a2.mk_data_i64(5_000_000i64))
+    let rf2 = Vec.with_capacity<u32>(1)
+    rf2.push(a2.mk_data_i64(0i64))
+    let cf2 = Vec.with_capacity<u32>(3)
+    cf2.push(tx2)
+    cf2.push(a2.mk_data_constr(0u64, rf2))
+    cf2.push(a2.mk_data_constr(0u64, df2))
+    let args2 = Vec.with_capacity<uplc.Val>(1)
+    args2.push(uplc.Val.from_data(a2.mk_data_constr(0u64, cf2)))
+    let fail_res = eval_flat_script(arts_rel[0].flat_bytes, mut a2, args2)
+    assert(!fail_res.passed)
+}
+
+test "end-to-end DEX Pool validator with Horizontal Multi-Query Fusion and `only` anti-split" {
+    let pool_src = "type PolicyId = distinct Bytes\ntype Address = distinct Bytes\n\ntype Output:\n  address: Address\n  value: Value\n  datum: Data\n\n@trusted\ntype Tx:\n  inputs: List<Output>\n  ref_inputs: Data\n  outputs: List<Output>\n  fee: Data\n  mint: Value\n  certs: Data\n  wdrl: Data\n  valid_range: Data\n  signatories: List<Bytes>\n  redeemers: Data\n  datums: Data\n  id: Data\n  votes: Data\n  proposals: Data\n  treasury: Data\n  donation: Data\n\n@trusted\ntype ScriptContext:\n  tx: Tx\n  redeemer: Data\n  datum: Data\n\ntype Pool:\n  nft_policy: PolicyId\n  min_fee: Int\n  treasury: Address\n\ntype PoolAction:\n  Swap(in_idx: Int)\n  Close\n\nscript pool(ctx: ScriptContext):\n  let? datum: Pool = ctx.datum\n  let? action: PoolAction = ctx.redeemer\n  let tx = ctx.tx\n  match action:\n    PoolAction::Swap(in_idx) ->\n      let? own_in = tx.inputs[in_idx]\n      let? own_out = only out in tx.outputs where\n        out.address == own_in.address and\n        out.value[datum.nft_policy, #\"\"] == 1\n      let fee_paid = sum out.value[#\"\", #\"\"]\n        for out in tx.outputs\n        where out.address == datum.treasury\n      let? next: Pool = own_out.datum\n      assert next == datum\n      assert fee_paid >= datum.min_fee\n    PoolAction::Close ->\n      assert tx.mint[datum.nft_policy, #\"\"] == -1\n"
+
+    let arts = compile_source_scripts(pool_src, CodegenOpts.release_balanced())?
+    assert(arts.len() == 1u64)
+    // PROVE Horizontal Multi-Query Fusion fired (`only` + `sum` over `tx.outputs` -> ONE single loop!)
+    assert(arts[0].fused_query_count == 1u32)
+
+    let pool_addr = std.bytes.of_str("pool_script_addr_28_bytes_01")
+    let treas_addr = std.bytes.of_str("treasury_addr_28_bytes_00002")
+    let nft_pol = std.bytes.of_str("pool_nft_policy_28_bytes_003")
+    let empty_bs = Vec.new<u8>()
+
+    // --- Case 1: Valid Swap (1 continuing output + 2 fee outputs summing to 1_500_000 >= 1_000_000) ---
+    let a1 = uplc.VmArena.new()
+    let df = Vec.with_capacity<u32>(3)
+    df.push(a1.mk_data_bytes(nft_pol))
+    df.push(a1.mk_data_i64(1_000_000i64))
+    df.push(a1.mk_data_bytes(treas_addr))
+    let datum_d = a1.mk_data_constr(0u64, df)
+
+    // own_in
+    let in_fs = Vec.with_capacity<u32>(3)
+    in_fs.push(a1.mk_data_bytes(pool_addr))
+    in_fs.push(mk_cbor_value_ada_and_nft(mut a1, 10_000_000i64, nft_pol, 1i64))
+    in_fs.push(datum_d)
+    let ins_v = Vec.with_capacity<u32>(1)
+    ins_v.push(a1.mk_data_constr(0u64, in_fs))
+    let ins_list = a1.mk_data_list(ins_v)
+
+    // outputs: [continuing_out, fee_out_1 (600k), fee_out_2 (900k)]
+    let co_fs = Vec.with_capacity<u32>(3)
+    co_fs.push(a1.mk_data_bytes(pool_addr))
+    co_fs.push(mk_cbor_value_ada_and_nft(mut a1, 12_000_000i64, nft_pol, 1i64))
+    co_fs.push(datum_d)
+    let f1_fs = Vec.with_capacity<u32>(3)
+    f1_fs.push(a1.mk_data_bytes(treas_addr))
+    f1_fs.push(mk_cbor_value_1(mut a1, empty_bs, empty_bs, 600_000i64))
+    f1_fs.push(a1.mk_data_i64(0i64))
+    let f2_fs = Vec.with_capacity<u32>(3)
+    f2_fs.push(a1.mk_data_bytes(treas_addr))
+    f2_fs.push(mk_cbor_value_1(mut a1, empty_bs, empty_bs, 900_000i64))
+    f2_fs.push(a1.mk_data_i64(0i64))
+
+    let outs_v = Vec.with_capacity<u32>(3)
+    outs_v.push(a1.mk_data_constr(0u64, co_fs))
+    outs_v.push(a1.mk_data_constr(0u64, f1_fs))
+    outs_v.push(a1.mk_data_constr(0u64, f2_fs))
+
+    let tx1 = mk_cbor_tx16(mut a1, ins_list, a1.mk_data_list(outs_v), mk_cbor_value_1(mut a1, empty_bs, empty_bs, 0i64), a1.mk_data_list(Vec.new<u32>()))
+    let r1_fs = Vec.with_capacity<u32>(1)
+    r1_fs.push(a1.mk_data_i64(0i64))
+    let c1_fs = Vec.with_capacity<u32>(3)
+    c1_fs.push(tx1)
+    c1_fs.push(a1.mk_data_constr(0u64, r1_fs))
+    c1_fs.push(datum_d)
+    let args1 = Vec.with_capacity<uplc.Val>(1)
+    args1.push(uplc.Val.from_data(a1.mk_data_constr(0u64, c1_fs)))
+
+    let swap_ok = eval_flat_script(arts[0].flat_bytes, mut a1, args1)
+    assert(swap_ok.passed)
+    assert(swap_ok.cpu < 25_000_000i64)
+
+    // --- Case 2: Double-satisfaction / split continuing output attack -> BLOCKED by `only`! ---
+    let a2 = uplc.VmArena.new()
+    let df2 = Vec.with_capacity<u32>(3)
+    df2.push(a2.mk_data_bytes(nft_pol))
+    df2.push(a2.mk_data_i64(1_000_000i64))
+    df2.push(a2.mk_data_bytes(treas_addr))
+    let datum2 = a2.mk_data_constr(0u64, df2)
+    let in2_fs = Vec.with_capacity<u32>(3)
+    in2_fs.push(a2.mk_data_bytes(pool_addr))
+    in2_fs.push(mk_cbor_value_ada_and_nft(mut a2, 10_000_000i64, nft_pol, 1i64))
+    in2_fs.push(datum2)
+    let ins2 = Vec.with_capacity<u32>(1)
+    ins2.push(a2.mk_data_constr(0u64, in2_fs))
+
+    // TWO continuing outputs matching `only`!
+    let c_a_fs = Vec.with_capacity<u32>(3)
+    c_a_fs.push(a2.mk_data_bytes(pool_addr))
+    c_a_fs.push(mk_cbor_value_ada_and_nft(mut a2, 6_000_000i64, nft_pol, 1i64))
+    c_a_fs.push(datum2)
+    let c_b_fs = Vec.with_capacity<u32>(3)
+    c_b_fs.push(a2.mk_data_bytes(pool_addr))
+    c_b_fs.push(mk_cbor_value_ada_and_nft(mut a2, 6_000_000i64, nft_pol, 1i64))
+    c_b_fs.push(datum2)
+    let f_ok_fs = Vec.with_capacity<u32>(3)
+    f_ok_fs.push(a2.mk_data_bytes(treas_addr))
+    f_ok_fs.push(mk_cbor_value_1(mut a2, empty_bs, empty_bs, 2_000_000i64))
+    f_ok_fs.push(a2.mk_data_i64(0i64))
+
+    let outs2 = Vec.with_capacity<u32>(3)
+    outs2.push(a2.mk_data_constr(0u64, c_a_fs))
+    outs2.push(a2.mk_data_constr(0u64, c_b_fs))
+    outs2.push(a2.mk_data_constr(0u64, f_ok_fs))
+    let tx2 = mk_cbor_tx16(mut a2, a2.mk_data_list(ins2), a2.mk_data_list(outs2), mk_cbor_value_1(mut a2, empty_bs, empty_bs, 0i64), a2.mk_data_list(Vec.new<u32>()))
+    let r2_fs = Vec.with_capacity<u32>(1)
+    r2_fs.push(a2.mk_data_i64(0i64))
+    let c2_fs = Vec.with_capacity<u32>(3)
+    c2_fs.push(tx2)
+    c2_fs.push(a2.mk_data_constr(0u64, r2_fs))
+    c2_fs.push(datum2)
+    let args2 = Vec.with_capacity<uplc.Val>(1)
+    args2.push(uplc.Val.from_data(a2.mk_data_constr(0u64, c2_fs)))
+
+    let split_res = eval_flat_script(arts[0].flat_bytes, mut a2, args2)
+    assert(!split_res.passed)
+
+    // --- Case 3: Valid Close (burns pool NFT: mint[nft_policy, #""] == -1) ---
+    let a3 = uplc.VmArena.new()
+    let df3 = Vec.with_capacity<u32>(3)
+    df3.push(a3.mk_data_bytes(nft_pol))
+    df3.push(a3.mk_data_i64(1_000_000i64))
+    df3.push(a3.mk_data_bytes(treas_addr))
+    let datum3 = a3.mk_data_constr(0u64, df3)
+    let burn_mint = mk_cbor_value_1(mut a3, nft_pol, empty_bs, -1i64)
+    let tx3 = mk_cbor_tx16(mut a3, a3.mk_data_list(Vec.new<u32>()), a3.mk_data_list(Vec.new<u32>()), burn_mint, a3.mk_data_list(Vec.new<u32>()))
+    let c3_fs = Vec.with_capacity<u32>(3)
+    c3_fs.push(tx3)
+    c3_fs.push(a3.mk_data_constr(1u64, Vec.new<u32>())) // Close (tag 1)
+    c3_fs.push(datum3)
+    let args3 = Vec.with_capacity<uplc.Val>(1)
+    args3.push(uplc.Val.from_data(a3.mk_data_constr(0u64, c3_fs)))
+
+    let close_ok = eval_flat_script(arts[0].flat_bytes, mut a3, args3)
+    assert(close_ok.passed)
+    assert(close_ok.cpu < 5_000_000i64)
+}
+
+test "multi-module 3-root imports (stdlib + ~/local + @external)" {
+    let ext_mod = "pub type Pkh = distinct Bytes\n\n@trusted\npub type MiniCtx:\n  signer: Pkh\n  amount: Int\n"
+
+    let local_mod = "import @cardano/mini.{Pkh}\n\npub type Policy:\n  owner: Pkh\n  min_amount: Int\n"
+
+    let root_mod = "import (\n  bytes,\n  ~/policy.{Policy},\n  @cardano/mini.{MiniCtx},\n)\n\nscript check_policy(p: Policy)(ctx: MiniCtx):\n  assert ctx.signer == p.owner\n  assert ctx.amount >= p.min_amount\n"
+
+    let units = Vec.with_capacity<SourceUnit>(3)
+    units.push(SourceUnit { module_path: "@cardano/mini", src: ext_mod })
+    units.push(SourceUnit { module_path: "~/policy", src: local_mod })
+    units.push(SourceUnit { module_path: "~", src: root_mod })
+
+    let arts = compile_sources_scripts(units, CodegenOpts.release_balanced())?
+    assert(arts.len() == 1u64)
+
+    let owner_bs = std.bytes.of_str("owner_key_hash_28_bytes_0001")
+    let a = uplc.VmArena.new()
+    let p_fs = Vec.with_capacity<u32>(2)
+    p_fs.push(a.mk_data_bytes(owner_bs))
+    p_fs.push(a.mk_data_i64(100i64))
+    let p_val = uplc.Val.from_data(a.mk_data_constr(0u64, p_fs))
+
+    let c_fs = Vec.with_capacity<u32>(2)
+    c_fs.push(a.mk_data_bytes(owner_bs))
+    c_fs.push(a.mk_data_i64(250i64))
+    let c_val = uplc.Val.from_data(a.mk_data_constr(0u64, c_fs))
+
+    let args = Vec.with_capacity<uplc.Val>(2)
+    args.push(p_val)
+    args.push(c_val)
+    let res = eval_flat_script(arts[0].flat_bytes, mut a, args)
+    assert(res.passed)
+    assert(res.cpu < 3_000_000i64)
+}

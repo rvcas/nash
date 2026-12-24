@@ -1,0 +1,1903 @@
+namespace nash
+
+/// Local scope binding during typechecking.
+pub struct LocalBinding {
+    pub name: str,
+    pub ty: u32,
+}
+
+/// Imported namespace mapping (e.g. `bytes` -> `"bytes"`, `v4` -> `"@cardano/v4"`).
+pub struct ImportedNamespace {
+    pub alias: str,
+    pub root: ImportRoot,
+    pub full_path: str,
+}
+
+/// Imported individual item (value, type, or constructor) brought directly into scope.
+pub struct ImportedSymbol {
+    pub local_name: str,
+    pub root: ImportRoot,
+    pub source_module: str,
+    pub orig_name: str,
+}
+
+/// Typechecked module with per-expression resolved metadata (`expr_meta[expr_id]`).
+pub struct CheckedModule {
+    pub parsed: ParsedModule,
+    pub expr_meta: Vec<ExprMeta>,
+    pub pat_tys: Vec<u32>,
+    pub namespaces: Vec<ImportedNamespace>,
+    pub imported_syms: Vec<ImportedSymbol>,
+    pub fn_sigs: Vec<ResolvedFnSig>,
+    pub script_param_tys: Vec<Vec<u32>>,
+    pub script_ctx_tys: Vec<Vec<u32>>,
+    pub const_tys: Vec<u32>,
+}
+
+/// Whole checked Nash program across all loaded modules.
+pub struct CheckedProgram {
+    pub types: TypeArena,
+    pub stdlib: Vec<StdFnSpec>,
+    pub modules: Vec<CheckedModule>,
+}
+
+/// Typechecker state for checking a set of parsed modules together.
+priv struct Checker {
+    pub types: TypeArena,
+    pub stdlib: Vec<StdFnSpec>,
+    pub modules: Vec<CheckedModule>,
+    pub cur_mod: u64,
+    pub allow_fail: bool,
+    pub scopes: Vec<Vec<LocalBinding>>,
+}
+
+priv fn Checker.push_scope(mut c: Checker) {
+    c.scopes.push(Vec.new<LocalBinding>())
+}
+
+priv fn Checker.pop_scope(mut c: Checker) {
+    let _ = c.scopes.pop() catch { NotFound => Vec.new<LocalBinding>() }
+}
+
+priv fn Checker.bind(mut c: Checker, name: str, ty: u32) {
+    let top = c.scopes.len() - 1u64
+    c.scopes[top].push(LocalBinding { name: name.clone(), ty })
+}
+
+priv fn Checker.lookup_local(c: Checker, name: str) -> Option<u32> {
+    let i = c.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sc = c.scopes[i].view_of()
+        let j = sc.len()
+        while j > 0u64 {
+            j -= 1u64
+            if sc[j].name == name {
+                return .Some(sc[j].ty)
+            }
+        }
+    }
+    .None
+}
+
+priv fn last_path_segment(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        return path.clone()
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+/// Decode a compact stdlib type code char into a `TyId` given fresh generic vars `(tv_a, tv_b)`.
+priv fn Checker.decode_std_ty(mut c: Checker, code: u8, tv_a: u32, tv_b: u32) -> u32 {
+    match code {
+        73 => TY_NASH_INT                         // 'I'
+        66 => TY_NASH_BYTES                       // 'B'
+        98 => TY_NASH_BOOL                        // 'b'
+        83 => TY_NASH_STRING                      // 'S'
+        68 => TY_NASH_DATA                        // 'D'
+        85 => TY_NASH_UNIT                        // 'U'
+        86 => TY_NASH_VALUE                       // 'V'
+        49 => TY_NASH_BLS_G1                      // '1'
+        50 => TY_NASH_BLS_G2                      // '2'
+        77 => TY_NASH_BLS_ML                      // 'M'
+        97 => tv_a                                // 'a'
+        99 => tv_b                                // 'c'
+        76 => c.types.mk_list(tv_a)               // 'L' = List<A>
+        113 => c.types.mk_list(tv_b)              // 'q' = List<B>
+        65 => c.types.mk_array(tv_a)              // 'A' = Array<A>
+        80 => c.types.mk_pair(tv_a, tv_b)         // 'P' = Pair<A, B>
+        105 => c.types.mk_list(TY_NASH_INT)       // 'i' = List<Int>
+        107 => c.types.mk_list(TY_NASH_BYTES)     // 'k' = List<Bytes>
+        100 => c.types.mk_list(TY_NASH_DATA)      // 'd' = List<Data>
+        120 => {                                  // 'x' = List<Pair<Data, Data>>
+            let p = c.types.mk_pair(TY_NASH_DATA, TY_NASH_DATA)
+            c.types.mk_list(p)
+        }
+        117 => {                                  // 'u' = Pair<Int, List<Data>>
+            let ld = c.types.mk_list(TY_NASH_DATA)
+            c.types.mk_pair(TY_NASH_INT, ld)
+        }
+        71 => c.types.mk_list(TY_NASH_BLS_G1)     // 'G'
+        72 => c.types.mk_list(TY_NASH_BLS_G2)     // 'H'
+        102 => {                                  // 'f' = fn?(A) -> B
+            let ps = Vec.new<u32>()
+            ps.push(tv_a)
+            c.types.mk_fn(ps, tv_b, true)
+        }
+        112 => {                                  // 'p' = fn?(A) -> Bool
+            let ps = Vec.new<u32>()
+            ps.push(tv_a)
+            c.types.mk_fn(ps, TY_NASH_BOOL, true)
+        }
+        103 => {                                  // 'g' = fn?(B, A) -> B
+            let ps = Vec.new<u32>()
+            ps.push(tv_b)
+            ps.push(tv_a)
+            c.types.mk_fn(ps, tv_b, true)
+        }
+        _ => c.types.fresh_var()
+    }
+}
+
+priv fn Checker.find_stdlib_index(c: Checker, mod_path: str, name: str) -> Option<u32> {
+    for i in 0..c.stdlib.len() {
+        if c.stdlib[i].module == mod_path && c.stdlib[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn Checker.instantiate_std_fn(mut c: Checker, std_idx: u32) -> (u32, bool) {
+    let pc = c.stdlib[std_idx.to_u64()].param_codes.clone()
+    let rc = c.stdlib[std_idx.to_u64()].ret_code.clone()
+    let failable = c.stdlib[std_idx.to_u64()].failable
+    let tv_a = c.types.fresh_var()
+    let tv_b = c.types.fresh_var()
+    let pbytes = std.bytes.of_str(pc)
+    let params = Vec.with_capacity<u32>(pbytes.len())
+    for i in 0..pbytes.len() {
+        params.push(c.decode_std_ty(pbytes[i], tv_a, tv_b))
+    }
+    let rbytes = std.bytes.of_str(rc)
+    let ret = if rbytes.is_empty() { TY_NASH_UNIT } else { c.decode_std_ty(rbytes[0], tv_a, tv_b) }
+    (c.types.mk_fn(params, ret, failable), failable)
+}
+
+/// Find a loaded user module index by canonical path (`~`, `~/pool`, `@cardano/v4`, etc.).
+priv fn Checker.find_module_by_path(c: Checker, path: str) -> Option<u64> {
+    for i in 0..c.modules.len() {
+        if c.modules[i].parsed.module_path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Find a resolved type definition by `(module_path, type_name)`.
+priv fn Checker.find_type_def(c: Checker, mod_path: str, name: str) -> Option<u32> {
+    for i in 0..c.types.defs.len() {
+        if c.types.defs[i].module_path == mod_path && c.types.defs[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Resolve an import namespace alias inside module `mod_idx`.
+priv fn Checker.find_namespace(c: Checker, mod_idx: u64, alias: str) -> Option<(ImportRoot, str)> {
+    let ns = c.modules[mod_idx].namespaces.view_of()
+    for i in 0..ns.len() {
+        if ns[i].alias == alias {
+            return .Some((ns[i].root, ns[i].full_path.clone()))
+        }
+    }
+    .None
+}
+
+/// Resolve an explicitly imported symbol inside module `mod_idx`.
+priv fn Checker.find_imported_sym(c: Checker, mod_idx: u64, name: str) -> Option<(ImportRoot, str, str)> {
+    let syms = c.modules[mod_idx].imported_syms.view_of()
+    for i in 0..syms.len() {
+        if syms[i].local_name == name {
+            return .Some((syms[i].root, syms[i].source_module.clone(), syms[i].orig_name.clone()))
+        }
+    }
+    .None
+}
+
+/// Resolve a `TypeExprId` inside module `mod_idx` into a `TyId`.
+priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_map: Map<str, u32>) -> u32 fails { CompileError } {
+    if te_id == NO_NODE {
+        return TY_NASH_UNIT
+    }
+    let te = match c.modules[mod_idx].parsed.type_exprs[te_id.to_u64()] {
+        .FnTy { params, ret, failable, span: _ } => {
+            let pcopy = Vec.with_capacity<u32>(params.len())
+            for i in 0..params.len() {
+                pcopy.push(params[i])
+            }
+            let r_ids = Vec.with_capacity<u32>(pcopy.len())
+            for i in 0..pcopy.len() {
+                r_ids.push(c.resolve_type_expr(mod_idx, pcopy[i], tp_map)?)
+            }
+            let ret_ty = c.resolve_type_expr(mod_idx, ret, tp_map)?
+            return c.types.mk_fn(r_ids, ret_ty, failable)
+        }
+        .Named { path, args, span } => {
+            let pcopy = Vec.with_capacity<str>(path.len())
+            for i in 0..path.len() {
+                pcopy.push(path[i].clone())
+            }
+            let acopy = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() {
+                acopy.push(args[i])
+            }
+            (pcopy, acopy, span)
+        }
+    }
+
+    let path = te.0
+    let raw_args = te.1
+    let span = te.2
+
+    let r_args = Vec.with_capacity<u32>(raw_args.len())
+    for i in 0..raw_args.len() {
+        r_args.push(c.resolve_type_expr(mod_idx, raw_args[i], tp_map)?)
+    }
+
+    if path.len() == 1u64 {
+        let name = path[0].clone()
+        // Check generic type parameter
+        match tp_map.get_cloned(name) {
+            .Some(tid) => return tid
+            .None => {}
+        }
+        // Built-in prelude types
+        if name == "Int" { return TY_NASH_INT }
+        if name == "Bytes" { return TY_NASH_BYTES }
+        if name == "Bool" { return TY_NASH_BOOL }
+        if name == "String" { return TY_NASH_STRING }
+        if name == "Data" { return TY_NASH_DATA }
+        if name == "Unit" { return TY_NASH_UNIT }
+        if name == "Value" { return TY_NASH_VALUE }
+        if name == "G1" { return TY_NASH_BLS_G1 }
+        if name == "G2" { return TY_NASH_BLS_G2 }
+        if name == "MlResult" { return TY_NASH_BLS_ML }
+        if name == "List" {
+            let elem = if r_args.is_empty() { c.types.fresh_var() } else { r_args[0] }
+            return c.types.mk_list(elem)
+        }
+        if name == "Array" {
+            let elem = if r_args.is_empty() { c.types.fresh_var() } else { r_args[0] }
+            return c.types.mk_array(elem)
+        }
+        if name == "Option" {
+            let inner = if r_args.is_empty() { c.types.fresh_var() } else { r_args[0] }
+            return c.types.mk_option(inner)
+        }
+        if name == "Pair" {
+            let a = if r_args.len() >= 1u64 { r_args[0] } else { c.types.fresh_var() }
+            let b = if r_args.len() >= 2u64 { r_args[1] } else { c.types.fresh_var() }
+            return c.types.mk_pair(a, b)
+        }
+
+        // Local module type def
+        let cur_path = c.modules[mod_idx].parsed.module_path.clone()
+        match c.find_type_def(cur_path, name) {
+            .Some(did) => return c.types.alloc(.Named(did, r_args))
+            .None => {}
+        }
+        // Explicitly imported type
+        match c.find_imported_sym(mod_idx, name) {
+            .Some((_, src_mod, orig)) => {
+                match c.find_type_def(src_mod, orig) {
+                    .Some(did) => return c.types.alloc(.Named(did, r_args))
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        fail .Error(Diag.new(span, "unknown type `${name}`"))
+    }
+
+    // Qualified type path: `ns::TypeName`
+    let ns_alias = path[0].clone()
+    let tname = path[path.len() - 1u64].clone()
+    match c.find_namespace(mod_idx, ns_alias) {
+        .Some((_, full_path)) => {
+            if full_path == "crypto/bls12_381/g1" && tname == "G1" { return TY_NASH_BLS_G1 }
+            if full_path == "crypto/bls12_381/g2" && tname == "G2" { return TY_NASH_BLS_G2 }
+            if full_path == "crypto/bls12_381" && tname == "MlResult" { return TY_NASH_BLS_ML }
+            match c.find_type_def(full_path, tname) {
+                .Some(did) => return c.types.alloc(.Named(did, r_args))
+                .None => fail .Error(Diag.new(span, "type `${tname}` not found in `${full_path}`"))
+            }
+        }
+        .None => fail .Error(Diag.new(span, "unknown module namespace `${ns_alias}`"))
+    }
+}
+
+/// Resolve constructor `(def_id, variant_tag, field_tys, result_ty)` from a `::` path.
+priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Span) -> (CallTarget, Vec<u32>, u32) fails { CompileError } {
+    if segs.len() == 2u64 && segs[0] == "Option" {
+        let tv = c.types.fresh_var()
+        let opt_ty = c.types.mk_option(tv)
+        if segs[1] == "Some" {
+            let fs = Vec.new<u32>()
+            fs.push(tv)
+            return (.OptionCtor(0u8), fs, opt_ty)
+        }
+        if segs[1] == "None" {
+            return (.OptionCtor(1u8), Vec.new<u32>(), opt_ty)
+        }
+        fail .Error(Diag.new(span, "unknown Option constructor `${segs[1]}`"))
+    }
+
+    // Single-segment `Some` / `None` prelude constructors
+    if segs.len() == 1u64 && segs[0] == "Some" {
+        let tv = c.types.fresh_var()
+        let fs = Vec.new<u32>()
+        fs.push(tv)
+        return (.OptionCtor(0u8), fs, c.types.mk_option(tv))
+    }
+    if segs.len() == 1u64 && segs[0] == "None" {
+        let tv = c.types.fresh_var()
+        return (.OptionCtor(1u8), Vec.new<u32>(), c.types.mk_option(tv))
+    }
+
+    // Check `Type::Variant` or `ns::Type::Variant` or `Variant` (unqualified)
+    let cur_path = c.modules[mod_idx].parsed.module_path.clone()
+
+    if segs.len() == 1u64 {
+        let cname = segs[0].clone()
+        // Check distinct newtype constructor in current module
+        match c.find_type_def(cur_path, cname) {
+            .Some(did) => {
+                match c.types.defs[did.to_u64()].kind {
+                    .Distinct(base) => {
+                        let fs = Vec.new<u32>()
+                        fs.push(base)
+                        let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+                        return (.DistinctWrap(did), fs, rty)
+                    }
+                    .Record(fields) => {
+                        let fs = Vec.with_capacity<u32>(fields.len())
+                        for i in 0..fields.len() { fs.push(fields[i].ty) }
+                        let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+                        return (.Ctor(did, 0u64), fs, rty)
+                    }
+                    .Enum(_) => {}
+                }
+            }
+            .None => {}
+        }
+        // Check unqualified enum variant in current module
+        for d in 0..c.types.defs.len() {
+            if c.types.defs[d].module_path == cur_path {
+                match c.types.defs[d].kind {
+                    .Enum(vars) => {
+                        for v in 0..vars.len() {
+                            if vars[v].name == cname {
+                                let fs = Vec.with_capacity<u32>(vars[v].fields.len())
+                                for fi in 0..vars[v].fields.len() {
+                                    fs.push(vars[v].fields[fi].ty)
+                                }
+                                let tag = vars[v].tag
+                                let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                return (.Ctor(d.to_u32(), tag), fs, rty)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Check imported symbol constructor
+        match c.find_imported_sym(mod_idx, cname) {
+            .Some((_, src_mod, orig)) => {
+                for d in 0..c.types.defs.len() {
+                    if c.types.defs[d].module_path == src_mod {
+                        match c.types.defs[d].kind {
+                            .Distinct(base) => {
+                                if c.types.defs[d].name == orig {
+                                    let fs = Vec.new<u32>()
+                                    fs.push(base)
+                                    let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                    return (.DistinctWrap(d.to_u32()), fs, rty)
+                                }
+                            }
+                            .Enum(vars) => {
+                                for v in 0..vars.len() {
+                                    if vars[v].name == orig {
+                                        let fs = Vec.with_capacity<u32>(vars[v].fields.len())
+                                        for fi in 0..vars[v].fields.len() {
+                                            fs.push(vars[v].fields[fi].ty)
+                                        }
+                                        let tag = vars[v].tag
+                                        let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                        return (.Ctor(d.to_u32(), tag), fs, rty)
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        fail .Error(Diag.new(span, "unknown constructor `${cname}`"))
+    }
+
+    // 2+ segments: either `EnumType::Variant` or `ns::EnumType::Variant` or `ns::Variant`
+    let target_mod = cur_path
+    let type_name = segs[0].clone()
+    let var_name = segs[1].clone()
+    if segs.len() >= 3u64 {
+        match c.find_namespace(mod_idx, segs[0]) {
+            .Some((_, fp)) => {
+                target_mod = fp
+                type_name = segs[1].clone()
+                var_name = segs[2].clone()
+            }
+            .None => fail .Error(Diag.new(span, "unknown module namespace `${segs[0]}`"))
+        }
+    } else {
+        // Check if segs[0] is a namespace alias (`v4::Spend`)
+        match c.find_namespace(mod_idx, segs[0]) {
+            .Some((_, fp)) => {
+                for d in 0..c.types.defs.len() {
+                    if c.types.defs[d].module_path == fp {
+                        match c.types.defs[d].kind {
+                            .Enum(vars) => {
+                                for v in 0..vars.len() {
+                                    if vars[v].name == var_name {
+                                        let fs = Vec.with_capacity<u32>(vars[v].fields.len())
+                                        for fi in 0..vars[v].fields.len() {
+                                            fs.push(vars[v].fields[fi].ty)
+                                        }
+                                        let tag = vars[v].tag
+                                        let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                        return (.Ctor(d.to_u32(), tag), fs, rty)
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        // Check if `type_name` was imported
+        match c.find_imported_sym(mod_idx, type_name) {
+            .Some((_, sm, orig)) => {
+                target_mod = sm
+                type_name = orig
+            }
+            .None => {}
+        }
+    }
+
+    match c.find_type_def(target_mod, type_name) {
+        .Some(did) => {
+            match c.types.defs[did.to_u64()].kind {
+                .Enum(vars) => {
+                    for v in 0..vars.len() {
+                        if vars[v].name == var_name {
+                            let fs = Vec.with_capacity<u32>(vars[v].fields.len())
+                            for fi in 0..vars[v].fields.len() {
+                                fs.push(vars[v].fields[fi].ty)
+                            }
+                            let tag = vars[v].tag
+                            let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+                            return (.Ctor(did, tag), fs, rty)
+                        }
+                    }
+                    fail .Error(Diag.new(span, "unknown variant `${var_name}` on enum `${type_name}`"))
+                }
+                _ => fail .Error(Diag.new(span, "`${type_name}` is not an enum"))
+            }
+        }
+        .None => fail .Error(Diag.new(span, "unknown enum type `${type_name}`"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-module Typechecking Entry Point
+// ---------------------------------------------------------------------------
+
+/// Typecheck and effect-check a set of parsed Nash modules together.
+pub fn check_modules(move parsed_mods: Vec<ParsedModule>) -> CheckedProgram fails { CompileError } {
+    let checked = Vec.with_capacity<CheckedModule>(parsed_mods.len())
+    for i in 0..parsed_mods.len() {
+        let ne = parsed_mods[i].exprs.len()
+        let np = parsed_mods[i].pats.len()
+        let em = Vec.with_capacity<ExprMeta>(ne)
+        for _ in 0..ne { em.push(ExprMeta.empty()) }
+        let pt = Vec.with_capacity<u32>(np)
+        for _ in 0..np { pt.push(0u32) }
+        checked.push(CheckedModule {
+            parsed: ParsedModule.new(parsed_mods[i].file_id, parsed_mods[i].module_path),
+            expr_meta: em,
+            pat_tys: pt,
+            namespaces: Vec.new<ImportedNamespace>(),
+            imported_syms: Vec.new<ImportedSymbol>(),
+            fn_sigs: Vec.new<ResolvedFnSig>(),
+            script_param_tys: Vec.new<Vec<u32>>(),
+            script_ctx_tys: Vec.new<Vec<u32>>(),
+            const_tys: Vec.new<u32>(),
+        })
+    }
+    // Move parsed modules into CheckedModule slots cleanly
+    let idx: u64 = 0u64
+    let pm_len = parsed_mods.len()
+    let rev = Vec.with_capacity<ParsedModule>(pm_len)
+    while !parsed_mods.is_empty() {
+        let m = parsed_mods.pop() catch { NotFound => break }
+        rev.push(move m)
+    }
+    while !rev.is_empty() {
+        let m = rev.pop() catch { NotFound => break }
+        checked[idx].parsed = move m
+        idx += 1u64
+    }
+
+    let c = Checker {
+        types: TypeArena.new(),
+        stdlib: bundled_stdlib_specs(),
+        modules: checked,
+        cur_mod: 0u64,
+        allow_fail: false,
+        scopes: Vec.new<Vec<LocalBinding>>(),
+    }
+
+    // Pass 1: Resolve 3-root imports & register all type headers
+    c.resolve_all_imports()?
+    c.register_type_headers()
+    c.resolve_type_bodies()?
+    c.register_fn_and_script_sigs()?
+
+    // Pass 2: Typecheck and effect-check every const, fn, script, test, fuzz body
+    for m in 0..c.modules.len() {
+        c.cur_mod = m
+        c.check_module_bodies(m)?
+    }
+
+    CheckedProgram {
+        types: c.types,
+        stdlib: c.stdlib,
+        modules: c.modules,
+    }
+}
+
+priv fn Checker.resolve_all_imports(mut c: Checker) fails { CompileError } {
+    for m in 0..c.modules.len() {
+        let n_imp = c.modules[m].parsed.imports.len()
+        for ii in 0..n_imp {
+            let root = c.modules[m].parsed.imports[ii].root
+            let path = c.modules[m].parsed.imports[ii].path.clone()
+            let kind = c.modules[m].parsed.imports[ii].kind
+            let alias = c.modules[m].parsed.imports[ii].alias.clone()
+            let sp = c.modules[m].parsed.imports[ii].span
+
+            // Validate root exists (no fallback between the 3 disjoint roots!)
+            match root {
+                .Stdlib => {
+                    if !is_bundled_module(path) {
+                        fail .Error(Diag.new(sp, "unknown bundled stdlib module `${path}`"))
+                    }
+                }
+                .Local | .External => {
+                    match c.find_module_by_path(path) {
+                        .Some(_) => {}
+                        .None => fail .Error(Diag.new(sp, "cannot resolve module `${path}`"))
+                    }
+                }
+            }
+
+            match kind {
+                .Module => {
+                    let ns = last_path_segment(path)
+                    c.add_namespace(m, ns, root, path, sp)?
+                }
+                .Alias => {
+                    c.add_namespace(m, alias, root, path, sp)?
+                }
+                .Names => {
+                    let nn = c.modules[m].parsed.imports[ii].names.len()
+                    for ni in 0..nn {
+                        let orig = c.modules[m].parsed.imports[ii].names[ni].name.clone()
+                        let local = if c.modules[m].parsed.imports[ii].names[ni].alias != "" {
+                            c.modules[m].parsed.imports[ii].names[ni].alias.clone()
+                        } else {
+                            orig.clone()
+                        }
+                        let isp = c.modules[m].parsed.imports[ii].names[ni].span
+                        c.add_imported_sym(m, local, root, path, orig, isp)?
+                    }
+                }
+                .Glob => {
+                    // Import every public item from the target module
+                    match root {
+                        .Stdlib => {
+                            for si in 0..c.stdlib.len() {
+                                if c.stdlib[si].module == path {
+                                    let sname = c.stdlib[si].name.clone()
+                                    c.add_imported_sym(m, sname, root, path, sname, sp)?
+                                }
+                            }
+                        }
+                        .Local | .External => {
+                            match c.find_module_by_path(path) {
+                                .Some(tm) => {
+                                    let nt = c.modules[tm].parsed.types.len()
+                                    for ti in 0..nt {
+                                        if c.modules[tm].parsed.types[ti].is_pub {
+                                            let tn = c.modules[tm].parsed.types[ti].name.clone()
+                                            c.add_imported_sym(m, tn, root, path, tn, sp)?
+                                        }
+                                    }
+                                    let nf = c.modules[tm].parsed.fns.len()
+                                    for fi in 0..nf {
+                                        if c.modules[tm].parsed.fns[fi].is_pub {
+                                            let fn_n = c.modules[tm].parsed.fns[fi].name.clone()
+                                            c.add_imported_sym(m, fn_n, root, path, fn_n, sp)?
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Checker.add_namespace(mut c: Checker, m: u64, alias: str, root: ImportRoot, full_path: str, span: Span) fails { CompileError } {
+    for i in 0..c.modules[m].namespaces.len() {
+        if c.modules[m].namespaces[i].alias == alias {
+            // Repeated import of identical module is idempotent
+            if c.modules[m].namespaces[i].full_path == full_path && c.modules[m].namespaces[i].root == root {
+                return
+            }
+            fail .Error(Diag.new(span, "conflicting import namespace `${alias}`"))
+        }
+    }
+    c.modules[m].namespaces.push(ImportedNamespace {
+        alias: alias.clone(),
+        root,
+        full_path: full_path.clone(),
+    })
+}
+
+priv fn Checker.add_imported_sym(mut c: Checker, m: u64, local_name: str, root: ImportRoot, src_mod: str, orig_name: str, span: Span) fails { CompileError } {
+    for i in 0..c.modules[m].imported_syms.len() {
+        if c.modules[m].imported_syms[i].local_name == local_name {
+            if c.modules[m].imported_syms[i].source_module == src_mod && c.modules[m].imported_syms[i].orig_name == orig_name {
+                return
+            }
+            fail .Error(Diag.new(span, "conflicting explicit import `${local_name}`"))
+        }
+    }
+    c.modules[m].imported_syms.push(ImportedSymbol {
+        local_name: local_name.clone(),
+        root,
+        source_module: src_mod.clone(),
+        orig_name: orig_name.clone(),
+    })
+}
+
+priv fn Checker.register_type_headers(mut c: Checker) {
+    for m in 0..c.modules.len() {
+        let mpath = c.modules[m].parsed.module_path.clone()
+        let nt = c.modules[m].parsed.types.len()
+        for ti in 0..nt {
+            let tname = c.modules[m].parsed.types[ti].name.clone()
+            let is_pub = c.modules[m].parsed.types[ti].is_pub
+            let is_trusted = c.modules[m].parsed.types[ti].is_trusted
+            let layout = c.modules[m].parsed.types[ti].layout
+            let tps = Vec.with_capacity<str>(c.modules[m].parsed.types[ti].type_params.len())
+            for k in 0..c.modules[m].parsed.types[ti].type_params.len() {
+                tps.push(c.modules[m].parsed.types[ti].type_params[k].clone())
+            }
+            let did = c.types.defs.len().to_u32()
+            c.types.defs.push(ResolvedTypeDef {
+                id: did,
+                module_path: mpath.clone(),
+                name: tname,
+                is_pub,
+                is_trusted,
+                layout,
+                type_params: tps,
+                kind: .Record(Vec.new<ResolvedField>()),
+            })
+        }
+    }
+}
+
+priv fn Checker.resolve_type_bodies(mut c: Checker) fails { CompileError } {
+    let did: u64 = 0u64
+    for m in 0..c.modules.len() {
+        let nt = c.modules[m].parsed.types.len()
+        for ti in 0..nt {
+            let tp_map = Map.new<str, u32>()
+            let ntp = c.modules[m].parsed.types[ti].type_params.len()
+            for k in 0..ntp {
+                let tp_name = c.modules[m].parsed.types[ti].type_params[k].clone()
+                let tv = c.types.fresh_var()
+                tp_map.insert(move tp_name, tv)
+            }
+
+            let kind = match c.modules[m].parsed.types[ti].body {
+                .Distinct(base_te) => {
+                    let bty = c.resolve_type_expr(m, base_te, tp_map)?
+                    ResolvedTypeKind.Distinct(bty)
+                }
+                .Alias(al_te) => {
+                    let aty = c.resolve_type_expr(m, al_te, tp_map)?
+                    ResolvedTypeKind.Distinct(aty)
+                }
+                .Record(fields) => {
+                    let nf = fields.len()
+                    let fnames = Vec.with_capacity<str>(nf)
+                    let ftes = Vec.with_capacity<u32>(nf)
+                    for fi in 0..nf {
+                        fnames.push(fields[fi].name.clone())
+                        ftes.push(fields[fi].ty)
+                    }
+                    let rfields = Vec.with_capacity<ResolvedField>(nf)
+                    for fi in 0..nf {
+                        let fty = c.resolve_type_expr(m, ftes[fi], tp_map)?
+                        rfields.push(ResolvedField { name: fnames[fi].clone(), ty: fty })
+                    }
+                    ResolvedTypeKind.Record(rfields)
+                }
+                .Enum(vars) => {
+                    let nv = vars.len()
+                    let vnames = Vec.with_capacity<str>(nv)
+                    let vfield_names = Vec.with_capacity<Vec<str>>(nv)
+                    let vfield_tes = Vec.with_capacity<Vec<u32>>(nv)
+                    for vi in 0..nv {
+                        vnames.push(vars[vi].name.clone())
+                        let nf = vars[vi].fields.len()
+                        let fn_list = Vec.with_capacity<str>(nf)
+                        let ft_list = Vec.with_capacity<u32>(nf)
+                        for fi in 0..nf {
+                            fn_list.push(vars[vi].fields[fi].name.clone())
+                            ft_list.push(vars[vi].fields[fi].ty)
+                        }
+                        vfield_names.push(fn_list)
+                        vfield_tes.push(ft_list)
+                    }
+                    let rvars = Vec.with_capacity<ResolvedVariant>(nv)
+                    for vi in 0..nv {
+                        let nf = vfield_names[vi].len()
+                        let rf = Vec.with_capacity<ResolvedField>(nf)
+                        for fi in 0..nf {
+                            let fty = c.resolve_type_expr(m, vfield_tes[vi][fi], tp_map)?
+                            rf.push(ResolvedField { name: vfield_names[vi][fi].clone(), ty: fty })
+                        }
+                        rvars.push(ResolvedVariant { name: vnames[vi].clone(), tag: vi, fields: rf })
+                    }
+                    ResolvedTypeKind.Enum(rvars)
+                }
+            }
+            c.types.defs[did].kind = move kind
+            did += 1u64
+        }
+    }
+}
+
+priv fn Checker.register_fn_and_script_sigs(mut c: Checker) fails { CompileError } {
+    for m in 0..c.modules.len() {
+        let mpath = c.modules[m].parsed.module_path.clone()
+        // Consts
+        let nc = c.modules[m].parsed.consts.len()
+        for ci in 0..nc {
+            let te = c.modules[m].parsed.consts[ci].ty
+            let empty_tp = Map.new<str, u32>()
+            let cty = if te == NO_NODE {
+                c.types.fresh_var()
+            } else {
+                c.resolve_type_expr(m, te, empty_tp)?
+            }
+            c.modules[m].const_tys.push(cty)
+        }
+        // Fns
+        let nf = c.modules[m].parsed.fns.len()
+        for fi in 0..nf {
+            let tp_map = Map.new<str, u32>()
+            let ntp = c.modules[m].parsed.fns[fi].type_params.len()
+            for k in 0..ntp {
+                let tp = c.modules[m].parsed.fns[fi].type_params[k].clone()
+                let tv = c.types.fresh_var()
+                tp_map.insert(move tp, tv)
+            }
+            let np = c.modules[m].parsed.fns[fi].params.len()
+            let pnames = Vec.with_capacity<str>(np)
+            let ptes = Vec.with_capacity<u32>(np)
+            for pi in 0..np {
+                pnames.push(c.modules[m].parsed.fns[fi].params[pi].name.clone())
+                ptes.push(c.modules[m].parsed.fns[fi].params[pi].ty)
+            }
+            let ret_te = c.modules[m].parsed.fns[fi].ret_ty
+            let ptys = Vec.with_capacity<u32>(np)
+            for pi in 0..np {
+                ptys.push(c.resolve_type_expr(m, ptes[pi], tp_map)?)
+            }
+            let rty = if ret_te == NO_NODE { TY_NASH_UNIT } else { c.resolve_type_expr(m, ret_te, tp_map)? }
+            c.modules[m].fn_sigs.push(ResolvedFnSig {
+                module_path: mpath.clone(),
+                name: c.modules[m].parsed.fns[fi].name.clone(),
+                is_pub: c.modules[m].parsed.fns[fi].is_pub,
+                is_failable: c.modules[m].parsed.fns[fi].is_failable,
+                param_names: pnames,
+                param_tys: ptys,
+                ret_ty: rty,
+                fn_idx: fi.to_u32(),
+            })
+        }
+        // Scripts
+        let ns = c.modules[m].parsed.scripts.len()
+        for si in 0..ns {
+            let empty_tp = Map.new<str, u32>()
+            let nsp = c.modules[m].parsed.scripts[si].script_params.len()
+            let sptes = Vec.with_capacity<u32>(nsp)
+            for pi in 0..nsp { sptes.push(c.modules[m].parsed.scripts[si].script_params[pi].ty) }
+            let sptys = Vec.with_capacity<u32>(nsp)
+            for pi in 0..nsp { sptys.push(c.resolve_type_expr(m, sptes[pi], empty_tp)?) }
+            c.modules[m].script_param_tys.push(sptys)
+
+            let ncp = c.modules[m].parsed.scripts[si].ctx_params.len()
+            let cptes = Vec.with_capacity<u32>(ncp)
+            for pi in 0..ncp { cptes.push(c.modules[m].parsed.scripts[si].ctx_params[pi].ty) }
+            let cptys = Vec.with_capacity<u32>(ncp)
+            for pi in 0..ncp { cptys.push(c.resolve_type_expr(m, cptes[pi], empty_tp)?) }
+            c.modules[m].script_ctx_tys.push(cptys)
+        }
+    }
+}
+
+priv fn Checker.check_module_bodies(mut c: Checker, m: u64) fails { CompileError } {
+    // Check consts (total)
+    let nc = c.modules[m].parsed.consts.len()
+    for ci in 0..nc {
+        c.allow_fail = false
+        c.push_scope()
+        let val_e = c.modules[m].parsed.consts[ci].value
+        let sp = c.modules[m].parsed.consts[ci].span
+        let (vty, _) = c.check_expr(val_e)?
+        let expected = c.modules[m].const_tys[ci]
+        c.types.unify(expected, vty, sp)?
+        c.pop_scope()
+    }
+
+    // Check functions (total for `fn`, failable for `fn?`)
+    let nf = c.modules[m].parsed.fns.len()
+    for fi in 0..nf {
+        let is_fail = c.modules[m].parsed.fns[fi].is_failable
+        c.allow_fail = is_fail
+        c.push_scope()
+        let np = c.modules[m].fn_sigs[fi].param_names.len()
+        for pi in 0..np {
+            let pn = c.modules[m].fn_sigs[fi].param_names[pi].clone()
+            let pt = c.modules[m].fn_sigs[fi].param_tys[pi]
+            c.bind(pn, pt)
+        }
+        let body = c.modules[m].parsed.fns[fi].body
+        let sp = c.modules[m].parsed.fns[fi].span
+        let (bty, _) = c.check_expr(body)?
+        let rty = c.modules[m].fn_sigs[fi].ret_ty
+        c.types.unify(rty, bty, sp)?
+        c.pop_scope()
+    }
+
+    // Check scripts (always failable, returns Unit)
+    let ns = c.modules[m].parsed.scripts.len()
+    for si in 0..ns {
+        c.allow_fail = true
+        c.push_scope()
+        let nsp = c.modules[m].parsed.scripts[si].script_params.len()
+        for pi in 0..nsp {
+            let pn = c.modules[m].parsed.scripts[si].script_params[pi].name.clone()
+            let pt = c.modules[m].script_param_tys[si][pi]
+            c.bind(pn, pt)
+        }
+        let ncp = c.modules[m].parsed.scripts[si].ctx_params.len()
+        for pi in 0..ncp {
+            let pn = c.modules[m].parsed.scripts[si].ctx_params[pi].name.clone()
+            let pt = c.modules[m].script_ctx_tys[si][pi]
+            c.bind(pn, pt)
+        }
+        let body = c.modules[m].parsed.scripts[si].body
+        let sp = c.modules[m].parsed.scripts[si].span
+        let (bty, _) = c.check_expr(body)?
+        c.types.unify(TY_NASH_UNIT, bty, sp)?
+        c.pop_scope()
+    }
+
+    // Check tests (failable, returns Unit)
+    let ntests = c.modules[m].parsed.tests.len()
+    for ti in 0..ntests {
+        c.allow_fail = true
+        c.push_scope()
+        let body = c.modules[m].parsed.tests[ti].body
+        let sp = c.modules[m].parsed.tests[ti].span
+        let (bty, _) = c.check_expr(body)?
+        c.types.unify(TY_NASH_UNIT, bty, sp)?
+        c.pop_scope()
+    }
+}
+
+priv fn Checker.require_fail_ctx(c: Checker, span: Span, what: str) fails { CompileError } {
+    if !c.allow_fail {
+        fail .Error(Diag.new(span, "${what} is only allowed inside `fn?`, `script`, `test`, or a local `holds`/`opt`/`else` recovery"))
+    }
+}
+
+priv fn Checker.check_pat(mut c: Checker, pat_id: u32, expected_ty: u32, is_refutable_ok: bool) fails { CompileError } {
+    let m = c.cur_mod
+    c.modules[m].pat_tys[pat_id.to_u64()] = expected_ty
+    match c.modules[m].parsed.pats[pat_id.to_u64()] {
+        .Wildcard { span: _ } => {}
+        .Bind { name, ty, span } => {
+            let bname = name.clone()
+            if ty != NO_NODE {
+                let empty_tp = Map.new<str, u32>()
+                let ann_ty = c.resolve_type_expr(m, ty, empty_tp)?
+                let exp_r = c.types.resolve(expected_ty)
+                // Typed Data narrowing in `let? datum: Escrow = raw_data`!
+                match c.types.tys[exp_r.to_u64()] {
+                    .Data => {
+                        if !is_refutable_ok {
+                            fail .Error(Diag.new(span, "decoding `Data` into `${c.types.format_ty(ann_ty)}` can fail; use `let?`"))
+                        }
+                        c.modules[m].pat_tys[pat_id.to_u64()] = ann_ty
+                        c.bind(bname, ann_ty)
+                        return
+                    }
+                    _ => {
+                        c.types.unify(ann_ty, expected_ty, span)?
+                        c.bind(bname, ann_ty)
+                        return
+                    }
+                }
+            }
+            c.bind(bname, expected_ty)
+        }
+        .IntLit { value: _, span } => {
+            c.types.unify(TY_NASH_INT, expected_ty, span)?
+        }
+        .BoolLit { value: _, span } => {
+            c.types.unify(TY_NASH_BOOL, expected_ty, span)?
+        }
+        .BytesLit { value: _, span } => {
+            c.types.unify(TY_NASH_BYTES, expected_ty, span)?
+        }
+        .Pair { fst, snd, span } => {
+            let a = c.types.fresh_var()
+            let b = c.types.fresh_var()
+            let pt = c.types.mk_pair(a, b)
+            c.types.unify(pt, expected_ty, span)?
+            c.check_pat(fst, a, is_refutable_ok)?
+            c.check_pat(snd, b, is_refutable_ok)?
+        }
+        .List { elems, tail: _, span } => {
+            let n = elems.len()
+            let ecopy = Vec.with_capacity<u32>(n)
+            for i in 0..n { ecopy.push(elems[i]) }
+            let ety = c.types.fresh_var()
+            let lty = c.types.mk_list(ety)
+            c.types.unify(lty, expected_ty, span)?
+            for i in 0..n {
+                c.check_pat(ecopy[i], ety, is_refutable_ok)?
+            }
+        }
+        .Ctor { path, args, span } => {
+            let pcopy = Vec.with_capacity<str>(path.len())
+            for i in 0..path.len() { pcopy.push(path[i].clone()) }
+            let acopy = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() { acopy.push(args[i]) }
+            let (_, ftys, rty) = c.resolve_ctor(m, pcopy, span)?
+            c.types.unify(rty, expected_ty, span)?
+            if acopy.len() != ftys.len() {
+                fail .Error(Diag.new(span, "constructor pattern expects ${std.text.show(ftys.len())} argument(s), found ${std.text.show(acopy.len())}"))
+            }
+            for i in 0..acopy.len() {
+                c.check_pat(acopy[i], ftys[i], is_refutable_ok)?
+            }
+        }
+    }
+}
+
+priv fn Checker.check_stmt(mut c: Checker, stmt_id: u32, is_last: bool) -> (u32, bool) fails { CompileError } {
+    let m = c.cur_mod
+    match c.modules[m].parsed.stmts[stmt_id.to_u64()] {
+        .Let { pat, value, span: _ } => {
+            let (vty, vfail) = c.check_expr(value)?
+            c.check_pat(pat, vty, false)?
+            (TY_NASH_UNIT, vfail)
+        }
+        .LetFail { pat, value, span } => {
+            c.require_fail_ctx(span, "`let?`")?
+            let (vty, _) = c.check_expr(value)?
+            c.check_pat(pat, vty, true)?
+            (TY_NASH_UNIT, true)
+        }
+        .Assert { cond, msg: _, span } => {
+            c.require_fail_ctx(span, "`assert`")?
+            let (cty, _) = c.check_expr(cond)?
+            // `assert` accepts Bool OR a Unit-returning quantifier (`some`/`all`/`none`)
+            let cr = c.types.resolve(cty)
+            match c.types.tys[cr.to_u64()] {
+                .Unit => {}
+                .Bool => {}
+                _ => {
+                    // Also allow `assert some x in xs where ...` (witness-returning query -> Unit!)
+                    match c.modules[m].parsed.exprs[cond.to_u64()] {
+                        .Query { kind: .Some | .Only | .All | .None, .. } => {}
+                        _ => c.types.unify(TY_NASH_BOOL, cty, span)?
+                    }
+                }
+            }
+            (TY_NASH_UNIT, true)
+        }
+        .Assume { cond, span } => {
+            let (cty, _) = c.check_expr(cond)?
+            c.types.unify(TY_NASH_BOOL, cty, span)?
+            (TY_NASH_UNIT, true)
+        }
+        .Expr { expr, span } => {
+            let (ety, efail) = c.check_expr(expr)?
+            if !is_last {
+                let er = c.types.resolve(ety)
+                match c.types.tys[er.to_u64()] {
+                    .Unit => {}
+                    _ => fail .Error(Diag.new(span, "discarded non-Unit expression of type `${c.types.format_ty(ety)}`; use `assert` or `let _ = ...`"))
+                }
+            }
+            (ety, efail)
+        }
+    }
+}
+
+/// Look up a function in current module or imported symbols.
+priv fn Checker.lookup_module_fn(c: Checker, mod_idx: u64, name: str) -> Option<(u64, u32)> {
+    for fi in 0..c.modules[mod_idx].fn_sigs.len() {
+        if c.modules[mod_idx].fn_sigs[fi].name == name {
+            return .Some((mod_idx, fi.to_u32()))
+        }
+    }
+    .None
+}
+
+priv fn Checker.lookup_script(c: Checker, mod_idx: u64, name: str) -> Option<u32> {
+    for si in 0..c.modules[mod_idx].parsed.scripts.len() {
+        if c.modules[mod_idx].parsed.scripts[si].name == name {
+            return .Some(si.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { CompileError } {
+    let m = c.cur_mod
+    let result: (u32, bool) = match c.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .IntLit { value: _, span: _ } => (TY_NASH_INT, false)
+        .BoolLit { value: _, span: _ } => (TY_NASH_BOOL, false)
+        .BytesLit { value: _, span: _ } => (TY_NASH_BYTES, false)
+        .StrLit { value: _, span: _ } => (TY_NASH_STRING, false)
+        .UnitLit { span: _ } => (TY_NASH_UNIT, false)
+        .Hole { span } => fail .Error(Diag.new(span, "unexpected `_` placeholder outside call arguments"))
+
+        .Var { name, span } => {
+            let vname = name.clone()
+            // 1. Local variable
+            match c.lookup_local(vname) {
+                .Some(ty) => {
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = ty
+                    return (ty, false)
+                }
+                .None => {}
+            }
+            // 2. Prelude builtins
+            if vname == "holds" {
+                let tv = c.types.fresh_var()
+                let ps = Vec.new<u32>()
+                ps.push(tv)
+                let fty = c.types.mk_fn(ps, TY_NASH_BOOL, false)
+                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(0u8)
+                return (fty, false)
+            }
+            if vname == "opt" {
+                let tv = c.types.fresh_var()
+                let ps = Vec.new<u32>()
+                ps.push(tv)
+                let fty = c.types.mk_fn(ps, c.types.mk_option(tv), false)
+                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(1u8)
+                return (fty, false)
+            }
+            if vname == "fail" {
+                let tv = c.types.fresh_var()
+                let fty = c.types.mk_fn(Vec.new<u32>(), tv, true)
+                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(2u8)
+                return (fty, false)
+            }
+            if vname == "validate" {
+                let tv = c.types.fresh_var()
+                let ps = Vec.new<u32>()
+                ps.push(tv)
+                let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
+                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(3u8)
+                return (fty, false)
+            }
+            if vname == "script_bytes" {
+                let tv = c.types.fresh_var()
+                let ps = Vec.new<u32>()
+                ps.push(tv)
+                let fty = c.types.mk_fn(ps, TY_NASH_BYTES, false)
+                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(4u8)
+                return (fty, false)
+            }
+            // 3. Module-level const
+            for ci in 0..c.modules[m].parsed.consts.len() {
+                if c.modules[m].parsed.consts[ci].name == vname {
+                    let cty = c.modules[m].const_tys[ci]
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
+                    return (cty, false)
+                }
+            }
+            // 4. Local module fn
+            match c.lookup_module_fn(m, vname) {
+                .Some((_, fidx)) => {
+                    let sig_ps = c.modules[m].fn_sigs[fidx.to_u64()].param_tys.view_of()
+                    let ps = Vec.with_capacity<u32>(sig_ps.len())
+                    for i in 0..sig_ps.len() { ps.push(sig_ps[i]) }
+                    let rty = c.modules[m].fn_sigs[fidx.to_u64()].ret_ty
+                    let ffail = c.modules[m].fn_sigs[fidx.to_u64()].is_failable
+                    let fty = c.types.mk_fn(ps, rty, ffail)
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                    c.modules[m].expr_meta[expr_id.to_u64()].target = .LocalFn(fidx)
+                    return (fty, false)
+                }
+                .None => {}
+            }
+            // 5. Local script (callable from tests/fuzz!)
+            match c.lookup_script(m, vname) {
+                .Some(sidx) => {
+                    let ps = Vec.new<u32>()
+                    for i in 0..c.modules[m].script_param_tys[sidx.to_u64()].len() {
+                        ps.push(c.modules[m].script_param_tys[sidx.to_u64()][i])
+                    }
+                    for i in 0..c.modules[m].script_ctx_tys[sidx.to_u64()].len() {
+                        ps.push(c.modules[m].script_ctx_tys[sidx.to_u64()][i])
+                    }
+                    let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(sidx)
+                    return (fty, false)
+                }
+                .None => {}
+            }
+            // 6. Imported symbol (stdlib fn or module fn)
+            match c.find_imported_sym(m, vname) {
+                .Some((root, src_mod, orig)) => {
+                    match root {
+                        .Stdlib => {
+                            match c.find_stdlib_index(src_mod, orig) {
+                                .Some(si) => {
+                                    let (fty, _) = c.instantiate_std_fn(si)
+                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .StdlibFn(si)
+                                    return (fty, false)
+                                }
+                                .None => {}
+                            }
+                        }
+                        .Local | .External => {
+                            match c.find_module_by_path(src_mod) {
+                                .Some(tm) => {
+                                    match c.lookup_module_fn(tm, orig) {
+                                        .Some((_, fidx)) => {
+                                            let sig_ps = c.modules[tm].fn_sigs[fidx.to_u64()].param_tys.view_of()
+                                            let ps = Vec.with_capacity<u32>(sig_ps.len())
+                                            for i in 0..sig_ps.len() { ps.push(sig_ps[i]) }
+                                            let rty = c.modules[tm].fn_sigs[fidx.to_u64()].ret_ty
+                                            let ffail = c.modules[tm].fn_sigs[fidx.to_u64()].is_failable
+                                            let fty = c.types.mk_fn(ps, rty, ffail)
+                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .LocalFn(fidx)
+                                            return (fty, false)
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            fail .Error(Diag.new(span, "unbound identifier `${vname}`"))
+        }
+
+        .Path { segs, span } => {
+            let scopy = Vec.with_capacity<str>(segs.len())
+            for i in 0..segs.len() { scopy.push(segs[i].clone()) }
+            let (tgt, ftys, rty) = c.resolve_ctor(m, scopy, span)?
+            let out_ty = if ftys.is_empty() {
+                rty
+            } else {
+                c.types.mk_fn(ftys, rty, false)
+            }
+            c.modules[m].expr_meta[expr_id.to_u64()].ty = out_ty
+            c.modules[m].expr_meta[expr_id.to_u64()].target = tgt
+            return (out_ty, false)
+        }
+
+        .Field { target, name, span } => {
+            let fname = name.clone()
+            // Check if `target` is a module namespace (`bytes.slice`, `crypto.blake2b_256`)
+            let maybe_ns: Option<(ImportRoot, str)> = match c.modules[m].parsed.exprs[target.to_u64()] {
+                .Var { name: vn, span: _ } => {
+                    match c.lookup_local(vn) {
+                        .Some(_) => .None
+                        .None => c.find_namespace(m, vn)
+                    }
+                }
+                _ => .None
+            }
+            match maybe_ns {
+                .Some((root, full_path)) => {
+                    match root {
+                        .Stdlib => {
+                            match c.find_stdlib_index(full_path, fname) {
+                                .Some(si) => {
+                                    let (fty, _) = c.instantiate_std_fn(si)
+                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .StdlibFn(si)
+                                    return (fty, false)
+                                }
+                                .None => fail .Error(Diag.new(span, "unknown member `${fname}` in stdlib module `${full_path}`"))
+                            }
+                        }
+                        .Local | .External => {
+                            match c.find_module_by_path(full_path) {
+                                .Some(tm) => {
+                                    match c.lookup_module_fn(tm, fname) {
+                                        .Some((_, fidx)) => {
+                                            let sig_ps = c.modules[tm].fn_sigs[fidx.to_u64()].param_tys.view_of()
+                                            let ps = Vec.with_capacity<u32>(sig_ps.len())
+                                            for i in 0..sig_ps.len() { ps.push(sig_ps[i]) }
+                                            let rty = c.modules[tm].fn_sigs[fidx.to_u64()].ret_ty
+                                            let ffail = c.modules[tm].fn_sigs[fidx.to_u64()].is_failable
+                                            let fty = c.types.mk_fn(ps, rty, ffail)
+                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .LocalFn(fidx)
+                                            return (fty, false)
+                                        }
+                                        .None => {}
+                                    }
+                                    match c.lookup_script(tm, fname) {
+                                        .Some(sidx) => {
+                                            let fty = c.types.mk_fn(Vec.new<u32>(), TY_NASH_UNIT, true)
+                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(sidx)
+                                            return (fty, false)
+                                        }
+                                        .None => fail .Error(Diag.new(span, "unknown member `${fname}` in module `${full_path}`"))
+                                    }
+                                }
+                                .None => fail .Error(Diag.new(span, "module `${full_path}` not loaded"))
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+
+            // Record field access
+            let (tty, tfail) = c.check_expr(target)?
+            let ur = c.types.underlying(tty)
+            match c.types.tys[ur.to_u64()] {
+                .Named(did, _) => {
+                    match c.types.defs[did.to_u64()].kind {
+                        .Record(fields) => {
+                            for fi in 0..fields.len() {
+                                if fields[fi].name == fname {
+                                    let fty = fields[fi].ty
+                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                    c.modules[m].expr_meta[expr_id.to_u64()].failable = tfail
+                                    c.modules[m].expr_meta[expr_id.to_u64()].field_idx = fi.to_u32()
+                                    c.modules[m].expr_meta[expr_id.to_u64()].owner_def = did
+                                    return (fty, tfail)
+                                }
+                            }
+                            fail .Error(Diag.new(span, "record `${c.types.defs[did.to_u64()].name}` has no field `${fname}`"))
+                        }
+                        _ => fail .Error(Diag.new(span, "cannot access field `${fname}` on non-record type `${c.types.format_ty(tty)}`"))
+                    }
+                }
+                _ => fail .Error(Diag.new(span, "cannot access field `${fname}` on type `${c.types.format_ty(tty)}`"))
+            }
+        }
+
+        .Call { callee, args, span } => {
+            let acopy = Vec.with_capacity<u32>(args.len())
+            for i in 0..args.len() { acopy.push(args[i]) }
+            let (cty, cfail) = c.check_expr(callee)?
+            let target = c.modules[m].expr_meta[callee.to_u64()].target
+
+            // Special prelude handlers that absorb failure (`holds`, `opt`)
+            match target {
+                .Prelude(0u8) => {
+                    if acopy.len() != 1u64 {
+                        fail .Error(Diag.new(span, "`holds` expects 1 argument"))
+                    }
+                    let prev_allow = c.allow_fail
+                    c.allow_fail = true
+                    let _ = c.check_expr(acopy[0])?
+                    c.allow_fail = prev_allow
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = TY_NASH_BOOL
+                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(0u8)
+                    return (TY_NASH_BOOL, false)
+                }
+                .Prelude(1u8) => {
+                    if acopy.len() != 1u64 {
+                        fail .Error(Diag.new(span, "`opt` expects 1 argument"))
+                    }
+                    let prev_allow = c.allow_fail
+                    c.allow_fail = true
+                    let (inner_ty, _) = c.check_expr(acopy[0])?
+                    c.allow_fail = prev_allow
+                    let oty = c.types.mk_option(inner_ty)
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = oty
+                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(1u8)
+                    return (oty, false)
+                }
+                .Prelude(2u8) => {
+                    c.require_fail_ctx(span, "`fail()`")?
+                    let tv = c.types.fresh_var()
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = tv
+                    c.modules[m].expr_meta[expr_id.to_u64()].failable = true
+                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(2u8)
+                    return (tv, true)
+                }
+                _ => {}
+            }
+
+            // Check if any arg is a `_` hole -> explicit partial application!
+            let hole_count: u64 = 0u64
+            for i in 0..acopy.len() {
+                match c.modules[m].parsed.exprs[acopy[i].to_u64()] {
+                    .Hole { span: _ } => hole_count += 1u64
+                    _ => {}
+                }
+            }
+
+            let cr = c.types.resolve(cty)
+            let fn_info = match c.types.tys[cr.to_u64()] {
+                .Fn { params, ret, failable } => {
+                    let ps = Vec.with_capacity<u32>(params.len())
+                    for i in 0..params.len() { ps.push(params[i]) }
+                    (ps, ret, failable)
+                }
+                .Var(_) => {
+                    let ps = Vec.with_capacity<u32>(acopy.len())
+                    for _ in 0..acopy.len() { ps.push(c.types.fresh_var()) }
+                    let r = c.types.fresh_var()
+                    let fty = c.types.mk_fn(ps.clone(), r, false)
+                    c.types.unify(cr, fty, span)?
+                    (ps, r, false)
+                }
+                _ => fail .Error(Diag.new(span, "cannot call non-function of type `${c.types.format_ty(cty)}`"))
+            }
+
+            let expected_params = fn_info.0
+            let ret_ty = fn_info.1
+            let fn_failable = fn_info.2
+
+            if acopy.len() != expected_params.len() {
+                fail .Error(Diag.new(span, "expected ${std.text.show(expected_params.len())} argument(s), found ${std.text.show(acopy.len())}"))
+            }
+
+            let any_fail = cfail
+            if hole_count > 0u64 {
+                let hole_tys = Vec.with_capacity<u32>(hole_count)
+                for i in 0..acopy.len() {
+                    match c.modules[m].parsed.exprs[acopy[i].to_u64()] {
+                        .Hole { span: _ } => hole_tys.push(expected_params[i])
+                        _ => {
+                            let (aty, af) = c.check_expr(acopy[i])?
+                            c.types.unify(expected_params[i], aty, span)?
+                            if af { any_fail = true }
+                        }
+                    }
+                }
+                let partial_ty = c.types.mk_fn(hole_tys, ret_ty, fn_failable)
+                c.modules[m].expr_meta[expr_id.to_u64()].ty = partial_ty
+                c.modules[m].expr_meta[expr_id.to_u64()].failable = any_fail
+                c.modules[m].expr_meta[expr_id.to_u64()].target = target
+                return (partial_ty, any_fail)
+            }
+
+            for i in 0..acopy.len() {
+                let (aty, af) = c.check_expr(acopy[i])?
+                c.types.unify(expected_params[i], aty, span)?
+                if af { any_fail = true }
+            }
+            if fn_failable {
+                c.require_fail_ctx(span, "calling failable function")?
+                any_fail = true
+            }
+            c.modules[m].expr_meta[expr_id.to_u64()].ty = ret_ty
+            c.modules[m].expr_meta[expr_id.to_u64()].failable = any_fail
+            c.modules[m].expr_meta[expr_id.to_u64()].target = target
+            return (ret_ty, any_fail)
+        }
+
+        .Pipe { lhs, rhs, span } => {
+            // Pipe-to-last (`x |> f` -> `f(x)`, `x |> f(a)` -> `f(a, x)`, `x |> f(a, _, b)` -> `f(a, x, b)`)
+            let (lty, lfail) = c.check_expr(lhs)?
+            match c.modules[m].parsed.exprs[rhs.to_u64()] {
+                .Call { callee, args, span: _ } => {
+                    let acopy = Vec.with_capacity<u32>(args.len())
+                    let has_hole = false
+                    for i in 0..args.len() {
+                        match c.modules[m].parsed.exprs[args[i].to_u64()] {
+                            .Hole { span: _ } => {
+                                has_hole = true
+                                acopy.push(lhs)
+                            }
+                            _ => acopy.push(args[i])
+                        }
+                    }
+                    if !has_hole {
+                        acopy.push(lhs)
+                    }
+                    let (cty, cfail) = c.check_expr(callee)?
+                    let target = c.modules[m].expr_meta[callee.to_u64()].target
+                    let cr = c.types.resolve(cty)
+                    let fn_info = match c.types.tys[cr.to_u64()] {
+                        .Fn { params, ret, failable } => {
+                            let ps = Vec.with_capacity<u32>(params.len())
+                            for i in 0..params.len() { ps.push(params[i]) }
+                            (ps, ret, failable)
+                        }
+                        _ => fail .Error(Diag.new(span, "pipe target is not callable"))
+                    }
+                    if acopy.len() != fn_info.0.len() {
+                        fail .Error(Diag.new(span, "piped call expects ${std.text.show(fn_info.0.len())} arg(s), got ${std.text.show(acopy.len())}"))
+                    }
+                    let any_fail = lfail || cfail
+                    for i in 0..acopy.len() {
+                        if acopy[i] == lhs {
+                            c.types.unify(fn_info.0[i], lty, span)?
+                        } else {
+                            let (aty, af) = c.check_expr(acopy[i])?
+                            c.types.unify(fn_info.0[i], aty, span)?
+                            if af { any_fail = true }
+                        }
+                    }
+                    if fn_info.2 {
+                        c.require_fail_ctx(span, "piping into failable function")?
+                        any_fail = true
+                    }
+                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fn_info.1
+                    c.modules[m].expr_meta[expr_id.to_u64()].failable = any_fail
+                    c.modules[m].expr_meta[expr_id.to_u64()].target = target
+                    return (fn_info.1, any_fail)
+                }
+                _ => {
+                    let (rty, rfail) = c.check_expr(rhs)?
+                    let target = c.modules[m].expr_meta[rhs.to_u64()].target
+                    let rr = c.types.resolve(rty)
+                    match c.types.tys[rr.to_u64()] {
+                        .Fn { params, ret, failable } => {
+                            if params.len() != 1u64 {
+                                fail .Error(Diag.new(span, "pipe target expects ${std.text.show(params.len())} argument(s), got 1"))
+                            }
+                            let p0 = params[0]
+                            c.types.unify(p0, lty, span)?
+                            let any_fail = lfail || rfail || failable
+                            if failable {
+                                c.require_fail_ctx(span, "piping into failable function")?
+                            }
+                            c.modules[m].expr_meta[expr_id.to_u64()].ty = ret
+                            c.modules[m].expr_meta[expr_id.to_u64()].failable = any_fail
+                            c.modules[m].expr_meta[expr_id.to_u64()].target = target
+                            return (ret, any_fail)
+                        }
+                        _ => fail .Error(Diag.new(span, "pipe target must be a function"))
+                    }
+                }
+            }
+        }
+
+        .RecordLit { path, fields, span } => {
+            let pcopy = Vec.with_capacity<str>(path.len())
+            for i in 0..path.len() { pcopy.push(path[i].clone()) }
+            let fnames = Vec.with_capacity<str>(fields.len())
+            let fvals = Vec.with_capacity<u32>(fields.len())
+            for i in 0..fields.len() {
+                fnames.push(fields[i].name.clone())
+                fvals.push(fields[i].value)
+            }
+            let tname = pcopy[pcopy.len() - 1u64].clone()
+            let cur_path = c.modules[m].parsed.module_path.clone()
+            let maybe_did: Option<u32> = if pcopy.len() == 1u64 {
+                match c.find_type_def(cur_path, tname) {
+                    .Some(d) => .Some(d)
+                    .None => match c.find_imported_sym(m, tname) {
+                        .Some((_, sm, orig)) => c.find_type_def(sm, orig)
+                        .None => .None
+                    }
+                }
+            } else {
+                match c.find_namespace(m, pcopy[0]) {
+                    .Some((_, fp)) => c.find_type_def(fp, tname)
+                    .None => .None
+                }
+            }
+            let did = match maybe_did {
+                .Some(d) => d
+                .None => fail .Error(Diag.new(span, "unknown record type `${tname}`"))
+            }
+            let any_fail = false
+            let def_fields = match c.types.defs[did.to_u64()].kind {
+                .Record(rf) => {
+                    let out = Vec.with_capacity<ResolvedField>(rf.len())
+                    for i in 0..rf.len() {
+                        out.push(ResolvedField { name: rf[i].name.clone(), ty: rf[i].ty })
+                    }
+                    out
+                }
+                _ => fail .Error(Diag.new(span, "`${tname}` is not a record type"))
+            }
+            if fnames.len() != def_fields.len() {
+                fail .Error(Diag.new(span, "record `${tname}` expects ${std.text.show(def_fields.len())} field(s), got ${std.text.show(fnames.len())}"))
+            }
+            for i in 0..fnames.len() {
+                let found = for j in 0..def_fields.len() {
+                    if def_fields[j].name == fnames[i] {
+                        let (vty, vf) = c.check_expr(fvals[i])?
+                        c.types.unify(def_fields[j].ty, vty, span)?
+                        if vf { any_fail = true }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    fail .Error(Diag.new(span, "unknown field `${fnames[i]}` on record `${tname}`"))
+                }
+            }
+            let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+            c.modules[m].expr_meta[expr_id.to_u64()].ty = rty
+            c.modules[m].expr_meta[expr_id.to_u64()].failable = any_fail
+            c.modules[m].expr_meta[expr_id.to_u64()].owner_def = did
+            return (rty, any_fail)
+        }
+
+        .ListLit { elems, span } => {
+            let ecopy = Vec.with_capacity<u32>(elems.len())
+            for i in 0..elems.len() { ecopy.push(elems[i]) }
+            let ety = c.types.fresh_var()
+            let any_fail = false
+            for i in 0..ecopy.len() {
+                let (t, f) = c.check_expr(ecopy[i])?
+                c.types.unify(ety, t, span)?
+                if f { any_fail = true }
+            }
+            (c.types.mk_list(ety), any_fail)
+        }
+
+        .PairLit { fst, snd, span: _ } => {
+            let (t1, f1) = c.check_expr(fst)?
+            let (t2, f2) = c.check_expr(snd)?
+            (c.types.mk_pair(t1, t2), f1 || f2)
+        }
+
+        .Index { target, index, guard, span } => {
+            c.require_fail_ctx(span, "indexed lookup `xs[i]`")?
+            let (tty, _) = c.check_expr(target)?
+            let (ity, _) = c.check_expr(index)?
+            c.types.unify(TY_NASH_INT, ity, span)?
+            let ur = c.types.underlying(tty)
+            let elem_ty = match c.types.tys[ur.to_u64()] {
+                .List(e) => e
+                .Array(e) => e
+                .Bytes => TY_NASH_INT
+                _ => fail .Error(Diag.new(span, "cannot index into type `${c.types.format_ty(tty)}`"))
+            }
+            if guard != NO_NODE {
+                let (gty, _) = c.check_expr(guard)?
+                c.types.unify(TY_NASH_BOOL, gty, span)?
+            }
+            (elem_ty, true)
+        }
+
+        .ValueIndex { target, policy, token, span } => {
+            let (tty, f0) = c.check_expr(target)?
+            let (pty, f1) = c.check_expr(policy)?
+            let (kty, f2) = c.check_expr(token)?
+            c.types.unify(TY_NASH_VALUE, c.types.underlying(tty), span)?
+            c.types.unify(TY_NASH_BYTES, c.types.underlying(pty), span)?
+            c.types.unify(TY_NASH_BYTES, c.types.underlying(kty), span)?
+            (TY_NASH_INT, f0 || f1 || f2)
+        }
+
+        .Unary { op, operand, span } => {
+            let (oty, ofail) = c.check_expr(operand)?
+            match op {
+                .Neg => {
+                    c.types.unify(TY_NASH_INT, c.types.underlying(oty), span)?
+                    (TY_NASH_INT, ofail)
+                }
+                .Not => {
+                    c.types.unify(TY_NASH_BOOL, c.types.underlying(oty), span)?
+                    (TY_NASH_BOOL, ofail)
+                }
+            }
+        }
+
+        .Binary { op, lhs, rhs, span } => {
+            let (lty, lf) = c.check_expr(lhs)?
+            let (rty, rf) = c.check_expr(rhs)?
+            let lu = c.types.underlying(lty)
+            let ru = c.types.underlying(rty)
+            let any_fail = lf || rf
+            match op {
+                .Add | .Sub => {
+                    match c.types.tys[lu.to_u64()] {
+                        .Value => {
+                            c.types.unify(TY_NASH_VALUE, ru, span)?
+                            (TY_NASH_VALUE, true)
+                        }
+                        _ => {
+                            c.types.unify(TY_NASH_INT, lu, span)?
+                            c.types.unify(TY_NASH_INT, ru, span)?
+                            (TY_NASH_INT, any_fail)
+                        }
+                    }
+                }
+                .Mul => {
+                    match c.types.tys[ru.to_u64()] {
+                        .Value => {
+                            c.types.unify(TY_NASH_INT, lu, span)?
+                            (TY_NASH_VALUE, true)
+                        }
+                        _ => {
+                            c.types.unify(TY_NASH_INT, lu, span)?
+                            c.types.unify(TY_NASH_INT, ru, span)?
+                            (TY_NASH_INT, any_fail)
+                        }
+                    }
+                }
+                .Quot | .Rem => {
+                    c.types.unify(TY_NASH_INT, lu, span)?
+                    c.types.unify(TY_NASH_INT, ru, span)?
+                    (TY_NASH_INT, any_fail)
+                }
+                .Concat => {
+                    c.types.unify(lu, ru, span)?
+                    (lty, any_fail)
+                }
+                .Eq | .Neq => {
+                    c.types.unify(lty, rty, span)?
+                    (TY_NASH_BOOL, any_fail)
+                }
+                .Lt | .LtEq | .Gt | .GtEq => {
+                    match c.types.tys[lu.to_u64()] {
+                        .Value => {
+                            c.types.unify(TY_NASH_VALUE, ru, span)?
+                            (TY_NASH_BOOL, any_fail)
+                        }
+                        _ => {
+                            c.types.unify(lu, ru, span)?
+                            (TY_NASH_BOOL, any_fail)
+                        }
+                    }
+                }
+                .And | .Or => {
+                    c.types.unify(TY_NASH_BOOL, lu, span)?
+                    c.types.unify(TY_NASH_BOOL, ru, span)?
+                    (TY_NASH_BOOL, any_fail)
+                }
+                .In => {
+                    let elem = c.types.fresh_var()
+                    let list_t = c.types.mk_list(elem)
+                    c.types.unify(list_t, ru, span)?
+                    c.types.unify(elem, lty, span)?
+                    (TY_NASH_BOOL, any_fail)
+                }
+            }
+        }
+
+        .Fallback { lhs, rhs, span } => {
+            let prev = c.allow_fail
+            c.allow_fail = true
+            let (lty, _) = c.check_expr(lhs)?
+            c.allow_fail = prev
+            let (rty, rf) = c.check_expr(rhs)?
+            c.types.unify(lty, rty, span)?
+            (lty, rf)
+        }
+
+        .If { cond, then_br, else_br, span } => {
+            let (cty, cf) = c.check_expr(cond)?
+            c.types.unify(TY_NASH_BOOL, cty, span)?
+            let (tty, tf) = c.check_expr(then_br)?
+            let (ety, ef) = c.check_expr(else_br)?
+            c.types.unify(tty, ety, span)?
+            (tty, cf || tf || ef)
+        }
+
+        .Match { scrut, arms, span } => {
+            let na = arms.len()
+            let apats = Vec.with_capacity<u32>(na)
+            let aguards = Vec.with_capacity<u32>(na)
+            let abodies = Vec.with_capacity<u32>(na)
+            for i in 0..na {
+                apats.push(arms[i].pat)
+                aguards.push(arms[i].guard)
+                abodies.push(arms[i].body)
+            }
+            let (sty, sf) = c.check_expr(scrut)?
+            let res_ty = c.types.fresh_var()
+            let any_fail = sf
+            for i in 0..na {
+                c.push_scope()
+                c.check_pat(apats[i], sty, true)?
+                if aguards[i] != NO_NODE {
+                    let (gty, gf) = c.check_expr(aguards[i])?
+                    c.types.unify(TY_NASH_BOOL, gty, span)?
+                    if gf { any_fail = true }
+                }
+                let (bty, bf) = c.check_expr(abodies[i])?
+                c.types.unify(res_ty, bty, span)?
+                if bf { any_fail = true }
+                c.pop_scope()
+            }
+            (res_ty, any_fail)
+        }
+
+        .Lambda { params, body, span: _ } => {
+            let np = params.len()
+            let pnames = Vec.with_capacity<str>(np)
+            let ptes = Vec.with_capacity<u32>(np)
+            for i in 0..np {
+                pnames.push(params[i].name.clone())
+                ptes.push(params[i].ty)
+            }
+            c.push_scope()
+            let ptys = Vec.with_capacity<u32>(np)
+            let empty_tp = Map.new<str, u32>()
+            for i in 0..np {
+                let pt = if ptes[i] == NO_NODE {
+                    c.types.fresh_var()
+                } else {
+                    c.resolve_type_expr(m, ptes[i], empty_tp)?
+                }
+                ptys.push(pt)
+                c.bind(pnames[i].clone(), pt)
+            }
+            let (bty, bf) = c.check_expr(body)?
+            c.pop_scope()
+            (c.types.mk_fn(ptys, bty, bf), false)
+        }
+
+        .Block { stmts, span: _ } => {
+            let ns = stmts.len()
+            let scopy = Vec.with_capacity<u32>(ns)
+            for i in 0..ns { scopy.push(stmts[i]) }
+            c.push_scope()
+            let last_ty = TY_NASH_UNIT
+            let any_fail = false
+            for i in 0..ns {
+                let is_last = i + 1u64 == ns
+                let (sty, sf) = c.check_stmt(scopy[i], is_last)?
+                if sf { any_fail = true }
+                if is_last { last_ty = sty }
+            }
+            c.pop_scope()
+            (last_ty, any_fail)
+        }
+
+        .Query { kind, var_name, acc_name, init_expr, source, by_index, predicate, body_expr, span } => {
+            let vname = var_name.clone()
+            let aname = acc_name.clone()
+            let (src_ty, src_fail) = c.check_expr(source)?
+            let elem_ty = c.types.fresh_var()
+            let list_ty = c.types.mk_list(elem_ty)
+            c.types.unify(list_ty, c.types.underlying(src_ty), span)?
+
+            if by_index != NO_NODE {
+                let (ity, _) = c.check_expr(by_index)?
+                c.types.unify(TY_NASH_INT, ity, span)?
+            }
+
+            match kind {
+                .Some | .Only => {
+                    c.require_fail_ctx(span, "witness query (`some`/`only`)")?
+                    c.push_scope()
+                    c.bind(vname, elem_ty)
+                    if predicate != NO_NODE {
+                        let (pty, _) = c.check_expr(predicate)?
+                        c.types.unify(TY_NASH_BOOL, pty, span)?
+                    }
+                    c.pop_scope()
+                    (elem_ty, true)
+                }
+                .All | .None => {
+                    c.require_fail_ctx(span, "quantifier (`all`/`none`)")?
+                    c.push_scope()
+                    c.bind(vname, elem_ty)
+                    if predicate != NO_NODE {
+                        let (pty, _) = c.check_expr(predicate)?
+                        c.types.unify(TY_NASH_BOOL, pty, span)?
+                    }
+                    c.pop_scope()
+                    (TY_NASH_UNIT, true)
+                }
+                .Count => {
+                    c.push_scope()
+                    c.bind(vname, elem_ty)
+                    let pf = false
+                    if predicate != NO_NODE {
+                        let (pty, f) = c.check_expr(predicate)?
+                        c.types.unify(TY_NASH_BOOL, pty, span)?
+                        pf = f
+                    }
+                    c.pop_scope()
+                    (TY_NASH_INT, src_fail || pf)
+                }
+                .Sum => {
+                    c.push_scope()
+                    c.bind(vname, elem_ty)
+                    let pf = false
+                    if predicate != NO_NODE {
+                        let (pty, f) = c.check_expr(predicate)?
+                        c.types.unify(TY_NASH_BOOL, pty, span)?
+                        pf = f
+                    }
+                    let (bty, bf) = c.check_expr(body_expr)?
+                    c.types.unify(TY_NASH_INT, c.types.underlying(bty), span)?
+                    c.pop_scope()
+                    (TY_NASH_INT, src_fail || pf || bf)
+                }
+                .Fold => {
+                    let (acc_ty, init_f) = c.check_expr(init_expr)?
+                    c.push_scope()
+                    c.bind(aname, acc_ty)
+                    c.bind(vname, elem_ty)
+                    let pf = false
+                    if predicate != NO_NODE {
+                        let (pty, f) = c.check_expr(predicate)?
+                        c.types.unify(TY_NASH_BOOL, pty, span)?
+                        pf = f
+                    }
+                    let (bty, bf) = c.check_expr(body_expr)?
+                    c.types.unify(acc_ty, bty, span)?
+                    c.pop_scope()
+                    (acc_ty, src_fail || init_f || pf || bf)
+                }
+            }
+        }
+    }
+
+    c.modules[m].expr_meta[expr_id.to_u64()].ty = result.0
+    c.modules[m].expr_meta[expr_id.to_u64()].failable = result.1
+    result
+}
