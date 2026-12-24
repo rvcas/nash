@@ -1,0 +1,19 @@
+import (
+    bytes,
+    crypto/hash,
+
+    ~/pool,
+)
+
+-- Compile-time DAG dependency: compiles `pool.pool` first, computes its Plutus V4 script hash
+-- (`blake2b_224(#03 ++ flat_bytes)`) on the embedded VM at compile time, and splices a 28-byte literal!
+pub const POOL_SCRIPT_HASH: Bytes = hash.blake2b_224(#03 ++ script_bytes(pool.pool))
+
+script lp_mint(expected_pool_hash: Bytes):
+    assert expected_pool_hash == POOL_SCRIPT_HASH
+
+test "compile-time script_bytes hash folds to 28-byte literal":
+    @budget(cpu: 5_000_000, mem: 30_000)
+    assert bytes.length(POOL_SCRIPT_HASH) == 28
+    assert holds(lp_mint(POOL_SCRIPT_HASH))
+    assert not holds(lp_mint(#0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000))

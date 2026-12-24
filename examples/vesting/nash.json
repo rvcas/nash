@@ -1,0 +1,6 @@
+{
+  "name": "@nash/vesting",
+  "version": "0.1.0",
+  "src": "src",
+  "optimize": "balanced"
+}

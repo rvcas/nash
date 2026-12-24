@@ -1,0 +1,39 @@
+pub type PubKeyHash = distinct Bytes
+
+pub type Output:
+    address: PubKeyHash
+    value: Value
+
+@trusted
+pub type Tx:
+    inputs: List<Data>
+    ref_inputs: Data
+    outputs: List<Output>
+    fee: Data
+    mint: Value
+    certs: Data
+    wdrl: Data
+    valid_range: Data
+    signatories: List<PubKeyHash>
+    redeemers: Data
+    datums: Data
+    id: Data
+    votes: Data
+    proposals: Data
+    treasury: Data
+    donation: Data
+
+@trusted
+pub type ScriptContext:
+    tx: Tx
+    redeemer: Data
+    datum: Data
+
+pub type EscrowDatum:
+    seller: PubKeyHash
+    beneficiary: PubKeyHash
+    price: Int
+
+pub type EscrowAction:
+    Claim(out_idx: Int)
+    Cancel

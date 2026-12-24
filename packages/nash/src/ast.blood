@@ -165,6 +165,8 @@ pub enum Expr {
     Call { callee: u32, args: Vec<u32>, span: Span },
     /// Record literal (`Escrow { seller: s, price: 10 }`)
     RecordLit { path: Vec<str>, fields: Vec<FieldInit>, span: Span },
+    /// Record functional update (`order { price: 20 }`)
+    RecordUpdate { target: u32, fields: Vec<FieldInit>, span: Span },
     /// List literal (`[1, 2, 3]`)
     ListLit { elems: Vec<u32>, span: Span },
     /// Pair literal (`(a, b)`)

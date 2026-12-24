@@ -780,6 +780,14 @@ priv fn Parser.parse_pat(mut p: Parser) -> u32 fails { CompileError } {
         let elems = Vec.new<u32>()
         let tail = NO_NODE
         while p.peek_kind() != TK_RBRACKET && p.peek_kind() != TK_EOF {
+            if p.peek_kind() == TK_DOT_DOT {
+                let _ = p.advance()
+                tail = p.parse_pat()?
+                if p.peek_kind() == TK_COMMA {
+                    let _ = p.advance()
+                }
+                break
+            }
             elems.push(p.parse_pat()?)
             if p.peek_kind() == TK_COMMA {
                 let _ = p.advance()
@@ -1036,7 +1044,7 @@ priv fn Parser.parse_postfix(mut p: Parser) -> u32 fails { CompileError } {
             let sp = p.span()
             let _ = p.advance()
             let ftok = p.peek()
-            if ftok.kind != TK_LOWER_IDENT && !(ftok.kind >= 20u8 && ftok.kind <= 52u8) {
+            if ftok.kind != TK_LOWER_IDENT && ftok.kind != TK_UPPER_IDENT && !(ftok.kind >= 20u8 && ftok.kind <= 52u8) {
                 fail .Error(Diag.new(ftok.span(p.file_id), "expected field or member name after `.`"))
             }
             let _ = p.advance()
@@ -1077,6 +1085,30 @@ priv fn Parser.parse_postfix(mut p: Parser) -> u32 fails { CompileError } {
                 }
                 expr = p.add_expr(.Index { target: expr, index: first, guard, span: sp })
             }
+            continue
+        }
+        if k == TK_LBRACE {
+            let sp = p.span()
+            let _ = p.advance()
+            let fields = Vec.new<FieldInit>()
+            while p.peek_kind() != TK_RBRACE && p.peek_kind() != TK_EOF {
+                let ftok = p.expect(TK_LOWER_IDENT)?
+                let fname = p.text(ftok)
+                let fval = if p.peek_kind() == TK_COLON {
+                    let _ = p.advance()
+                    p.parse_expr()?
+                } else {
+                    p.add_expr(.Var { name: fname.clone(), span: ftok.span(p.file_id) })
+                }
+                fields.push(FieldInit { name: fname, value: fval, span: ftok.span(p.file_id) })
+                if p.peek_kind() == TK_COMMA {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(TK_RBRACE)?
+            expr = p.add_expr(.RecordUpdate { target: expr, fields, span: sp })
             continue
         }
         break

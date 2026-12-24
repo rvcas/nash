@@ -1,0 +1,61 @@
+import (
+    value,
+
+    ~/types.*,
+)
+
+script escrow(ctx: ScriptContext):
+    let? datum: EscrowDatum = ctx.datum
+    let? action: EscrowAction = ctx.redeemer
+    let tx = ctx.tx
+    match action:
+        EscrowAction::Claim(idx) ->
+            assert datum.beneficiary in tx.signatories
+            assert some out in tx.outputs by idx where
+                out.address == datum.seller and
+                out.value[#"", #""] >= datum.price
+        EscrowAction::Cancel ->
+            assert datum.seller in tx.signatories
+
+script escrow_direct(datum: EscrowDatum, action: EscrowAction, outputs: List<Output>, sigs: List<PubKeyHash>):
+    match action:
+        EscrowAction::Claim(idx) ->
+            assert datum.beneficiary in sigs
+            assert some out in outputs by idx where
+                out.address == datum.seller and
+                out.value[#"", #""] >= datum.price
+        EscrowAction::Cancel ->
+            assert datum.seller in sigs
+
+test "escrow claim and cancel with CPS holds":
+    @budget(cpu: 50_000_000, mem: 200_000)
+    let seller = PubKeyHash(#aa01)
+    let buyer = PubKeyHash(#bb02)
+    let thief = PubKeyHash(#cc03)
+    let datum = EscrowDatum { seller: seller, beneficiary: buyer, price: 5_000_000 }
+    let pay_out = Output {
+        address: seller,
+        value: value.insert(#"", #"", 5_000_000, value.empty()),
+    }
+    let short_out = Output {
+        address: seller,
+        value: value.insert(#"", #"", 1_000_000, value.empty()),
+    }
+    -- Valid claim at index 1
+    assert holds(escrow_direct(datum, EscrowAction::Claim(1), [short_out, pay_out], [buyer]))
+    -- Underpaid output at index 0 fails
+    assert not holds(escrow_direct(datum, EscrowAction::Claim(0), [short_out, pay_out], [buyer]))
+    -- Unsigned by beneficiary fails
+    assert not holds(escrow_direct(datum, EscrowAction::Claim(1), [short_out, pay_out], [thief]))
+    -- Valid cancel by seller
+    assert holds(escrow_direct(datum, EscrowAction::Cancel, [], [seller]))
+    -- Cancel by non-seller fails
+    assert not holds(escrow_direct(datum, EscrowAction::Cancel, [], [buyer]))
+
+fuzz "escrow cancel requires seller signature"(seller_bs: Bytes, other_bs: Bytes, price: Int):
+    assume seller_bs != other_bs
+    let seller = PubKeyHash(seller_bs)
+    let other = PubKeyHash(other_bs)
+    let datum = EscrowDatum { seller: seller, beneficiary: other, price: price }
+    assert holds(escrow_direct(datum, EscrowAction::Cancel, [], [seller]))
+    assert not holds(escrow_direct(datum, EscrowAction::Cancel, [], [other]))

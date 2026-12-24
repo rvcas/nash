@@ -690,3 +690,167 @@ test "nash fmt canonical 3-section sorted imports, comments, single-entry, and i
     assert(second == formatted)
 }
 
+test "generic user functions instantiate polymorphically at distinct call sites" {
+    let src = "
+fn id<A>(x: A) -> A:
+    x
+
+fn first_of<A, B>(p: Pair<A, B>) -> A:
+    let (a, _) = p
+    a
+
+fn? head_or_fail<A>(xs: List<A>) -> A:
+    let? [h, .._] = xs
+    h
+
+test \"polymorphic instantiation\":
+    assert id(42) == 42
+    assert id(#dead_beef) == #dead_beef
+    assert id(true)
+    assert first_of((7, #aa)) == 7
+    assert first_of((#bb, 99)) == #bb
+    assert (head_or_fail([10, 20]) else 0) == 10
+    assert (head_or_fail([#01, #02]) else #ff) == #01
+    assert not holds(head_or_fail([]))
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "record update syntax on both Native SOP and RawData script parameters" {
+    let src = "
+type Account:
+    owner: Bytes
+    balance: Int
+    nonce: Int
+
+script check_deposit(acc: Account, delta: Int, expected_bal: Int):
+    let updated = acc { balance: acc.balance + delta, nonce: acc.nonce + 1 }
+    assert updated.owner == acc.owner
+    assert updated.balance == expected_bal
+    assert updated.nonce == acc.nonce + 1
+
+test \"record updates\":
+    let a = Account { owner: #aa01, balance: 100, nonce: 1 }
+    let b = a { balance: 250 }
+    assert b.owner == #aa01
+    assert b.balance == 250
+    assert b.nonce == 1
+    let nonce = 7
+    let c = b { nonce }
+    assert c.nonce == 7
+    assert c.balance == 250
+    -- Also test record update on a RawData script parameter!
+    assert holds(check_deposit(a, 50, 150))
+    assert not holds(check_deposit(a, 50, 999))
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "list patterns ([], [a, b], [h, ..t]) and nested patterns in match, let?, and CPS" {
+    let src = "
+type Inner:
+    Val(n: Int)
+    Empty
+
+fn sum_list(xs: List<Int>) -> Int:
+    match xs:
+        [] -> 0
+        [x] -> x
+        [h, ..t] -> h + sum_list(t)
+
+fn unwrap_nested(x: Option<Inner>) -> Int:
+    match x:
+        Option::Some(Inner::Val(0)) -> 100
+        Option::Some(Inner::Val(n)) -> n
+        Option::Some(Inner::Empty) -> -1
+        Option::None -> -2
+
+fn? require_two(xs: List<Int>) -> Bool:
+    let? [_, _, .._] = xs
+    true
+
+test \"list and nested patterns\":
+    assert sum_list([]) == 0
+    assert sum_list([42]) == 42
+    assert sum_list([1, 2, 3, 4]) == 10
+
+    let? [a, b, ..rest] = [10, 20, 30, 40]
+    assert a == 10
+    assert b == 20
+    assert sum_list(rest) == 70
+
+    assert unwrap_nested(Option::Some(Inner::Val(0))) == 100
+    assert unwrap_nested(Option::Some(Inner::Val(9))) == 9
+    assert unwrap_nested(Option::Some(Inner::Empty)) == -1
+    assert unwrap_nested(Option::None) == -2
+
+    -- Nested `let?` pattern inside CPS `holds`!
+    assert holds(unwrap_nested(Option::Some(Inner::Val(5))) == 5)
+    assert holds(require_two([1, 2]))
+    assert not holds(require_two([1]))
+    assert not holds(require_two([]))
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "multi-module pub import re-export traversal and privacy enforcement" {
+    let leaf_mod = "
+pub const MAGIC: Int = 77
+
+pub type Token:
+    id: Bytes
+    qty: Int
+
+pub fn double(x: Int) -> Int:
+    x * 2
+
+fn secret(x: Int) -> Int:
+    x + 1
+"
+    let mid_mod = "
+pub import bytes as codec
+pub import ~/leaf as sub
+pub import ~/leaf.{ MAGIC, Token, double }
+"
+    let root_mod = "
+import ~/mid
+
+test \"pub import traversal\":
+    let t: mid::sub::Token = mid::sub::Token { id: #cafe, qty: 3 }
+    let t2: mid::Token = t { qty: mid.double(t.qty) }
+    assert t2.qty == 6
+    assert mid.sub.double(10) == 20
+    assert mid.MAGIC == 77
+    assert mid.codec.length(t2.id) == 2
+"
+    let units = Vec.with_capacity<SourceUnit>(3)
+    units.push(SourceUnit { module_path: "~/leaf", src: leaf_mod.clone() })
+    units.push(SourceUnit { module_path: "~/mid", src: mid_mod })
+    units.push(SourceUnit { module_path: "~", src: root_mod })
+
+    let results = run_sources_tests(units, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+
+    // Private item `secret` MUST NOT be importable from `~/leaf`
+    let bad_root = "import ~/leaf.{ secret }\ntest \"x\":\n  assert secret(1) == 2\n"
+    let bad_units = Vec.with_capacity<SourceUnit>(2)
+    bad_units.push(SourceUnit { module_path: "~/leaf", src: leaf_mod })
+    bad_units.push(SourceUnit { module_path: "~", src: bad_root })
+    let rejected = false
+    let _ = check_sources(bad_units) catch {
+        CompileError.Error(_) => {
+            rejected = true
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    assert(rejected)
+}
+
+

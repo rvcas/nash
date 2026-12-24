@@ -168,9 +168,9 @@ priv fn execute_compiled_tests(compiled: [CompiledTest]) -> Vec<TestRunResult> {
 
 /// Compile and execute all `test "..."` declarations in a single Nash source string.
 pub fn run_source_tests(src: str, opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
-    let prog = check_source(src)?
-    let compiled = compile_all_tests(move prog, opts)?
-    execute_compiled_tests(compiled)
+    let units = Vec.with_capacity<SourceUnit>(1)
+    units.push(SourceUnit { module_path: "~", src: src.clone() })
+    run_sources_tests(units, opts)?
 }
 
 /// Compile and execute all `test "..."` declarations across multiple Nash modules.

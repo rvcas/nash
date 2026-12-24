@@ -1,0 +1,16 @@
+import ~.*
+
+-- Constant-product AMM Pool validator:
+-- 1. Sparse 16-field `Tx` Data projection (reads only `tx.outputs`)
+-- 2. Horizontal multi-query fusion: `only` + `sum` over `tx.outputs` fuse into ONE single UPLC 1.2 `case` loop!
+script pool(ctx: ScriptContext):
+    let? datum: PoolDatum = ctx.datum
+    let tx = ctx.tx
+    let? next_pool = only o in tx.outputs where o.address == datum.pool_addr
+    let total_fees = sum o.fee_paid for o in tx.outputs where o.fee_paid > 0
+    assert preserves_k(datum.reserve_a, datum.reserve_b, next_pool.reserve_a, next_pool.reserve_b)
+    assert total_fees >= datum.min_fee
+
+fuzz "AMM k-invariant holds under positive swap"(a: Int, b: Int, da: Int):
+    assume a > 0 and b > 0 and da >= 0
+    assert preserves_k(a, b, a + da, b)

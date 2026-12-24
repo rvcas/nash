@@ -1,0 +1,51 @@
+pub type PubKeyHash = distinct Bytes
+
+pub type Bound:
+    NegInf
+    Finite(time: Int)
+    PosInf
+
+pub type VestingDatum:
+    owner: PubKeyHash
+    beneficiary: PubKeyHash
+    lock_until: Int
+
+pub type VestingAction:
+    Claim
+    Reclaim
+
+script vesting(
+    datum: VestingDatum,
+    action: VestingAction,
+    lower_bound: Option<Bound>,
+    signatories: List<PubKeyHash>,
+):
+    match action:
+        VestingAction::Claim ->
+            assert datum.beneficiary in signatories
+            let? Option::Some(Bound::Finite(now)) = lower_bound
+            assert now >= datum.lock_until
+        VestingAction::Reclaim ->
+            assert datum.owner in signatories
+
+test "vesting nested pattern match and time-lock checks":
+    @budget(cpu: 40_000_000, mem: 150_000)
+    let owner = PubKeyHash(#aa)
+    let ben = PubKeyHash(#bb)
+    let d = VestingDatum { owner: owner, beneficiary: ben, lock_until: 1_700_000_000 }
+
+    -- Unlocked after lock_until
+    assert holds(vesting(d, VestingAction::Claim, Option::Some(Bound::Finite(1_700_000_000)), [ben]))
+    -- Locked before lock_until
+    assert not holds(vesting(d, VestingAction::Claim, Option::Some(Bound::Finite(1_699_999_999)), [ben]))
+    -- Unbounded lower bound (NegInf or None) rejected
+    assert not holds(vesting(d, VestingAction::Claim, Option::Some(Bound::NegInf), [ben]))
+    assert not holds(vesting(d, VestingAction::Claim, Option::None, [ben]))
+    -- Owner can reclaim
+    assert holds(vesting(d, VestingAction::Reclaim, Option::None, [owner]))
+
+fuzz "vesting claim succeeds whenever now >= lock_until"(lock_until: Int, delta: Int, ben_bs: Bytes):
+    assume delta >= 0
+    let ben = PubKeyHash(ben_bs)
+    let d = VestingDatum { owner: PubKeyHash(#00), beneficiary: ben, lock_until: lock_until }
+    assert holds(vesting(d, VestingAction::Claim, Option::Some(Bound::Finite(lock_until + delta)), [ben]))

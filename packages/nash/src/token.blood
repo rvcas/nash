@@ -99,6 +99,7 @@ pub const TK_QUESTION: u8 = 72u8
 pub const TK_AT: u8 = 73u8
 pub const TK_TILDE: u8 = 74u8
 pub const TK_UNDERSCORE: u8 = 75u8
+pub const TK_DOT_DOT: u8 = 76u8
 
 // Operators
 pub const TK_PLUS: u8 = 80u8
@@ -194,6 +195,7 @@ pub fn token_kind_name(k: u8) -> str {
         73 => "'@'"
         74 => "'~'"
         75 => "'_'"
+        76 => "'..'"
         80 => "'+'"
         81 => "'++'"
         82 => "'-'"

@@ -1,0 +1,38 @@
+pub type ScriptHash = distinct Bytes
+
+pub type PoolOutput:
+    address: ScriptHash
+    reserve_a: Int
+    reserve_b: Int
+    fee_paid: Int
+
+@trusted
+pub type Tx:
+    inputs: List<Data>
+    ref_inputs: Data
+    outputs: List<PoolOutput>
+    fee: Data
+    mint: Value
+    certs: Data
+    wdrl: Data
+    valid_range: Data
+    signatories: List<Bytes>
+    redeemers: Data
+    datums: Data
+    id: Data
+    votes: Data
+    proposals: Data
+    treasury: Data
+    donation: Data
+
+@trusted
+pub type ScriptContext:
+    tx: Tx
+    redeemer: Data
+    datum: Data
+
+pub type PoolDatum:
+    pool_addr: ScriptHash
+    reserve_a: Int
+    reserve_b: Int
+    min_fee: Int

@@ -66,6 +66,7 @@ pub struct ResolvedFnSig {
     pub name: str,
     pub is_pub: bool,
     pub is_failable: bool,
+    pub type_param_vars: Vec<u32>,
     pub param_names: Vec<str>,
     pub param_tys: Vec<u32>,
     pub ret_ty: u32,
@@ -76,7 +77,10 @@ pub struct ResolvedFnSig {
 @derive(Copy, Eq, Show)
 pub enum CallTarget {
     None,
-    LocalFn(u32),
+    /// User function in `(module_idx, fn_idx)`
+    ModuleFn(u32, u32),
+    /// Module constant in `(module_idx, const_idx)`
+    ModuleConst(u32, u32),
     Script(u32, u32),
     StdlibFn(u32),
     /// Prelude builtin: 0=holds, 1=opt, 2=fail, 3=validate, 4=script_bytes
@@ -352,3 +356,54 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
 
     fail .Error(Diag.new(span, "type mismatch: expected `${a.format_ty(r1)}`, found `${a.format_ty(r2)}`"))
 }
+
+/// Instantiate a polymorphic type by replacing quantified `Ty.Var(vid)` entries in `subst`
+/// with fresh type variables, leaving all other types unchanged.
+pub fn TypeArena.instantiate_ty(mut a: TypeArena, tid: u32, subst: Map<u32, u32>) -> u32 {
+    let r = a.resolve(tid)
+    match a.tys[r.to_u64()] {
+        .Var(vid) => match subst.get_cloned(vid) {
+            .Some(fresh) => fresh
+            .None => r
+        }
+        .List(e) => {
+            let ie = a.instantiate_ty(e, subst)
+            a.mk_list(ie)
+        }
+        .Array(e) => {
+            let ie = a.instantiate_ty(e, subst)
+            a.mk_array(ie)
+        }
+        .Option(e) => {
+            let ie = a.instantiate_ty(e, subst)
+            a.mk_option(ie)
+        }
+        .Pair(x, y) => {
+            let ix = a.instantiate_ty(x, subst)
+            let iy = a.instantiate_ty(y, subst)
+            a.mk_pair(ix, iy)
+        }
+        .Named(did, args) => {
+            let n = args.len()
+            if n == 0u64 {
+                return r
+            }
+            let ac = Vec.with_capacity<u32>(n)
+            for i in 0..n { ac.push(args[i]) }
+            let out = Vec.with_capacity<u32>(n)
+            for i in 0..n { out.push(a.instantiate_ty(ac[i], subst)) }
+            a.alloc(.Named(did, out))
+        }
+        .Fn { params, ret, failable } => {
+            let n = params.len()
+            let pc = Vec.with_capacity<u32>(n)
+            for i in 0..n { pc.push(params[i]) }
+            let out = Vec.with_capacity<u32>(n)
+            for i in 0..n { out.push(a.instantiate_ty(pc[i], subst)) }
+            let ir = a.instantiate_ty(ret, subst)
+            a.mk_fn(out, ir, failable)
+        }
+        _ => r
+    }
+}
+

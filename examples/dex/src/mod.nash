@@ -1,0 +1,4 @@
+pub import ~/types.*
+
+pub fn preserves_k(old_a: Int, old_b: Int, new_a: Int, new_b: Int) -> Bool:
+    new_a > 0 and new_b > 0 and new_a * new_b >= old_a * old_b

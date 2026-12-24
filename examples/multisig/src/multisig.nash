@@ -1,0 +1,40 @@
+import ~/types.*
+
+-- Generic helper demonstrating polymorphic type instantiation
+fn has_at_least_one<A>(xs: List<A>) -> Bool:
+    match xs:
+        [] -> false
+        [_, .._] -> true
+
+script multisig(config: MultisigConfig, signatories: List<KeyHash>):
+    assert config.threshold > 0
+    let signed = count k in config.signers where k in signatories
+    assert signed >= config.threshold
+
+test "2-of-3 threshold multisig":
+    @budget(cpu: 80_000_000, mem: 300_000)
+    let k1 = KeyHash(#01)
+    let k2 = KeyHash(#02)
+    let k3 = KeyHash(#03)
+    let k4 = KeyHash(#04)
+    let cfg = MultisigConfig { signers: [k1, k2, k3], threshold: 2 }
+
+    assert has_at_least_one(cfg.signers)
+    assert has_at_least_one([1, 2, 3])
+    assert not has_at_least_one([])
+    -- 2 valid signers pass
+    assert holds(multisig(cfg, [k1, k3]))
+    -- 3 valid signers pass
+    assert holds(multisig(cfg, [k1, k2, k3]))
+    -- Only 1 valid signer fails
+    assert not holds(multisig(cfg, [k1, k4]))
+    -- Updating threshold to 3 rejects 2 signers
+    let strict_cfg = cfg { threshold: 3 }
+    assert not holds(multisig(strict_cfg, [k1, k3]))
+    assert holds(multisig(strict_cfg, [k1, k2, k3]))
+
+fuzz "multisig with threshold 1 passes when head signer signs"(k1_bs: Bytes, k2_bs: Bytes):
+    let k1 = KeyHash(k1_bs)
+    let k2 = KeyHash(k2_bs)
+    let cfg = MultisigConfig { signers: [k1, k2], threshold: 1 }
+    assert holds(multisig(cfg, [k1]))
