@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.21"
+  BLOOD_VERSION: "0.0.22"
 
 jobs:
   blood:
@@ -47,7 +47,9 @@ jobs:
         run: blood check
 
       - name: Lint
-        run: blood lint packages/uplc/src/
+        run: |
+          blood lint packages/uplc/src/
+          blood lint packages/nash/src/
 
       - name: Test
         env:

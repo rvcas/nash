@@ -1374,8 +1374,8 @@ priv fn Codegen.try_fuse_only_and_sum(
     let fail_none = g.emit_fail("line ${std.text.show(q1_span.line)}: `only` matched zero elements")
 
     // Build continuation `(λa_name. λb_name. rest_stmts)`!
-    g.push_var(a_name.clone(), a_ty, elem_repr)
-    g.push_var(b_name.clone(), TY_NASH_INT, .Native)
+    g.push_var(a_name, a_ty, elem_repr)
+    g.push_var(b_name, TY_NASH_INT, .Native)
     let (cont_body, cont_repr) = g.emit_stmt_chain(stmts, idx + 2u64)?
     g.pop_vars(2u64)
     let cont_lam = g.ast.add_lam(g.ast.add_lam(cont_body))
@@ -1398,7 +1398,7 @@ priv fn Codegen.try_fuse_only_and_sum(
     let nil_br = g.emit_case_bool(found_v_nil, fail_none, call_cont)
 
     // Cons branch: `λ__el. λ__tl. ...`
-    g.push_var(q1_var.clone(), a_ty, elem_repr)
+    g.push_var(q1_var, a_ty, elem_repr)
     g.push_var("__tl", src_ty, list_repr)
 
     // Compute `next_acc` (bind `q2_var` -> `__el` if different name!)
@@ -1422,7 +1422,7 @@ priv fn Codegen.try_fuse_only_and_sum(
     } else {
         // Alias `q2_var` to `q1_var` (`__el` is db 2)
         let el_ref = g.ast.add_var(2u32)
-        g.push_var(q2_var.clone(), a_ty, elem_repr)
+        g.push_var(q2_var, a_ty, elem_repr)
         let acc_v = g.ast.add_var(4u32)
         let delta = if q2_kind == .Count {
             g.emit_int(1i64)
