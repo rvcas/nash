@@ -582,3 +582,111 @@ test "script_bytes compile-time DAG folds cross-script hash on VM and rejects cy
     }
     assert(cyc_rejected)
 }
+
+test "two-continuation CPS: holds, opt, else, and holds(script(bad_ctx))" {
+    let src = "
+type Order:
+    owner: Bytes
+    price: Int
+
+fn? require_pos(n: Int) -> Int:
+    assert n > 0
+    n
+
+fn safe_pick(xs: List<Int>, idx: Int) -> Int:
+    xs[idx] else -1
+
+script escrow(order: Order, signer: Bytes):
+    assert order.price > 0
+    assert order.owner == signer
+
+test \"cps recovery suite\":
+    let xs = [10, 20, 30]
+    -- 1. `lhs else rhs` deterministic recovery inside pure `fn` and chained `else`
+    assert safe_pick(xs, 1) == 20
+    assert safe_pick(xs, 99) == -1
+    assert (xs[99] else xs[50] else 77) == 77
+    assert (require_pos(-5) else 42) == 42
+    assert (require_pos(7) else 42) == 7
+
+    -- 2. `opt(expr)` returns Option::Some / Option::None without aborting
+    let ok_opt = opt(only x in xs where x == 20)
+    match ok_opt:
+        Option::Some(v) ->
+            assert v == 20
+        Option::None ->
+            fail()
+    let none_opt = opt(only x in xs where x == 999)
+    match none_opt:
+        Option::Some(_) ->
+            fail()
+        Option::None ->
+            assert true
+
+    -- 3. `holds(expr)` catches assertions, queries, fn?, AND full `script` calls!
+    assert holds(require_pos(10))
+    assert not holds(require_pos(-1))
+    assert holds(all x in xs: x >= 10)
+    assert not holds(all x in xs: x > 15)
+
+    let good = Order { owner: #aa01, price: 500 }
+    let bad_price = Order { owner: #aa01, price: 0 }
+    assert holds(escrow(good, #aa01))
+    assert not holds(escrow(good, #bb02))
+    assert not holds(escrow(bad_price, #aa01))
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "type-driven fuzz runner passes valid properties with assume and shrinks counterexamples" {
+    let src = "
+type Offer:
+    price: Int
+    buyer: Bytes
+
+fuzz \"add_commutes\"(a: Int, b: Int):
+    assert a + b == b + a
+
+fuzz \"positive_offer\"(o: Offer):
+    assume o.price > 0
+    assert o.price + 1 > o.price
+
+fuzz \"buggy_threshold\"(n: Int):
+    assume n >= 0
+    assert n < 10
+"
+    let cfg = FuzzConfig { runs: 60u32, seed: 42u64, max_discards: 600u32 }
+    let results = run_source_fuzzes(src, CodegenOpts.release_balanced(), cfg)?
+    assert(results.len() == 3u64)
+
+    // 1. Passing arithmetic fuzz property
+    assert(results[0].name == "add_commutes")
+    assert(results[0].passed)
+    assert(results[0].runs_completed == 60u32)
+    assert(results[0].discards == 0u32)
+
+    // 2. Passing record fuzz property with `assume`
+    assert(results[1].name == "positive_offer")
+    assert(results[1].passed)
+    assert(results[1].runs_completed == 60u32)
+
+    // 3. Buggy property finds counterexample AND shrinks right down to minimal `n = 10`!
+    assert(results[2].name == "buggy_threshold")
+    assert(!results[2].passed)
+    assert(results[2].counterexample == "n = 10")
+}
+
+test "nash fmt canonical 3-section sorted imports, comments, single-entry, and idempotency" {
+    let messy = "import @acme/http as client -- external HTTP\nimport ~/models/user\n-- standalone note\n\n-- crypto helpers\nimport crypto/hash\nimport array.{zip, map as fmap, filter}\nimport @acme/auth\nimport ~/db/pool\nimport crypto/hash\n\npub import ~/leaf.*\n\nimport bytes\n\nfn id(x: Int) -> Int:   \n    x   \n\n\n\n"
+    let expected = "-- standalone note\nimport (\n    array.{filter, map as fmap, zip},\n    -- crypto helpers\n    crypto/hash,\n\n    ~/db/pool,\n    ~/models/user,\n\n    @acme/auth,\n    @acme/http as client, -- external HTTP\n)\n\npub import ~/leaf.*\n\nimport bytes\n\nfn id(x: Int) -> Int:\n    x\n"
+
+    let formatted = format_source(messy)?
+    assert(formatted == expected)
+
+    // Strict idempotency: formatting formatted code is a fixed point
+    let second = format_source(formatted)?
+    assert(second == formatted)
+}
+

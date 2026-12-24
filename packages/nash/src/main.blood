@@ -34,7 +34,7 @@ pub enum NashCli {
         @cli.Command(short: "O")
         optimize: Option<OptimizeProfile>,
     },
-    /// Compile and execute all `test` blocks on the embedded Plutus V4 UPLC VM.
+    /// Compile and execute all `test` and `fuzz` blocks on the embedded Plutus V4 UPLC VM.
     Test {
         /// Path to a .nash file or project directory containing nash.json.
         @cli.Command(positional: true)
@@ -48,6 +48,18 @@ pub enum NashCli {
         /// Cost-model extraction profile.
         @cli.Command(short: "O")
         optimize: Option<OptimizeProfile>,
+        /// Number of passing trials per `fuzz` property (default: 200).
+        fuzz_runs: Option<u32>,
+        /// Deterministic 64-bit PRNG seed for `fuzz` properties.
+        seed: Option<u64>,
+    },
+    /// Format .nash source files (canonical 3-section sorted imports and whitespace).
+    Fmt {
+        /// Path to a .nash file or project directory.
+        @cli.Command(positional: true)
+        path: str,
+        /// Check formatting without modifying files (exit 1 if unformatted).
+        check: bool,
     },
 }
 
@@ -161,8 +173,87 @@ priv fn print_test_results(results: [TestRunResult]) -> u8 needs { std.sys.Stdio
             println("  FAIL ${r.name}: ${r.reason}")
         }
     }
-    println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+    if !results.is_empty() {
+        println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+    }
     if passed == results.len() { 0u8 } else { 1u8 }
+}
+
+priv fn print_fuzz_results(results: [FuzzRunResult]) -> u8 needs { std.sys.Stdio } {
+    let passed: u64 = 0u64
+    for k in 0..results.len() {
+        let r = results[k]
+        if r.passed {
+            passed += 1u64
+            println(
+                "  FUZZ PASS ${r.name}  (runs=${std.text.show(r.runs_completed)}, discards=${std.text.show(r.discards)}, seed=${std.text.show(r.seed)}, cpu=${std.text.show(r.total_cpu)}, size=${std.text.show(r.flat_bytes)}B)",
+            )
+        } else {
+            println(
+                "  FUZZ FAIL ${r.name}  (after ${std.text.show(r.runs_completed)} runs, seed=${std.text.show(r.seed)}, shrunk=${std.text.show(r.shrink_steps)} steps)",
+            )
+            if r.counterexample != "" {
+                println("    counterexample: ${r.counterexample}")
+            }
+            if r.error_msg != "" {
+                println("    reason: ${r.error_msg}")
+            }
+        }
+    }
+    if !results.is_empty() {
+        println("${std.text.show(passed)}/${std.text.show(results.len())} fuzz properties passed")
+    }
+    if passed == results.len() { 0u8 } else { 1u8 }
+}
+
+priv fn make_fuzz_cfg(fuzz_runs: Option<u32>, seed: Option<u64>) -> FuzzConfig {
+    let cfg = FuzzConfig.default_cfg()
+    match fuzz_runs {
+        .Some(r) => {
+            cfg.runs = r
+            if r * 10u32 > cfg.max_discards {
+                cfg.max_discards = r * 10u32
+            }
+        }
+        .None => {}
+    }
+    match seed {
+        .Some(s) => { cfg.seed = s }
+        .None => {}
+    }
+    cfg
+}
+
+priv fn collect_nash_paths(dir: str, mut paths: Vec<str>) needs { std.sys.Fs } fails { CompileError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory ${dir}"))
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let full = std.path.join(dir, name)
+        if entries[i].kind == .Dir {
+            collect_nash_paths(full, mut paths)?
+        } else if name.ends_with(".nash") {
+            paths.push(full)
+        }
+    }
+}
+
+priv fn format_one_file(file_path: str, check_only: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { CompileError } {
+    let src = read_single_file(file_path)?
+    let formatted = format_source(src)?
+    if formatted == src {
+        return false
+    }
+    if check_only {
+        println("needs formatting: ${file_path}")
+        return true
+    }
+    std.sys.Fs.write(file_path, std.bytes.of_str(formatted)) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to write ${file_path}"))
+    }
+    println("formatted: ${file_path}")
+    true
 }
 
 priv fn report_err(d: Diag) -> u8 needs { std.sys.Stdio } {
@@ -225,19 +316,59 @@ priv fn run_cli(cmd: NashCli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             0u8
         }
 
-        .Test { path, release, no_opt, no_cache, optimize } => {
+        .Test { path, release, no_opt, no_cache, optimize, fuzz_runs, seed } => {
+            let fcfg = make_fuzz_cfg(fuzz_runs, seed)
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let opts = make_opts(release, no_opt, optimize, .Balanced)
-                let results = run_source_tests(src, opts) catch { CompileError.Error(d) => return report_err(d) }
-                return print_test_results(results)
+                let t_res = run_source_tests(src, opts) catch { CompileError.Error(d) => return report_err(d) }
+                let f_res = run_source_fuzzes(src, opts, fcfg) catch { CompileError.Error(d) => return report_err(d) }
+                let tc = print_test_results(t_res)
+                let fc = print_fuzz_results(f_res)
+                if tc != 0u8 || fc != 0u8 { return 1u8 }
+                return 0u8
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
             let opts = make_opts(release, no_opt, optimize, cfg.optimize)
             let store = open_project_store(path, no_cache) catch { CompileError.Error(d) => return report_err(d) }
             defer { store.close() }
-            let results = run_sources_tests_cached(units, opts, mut store) catch { CompileError.Error(d) => return report_err(d) }
-            print_test_results(results)
+            let t_res = run_sources_tests_cached(units, opts, mut store) catch { CompileError.Error(d) => return report_err(d) }
+            let f_res = run_sources_fuzzes(units, opts, fcfg) catch { CompileError.Error(d) => return report_err(d) }
+            let tc = print_test_results(t_res)
+            let fc = print_fuzz_results(f_res)
+            if tc != 0u8 || fc != 0u8 { 1u8 } else { 0u8 }
+        }
+
+        .Fmt { path, check } => {
+            if path.ends_with(".nash") {
+                let changed = format_one_file(path, check) catch { CompileError.Error(d) => return report_err(d) }
+                if check && changed { return 1u8 }
+                if !changed { println("ok: ${path}") }
+                return 0u8
+            }
+            let target_dir = path.clone()
+            let cfg_path = std.path.join(path, "nash.json")
+            let maybe_cfg: Option<str> = try std.sys.Fs.read_text(cfg_path)
+            match maybe_cfg {
+                .Some(cfg_text) => {
+                    let cfg = NashConfig.from_json(cfg_text) catch { CompileError.Error(d) => return report_err(d) }
+                    target_dir = std.path.join(path, cfg.src)
+                }
+                .None => {}
+            }
+            let files = Vec.new<str>()
+            collect_nash_paths(target_dir, mut files) catch { CompileError.Error(d) => return report_err(d) }
+            let changed_count: u64 = 0u64
+            for fi in 0..files.len() {
+                let ch = format_one_file(files[fi], check) catch { CompileError.Error(d) => return report_err(d) }
+                if ch { changed_count += 1u64 }
+            }
+            if check && changed_count > 0u64 {
+                println("${std.text.show(changed_count)} file(s) need formatting")
+                return 1u8
+            }
+            println("ok: ${std.text.show(files.len())} file(s) formatted (${std.text.show(changed_count)} changed)")
+            0u8
         }
     }
 }

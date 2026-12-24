@@ -1,0 +1,595 @@
+namespace nash
+
+/// Parsed import entry for canonical sorting and formatting (`nash fmt`).
+priv struct FmtImportEntry {
+    /// 0 = stdlib (bare), 1 = local (`~/`), 2 = external (`@author/pkg`)
+    pub section: u8,
+    /// Canonical module path used as the sort key (aliases do NOT affect sorting).
+    pub path: str,
+    /// Normalized suffix (`""`, `" as alias"`, `".*"`, or `".{sorted, names}"`).
+    pub rest: str,
+    /// Leading `--` comment lines attached directly to this entry (trimmed, no leading indent).
+    pub leading_comments: Vec<str>,
+    /// Optional trailing inline `-- ...` comment attached to this entry.
+    pub trailing_comment: str,
+}
+
+priv fn trim_right_ws(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let end = bs.len()
+    while end > 0u64 {
+        let c = bs[end - 1u64]
+        if c == 32u8 || c == 9u8 || c == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_both_ws(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let start: u64 = 0u64
+    let end = bs.len()
+    while start < end && (bs[start] == 32u8 || bs[start] == 9u8 || bs[start] == 13u8) {
+        start += 1u64
+    }
+    while end > start && (bs[end - 1u64] == 32u8 || bs[end - 1u64] == 9u8 || bs[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn starts_with(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if sb.len() < pb.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        if sb[i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+    }
+    if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
+}
+
+priv fn is_comment_line(trimmed: str) -> bool {
+    starts_with(trimmed, "--")
+}
+
+/// Split `line` into `(code_part_trimmed, trailing_comment_trimmed)` splitting at `--`.
+priv fn split_inline_comment(line: str) -> (str, str) {
+    let bs = std.bytes.of_str(line)
+    let n = bs.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if bs[i] == 45u8 && bs[i + 1u64] == 45u8 {
+            let code = trim_both_ws(line[0..i])
+            let comment = trim_both_ws(line[i..n])
+            return (code, comment)
+        }
+        i += 1u64
+    }
+    (trim_both_ws(line), "")
+}
+
+/// Check if a top-level (indent-0) line begins an `import` or `pub import` declaration.
+/// Returns `.Some((is_pub, rest_after_import_kw))` or `.None`.
+priv fn match_import_header(line: str) -> Option<(bool, str)> {
+    // Must start at column 0 (no leading indentation)
+    let bs = std.bytes.of_str(line)
+    if bs.is_empty() || bs[0] == 32u8 || bs[0] == 9u8 {
+        return .None
+    }
+    if starts_with(line, "pub import ") {
+        return .Some((true, trim_both_ws(line[11..bs.len()])))
+    }
+    if starts_with(line, "pub import(") {
+        return .Some((true, trim_both_ws(line[10..bs.len()])))
+    }
+    if starts_with(line, "import ") {
+        return .Some((false, trim_both_ws(line[7..bs.len()])))
+    }
+    if starts_with(line, "import(") {
+        return .Some((false, trim_both_ws(line[6..bs.len()])))
+    }
+    .None
+}
+
+/// Sort and canonicalize a single `.{a, b as c, D}` import name list.
+priv fn normalize_import_names(inside: str) -> str {
+    let parts = inside.split(",")
+    let items = Vec.with_capacity<str>(parts.len())
+    let keys = Vec.with_capacity<str>(parts.len())
+    for i in 0..parts.len() {
+        let raw = trim_both_ws(parts[i])
+        if raw == "" {
+            continue
+        }
+        // Normalize whitespace around `as`
+        let tokens = raw.split(" ")
+        let clean = Vec.new<str>()
+        for ti in 0..tokens.len() {
+            let tk = trim_both_ws(tokens[ti])
+            if tk != "" {
+                clean.push(tk)
+            }
+        }
+        let canon = if clean.len() == 3u64 && clean[1] == "as" {
+            "${clean[0]} as ${clean[2]}"
+        } else if !clean.is_empty() {
+            clean[0].clone()
+        } else {
+            raw
+        }
+        let sort_key = if !clean.is_empty() { clean[0].clone() } else { canon.clone() }
+        // Deduplicate exact identical item
+        let dup = for di in 0..items.len() {
+            if items[di] == canon {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            items.push(canon)
+            keys.push(sort_key)
+        }
+    }
+    // Insertion sort by original name (`keys`), tie-break by full canonical text
+    for i in 1..items.len() {
+        let j = i
+        while j > 0u64 {
+            let c = cmp_str_lex(keys[j - 1u64], keys[j])
+            let swap = if c > 0i32 {
+                true
+            } else if c == 0i32 {
+                cmp_str_lex(items[j - 1u64], items[j]) > 0i32
+            } else {
+                false
+            }
+            if !swap { break }
+            let tk = keys[j - 1u64].clone()
+            keys[j - 1u64] = keys[j].clone()
+            keys[j] = tk
+            let ti = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = ti
+            j -= 1u64
+        }
+    }
+    let out = ".{"
+    for i in 0..items.len() {
+        if i > 0u64 { out = "${out}, " }
+        out = "${out}${items[i]}"
+    }
+    "${out}}"
+}
+
+/// Parse one import entry string (without `import`/`pub import` prefix or trailing comment/comma).
+priv fn parse_fmt_import_entry(
+    raw_entry: str,
+    leading: Vec<str>,
+    trailing: str,
+) -> FmtImportEntry {
+    let s = trim_both_ws(raw_entry)
+    let bs = std.bytes.of_str(s)
+    // Strip trailing comma if present
+    let end = bs.len()
+    if end > 0u64 && bs[end - 1u64] == 44u8 {
+        end -= 1u64
+    }
+    s = trim_both_ws(s[0..end])
+    bs = std.bytes.of_str(s)
+    let n = bs.len()
+
+    let section: u8 = if n > 0u64 && bs[0] == 126u8 {
+        1u8 // '~' local
+    } else if n > 0u64 && bs[0] == 64u8 {
+        2u8 // '@' external
+    } else {
+        0u8 // bare stdlib
+    }
+
+    // Find end of module_path: stop at '.', ' ', or '\t'
+    let path_end: u64 = 0u64
+    while path_end < n {
+        let c = bs[path_end]
+        if c == 46u8 || c == 32u8 || c == 9u8 {
+            break
+        }
+        path_end += 1u64
+    }
+    let path = s[0..path_end].clone()
+    let tail = trim_both_ws(s[path_end..n])
+    let rest = if tail == "" {
+        ""
+    } else if starts_with(tail, ".*") {
+        ".*"
+    } else if starts_with(tail, ".{") {
+        let tb = std.bytes.of_str(tail)
+        let close_pos = tb.len()
+        for ci in 2..tb.len() {
+            if tb[ci] == 125u8 {
+                close_pos = ci
+                break
+            }
+        }
+        normalize_import_names(tail[2..close_pos])
+    } else if starts_with(tail, "as ") {
+        let alias = trim_both_ws(tail[3..std.bytes.of_str(tail).len()])
+        " as ${alias}"
+    } else {
+        " ${tail}"
+    }
+
+    FmtImportEntry {
+        section,
+        path,
+        rest,
+        leading_comments: leading.clone(),
+        trailing_comment: trailing.clone(),
+    }
+}
+
+priv fn entry_comes_before(a: FmtImportEntry, b: FmtImportEntry) -> bool {
+    if a.section != b.section {
+        return a.section < b.section
+    }
+    let cp = cmp_str_lex(a.path, b.path)
+    if cp != 0i32 {
+        return cp < 0i32
+    }
+    cmp_str_lex(a.rest, b.rest) < 0i32
+}
+
+priv fn clone_fmt_entry(e: FmtImportEntry) -> FmtImportEntry {
+    let lc = Vec.with_capacity<str>(e.leading_comments.len())
+    for i in 0..e.leading_comments.len() { lc.push(e.leading_comments[i].clone()) }
+    FmtImportEntry {
+        section: e.section,
+        path: e.path.clone(),
+        rest: e.rest.clone(),
+        leading_comments: lc,
+        trailing_comment: e.trailing_comment.clone(),
+    }
+}
+
+/// Sort entries by `(section, module_path, rest)` (aliases do NOT affect sorting) and deduplicate exact duplicates.
+priv fn sort_and_dedup_entries(mut entries: Vec<FmtImportEntry>) -> Vec<FmtImportEntry> {
+    let n = entries.len()
+    for i in 1..n {
+        let j = i
+        while j > 0u64 && entry_comes_before(entries[j], entries[j - 1u64]) {
+            let tmp = clone_fmt_entry(entries[j - 1u64])
+            entries[j - 1u64] = clone_fmt_entry(entries[j])
+            entries[j] = tmp
+            j -= 1u64
+        }
+    }
+    let out = Vec.with_capacity<FmtImportEntry>(n)
+    for i in 0..n {
+        let dup = false
+        if !out.is_empty() {
+            let last = out.len() - 1u64
+            if out[last].section == entries[i].section
+                && out[last].path == entries[i].path
+                && out[last].rest == entries[i].rest
+            {
+                // Merge any comments onto the kept entry and skip exact duplicate
+                for ci in 0..entries[i].leading_comments.len() {
+                    out[last].leading_comments.push(entries[i].leading_comments[ci].clone())
+                }
+                if out[last].trailing_comment == "" && entries[i].trailing_comment != "" {
+                    out[last].trailing_comment = entries[i].trailing_comment.clone()
+                }
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(clone_fmt_entry(entries[i]))
+        }
+    }
+    out
+}
+
+/// Parse a grouped `import ( ... )` starting at `start_line`, appending entries/preamble and returning the index AFTER `)`.
+priv fn consume_grouped_import(
+    lines: [str],
+    start_line: u64,
+    after_kw: str,
+    mut preamble: Vec<str>,
+    mut entries: Vec<FmtImportEntry>,
+) -> u64 {
+    let (code0, comm0) = split_inline_comment(after_kw)
+    if comm0 != "" {
+        preamble.push(comm0)
+    }
+    // Check for single-line `import (a, b)`
+    let c0b = std.bytes.of_str(code0)
+    if c0b.len() >= 2u64 && c0b[0] == 40u8 && c0b[c0b.len() - 1u64] == 41u8 {
+        let inner = trim_both_ws(code0[1..c0b.len() - 1u64])
+        if inner != "" {
+            // Split entries by top-level commas (outside `{...}`)
+            let segs = split_top_level_commas(inner)
+            for si in 0..segs.len() {
+                let seg = trim_both_ws(segs[si])
+                if seg != "" {
+                    entries.push(parse_fmt_import_entry(seg, Vec.new<str>(), ""))
+                }
+            }
+        }
+        return start_line + 1u64
+    }
+
+    let pending_comments = Vec.new<str>()
+    let i = start_line + 1u64
+    while i < lines.len() {
+        let trimmed = trim_both_ws(lines[i])
+        if trimmed == "" {
+            // Blank line detaches any pending comments -> they become standalone preamble notes!
+            for ci in 0..pending_comments.len() {
+                preamble.push(pending_comments[ci].clone())
+            }
+            pending_comments.clear()
+            i += 1u64
+            continue
+        }
+        if is_comment_line(trimmed) {
+            pending_comments.push(trimmed)
+            i += 1u64
+            continue
+        }
+        let (code, trailing) = split_inline_comment(trimmed)
+        if code == ")" {
+            for ci in 0..pending_comments.len() {
+                preamble.push(pending_comments[ci].clone())
+            }
+            if trailing != "" {
+                preamble.push(trailing)
+            }
+            return i + 1u64
+        }
+        // Handle optional inline closing `)` at the end of the last entry line
+        let closed_here = false
+        let cb = std.bytes.of_str(code)
+        if !cb.is_empty() && cb[cb.len() - 1u64] == 41u8 {
+            code = trim_both_ws(code[0..cb.len() - 1u64])
+            closed_here = true
+        }
+        if code != "" {
+            let lead = Vec.with_capacity<str>(pending_comments.len())
+            for ci in 0..pending_comments.len() { lead.push(pending_comments[ci].clone()) }
+            pending_comments.clear()
+            entries.push(parse_fmt_import_entry(code, lead, trailing))
+        }
+        i += 1u64
+        if closed_here {
+            return i
+        }
+    }
+    i
+}
+
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let bs = std.bytes.of_str(s)
+    let depth: u32 = 0u32
+    let start: u64 = 0u64
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == 123u8 {
+            depth += 1u32
+        } else if c == 125u8 && depth > 0u32 {
+            depth -= 1u32
+        } else if c == 44u8 && depth == 0u32 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    if start <= bs.len() {
+        out.push(s[start..bs.len()].clone())
+    }
+    out
+}
+
+/// Emit a formatted run of consecutive imports of one visibility (`import` or `pub import`).
+priv fn emit_formatted_import_run(
+    is_pub: bool,
+    preamble: [str],
+    sorted: [FmtImportEntry],
+    mut out_lines: Vec<str>,
+) {
+    for pi in 0..preamble.len() {
+        out_lines.push(preamble[pi].clone())
+    }
+    let kw = if is_pub { "pub import" } else { "import" }
+    if sorted.len() == 1u64 {
+        // Single entry stays ungrouped!
+        let e = sorted[0]
+        for ci in 0..e.leading_comments.len() {
+            out_lines.push(e.leading_comments[ci].clone())
+        }
+        let line = if e.trailing_comment != "" {
+            "${kw} ${e.path}${e.rest} ${e.trailing_comment}"
+        } else {
+            "${kw} ${e.path}${e.rest}"
+        }
+        out_lines.push(line)
+        return
+    }
+    out_lines.push("${kw} (")
+    let prev_sec: u8 = 255u8
+    for i in 0..sorted.len() {
+        let e = sorted[i]
+        if prev_sec != 255u8 && e.section != prev_sec {
+            out_lines.push("")
+        }
+        for ci in 0..e.leading_comments.len() {
+            out_lines.push("    ${e.leading_comments[ci]}")
+        }
+        let line = if e.trailing_comment != "" {
+            "    ${e.path}${e.rest}, ${e.trailing_comment}"
+        } else {
+            "    ${e.path}${e.rest},"
+        }
+        out_lines.push(line)
+        prev_sec = e.section
+    }
+    out_lines.push(")")
+}
+
+/// Format a Nash source file according to canonical Nash formatting rules:
+/// - Validates syntax via the Nash parser before formatting
+/// - Groups consecutive imports of the same visibility (`import` vs `pub import` stay separate)
+/// - Keeps a single import ungrouped; groups 2+ imports into 3 sorted sections
+///   (stdlib -> blank line -> `~/` local -> blank line -> `@author/pkg` external)
+/// - Ignores aliases when sorting; sorts `.{...}` names alphabetically
+/// - Moves attached comments with their entries and preserves standalone notes as a stable preamble
+/// - Never moves imports across declarations; trims trailing whitespace and normalizes blank lines
+pub fn format_source(src: str) -> str fails { CompileError } {
+    // Reject syntax errors cleanly so `nash fmt` never corrupts invalid files
+    let _ = parse_module(0u32, "~", src)?
+
+    let raw_lines = src.split("\n")
+    let lines = Vec.with_capacity<str>(raw_lines.len())
+    for i in 0..raw_lines.len() {
+        lines.push(trim_right_ws(raw_lines[i]))
+    }
+    // Strip trailing empty element caused by final '\n'
+    while !lines.is_empty() && lines[lines.len() - 1u64] == "" {
+        lines.truncate(lines.len() - 1u64)
+    }
+    if lines.is_empty() {
+        return ""
+    }
+
+    let out_lines = Vec.with_capacity<str>(lines.len())
+    let i: u64 = 0u64
+    let n = lines.len()
+
+    while i < n {
+        match match_import_header(lines[i]) {
+            .Some((run_pub, first_after)) => {
+                let preamble = Vec.new<str>()
+                let entries = Vec.new<FmtImportEntry>()
+
+                // Consume first import item/group
+                let first_lead = Vec.new<str>()
+                if starts_with(first_after, "(") {
+                    i = consume_grouped_import(lines, i, first_after, mut preamble, mut entries)
+                } else {
+                    let (code, trailing) = split_inline_comment(first_after)
+                    if code != "" {
+                        entries.push(parse_fmt_import_entry(code, first_lead, trailing))
+                    }
+                    i += 1u64
+                }
+
+                // Greedily consume consecutive imports of the SAME visibility (`run_pub`),
+                // keeping attached comments with entries and standalone notes in `preamble`.
+                loop {
+                    let scan = i
+                    let gap_lines = Vec.new<str>()
+                    while scan < n {
+                        let t = trim_both_ws(lines[scan])
+                        if t == "" || is_comment_line(t) {
+                            gap_lines.push(t)
+                            scan += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if scan >= n {
+                        break
+                    }
+                    match match_import_header(lines[scan]) {
+                        .Some((next_pub, next_after)) if next_pub == run_pub => {
+                            // Partition `gap_lines` into standalone preamble vs comments attached to `next`
+                            let attached = Vec.new<str>()
+                            let gi = gap_lines.len()
+                            while gi > 0u64 && gap_lines[gi - 1u64] != "" {
+                                gi -= 1u64
+                            }
+                            // Everything before `gi` is standalone -> preamble
+                            for pi in 0..gi {
+                                if gap_lines[pi] != "" {
+                                    preamble.push(gap_lines[pi].clone())
+                                }
+                            }
+                            if starts_with(next_after, "(") {
+                                // Comments directly before a grouped `import (` become preamble
+                                for ai in gi..gap_lines.len() {
+                                    if gap_lines[ai] != "" {
+                                        preamble.push(gap_lines[ai].clone())
+                                    }
+                                }
+                                i = consume_grouped_import(lines, scan, next_after, mut preamble, mut entries)
+                            } else {
+                                for ai in gi..gap_lines.len() {
+                                    if gap_lines[ai] != "" {
+                                        attached.push(gap_lines[ai].clone())
+                                    }
+                                }
+                                let (code, trailing) = split_inline_comment(next_after)
+                                if code != "" {
+                                    entries.push(parse_fmt_import_entry(code, attached, trailing))
+                                }
+                                i = scan + 1u64
+                            }
+                        }
+                        _ => break
+                    }
+                }
+
+                let sorted = sort_and_dedup_entries(mut entries)
+                emit_formatted_import_run(run_pub, preamble, sorted, mut out_lines)
+            }
+            .None => {
+                out_lines.push(lines[i].clone())
+                i += 1u64
+            }
+        }
+    }
+
+    // Normalize consecutive blank lines (max 1 blank line in a row) and trim leading/trailing blanks
+    let final_lines = Vec.with_capacity<str>(out_lines.len())
+    let prev_blank = true
+    for li in 0..out_lines.len() {
+        let cur = out_lines[li]
+        if cur == "" {
+            if !prev_blank {
+                final_lines.push("")
+                prev_blank = true
+            }
+        } else {
+            final_lines.push(cur.clone())
+            prev_blank = false
+        }
+    }
+    while !final_lines.is_empty() && final_lines[final_lines.len() - 1u64] == "" {
+        final_lines.truncate(final_lines.len() - 1u64)
+    }
+    if final_lines.is_empty() {
+        return ""
+    }
+
+    let out = ""
+    for li in 0..final_lines.len() {
+        out = "${out}${final_lines[li]}\n"
+    }
+    out
+}

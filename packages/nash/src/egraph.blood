@@ -258,8 +258,10 @@ pub struct UfEntry {
 pub struct SlottedEGraph {
     pub classes: Vec<EClass>,
     pub uf: Vec<UfEntry>,
-    /// Hash-cons table: canonicalized `enode_hash_key` -> canonical `eclass_id`.
+    /// Hash-cons table: canonicalized `enode_hash_key` -> index in `hashcons_entries`.
     pub hashcons: Map<str, u32>,
+    /// Exact `(eclass_id, eclass_slot -> norm_slot)` entry for every hash-consed e-node.
+    pub hashcons_entries: Vec<AppliedId>,
     /// Constant values owned by the paired `VmArena`, deduplicated by structural key.
     pub consts: Vec<uplc.Val>,
     pub const_keys: Map<str, u32>,
@@ -274,6 +276,7 @@ pub fn SlottedEGraph.new() -> SlottedEGraph {
         classes: Vec.with_capacity<EClass>(256),
         uf: Vec.with_capacity<UfEntry>(256),
         hashcons: Map.new<str, u32>(),
+        hashcons_entries: Vec.with_capacity<AppliedId>(256),
         consts: Vec.with_capacity<uplc.Val>(64),
         const_keys: Map.new<str, u32>(),
         dirty: Vec.with_capacity<u32>(32),
@@ -574,13 +577,47 @@ priv fn remap_child(
     AppliedId { id: a.id, map: m }
 }
 
+/// Canonicalize ONLY child `AppliedId`s via union-find without permuting the node's own slots.
+priv fn SlottedEGraph.canon_children_only(eg: SlottedEGraph, n: ENode) -> ENode {
+    match n {
+        .Var(s) => .Var(s)
+        .Const(c) => .Const(c)
+        .Builtin(b) => .Builtin(b)
+        .Error => .Error
+        .Delay(a) => .Delay(eg.find(a))
+        .Force(a) => .Force(eg.find(a))
+        .Lam(b, body) => .Lam(b, eg.find(body))
+        .Apply(f, x) => .Apply(eg.find(f), eg.find(x))
+        .Constr(tag, fs) => {
+            let out = Vec.with_capacity<AppliedId>(fs.len())
+            for i in 0..fs.len() { out.push(eg.find(fs[i])) }
+            .Constr(tag, out)
+        }
+        .Case(sc, brs) => {
+            let out = Vec.with_capacity<AppliedId>(brs.len())
+            for i in 0..brs.len() { out.push(eg.find(brs[i])) }
+            .Case(eg.find(sc), out)
+        }
+    }
+}
+
+priv fn SlottedEGraph.put_hashcons(mut eg: SlottedEGraph, move key: str, move entry: AppliedId) {
+    let hidx = eg.hashcons_entries.len().to_u32()
+    eg.hashcons_entries.push(move entry)
+    eg.hashcons.insert(move key, hidx)
+}
+
 /// Insert an `ENode` into the Slotted E-Graph with automatic alpha-canonicalization and hash-consing!
 pub fn SlottedEGraph.add(mut eg: SlottedEGraph, n: ENode) -> AppliedId {
     let (norm, ext_map) = eg.normalize_enode(n)
     let key = enode_hash_key(norm)
     match eg.hashcons.get_cloned(key) {
-        .Some(existing_id) => {
-            let raw = AppliedId { id: existing_id, map: ext_map }
+        .Some(hidx) => {
+            let hc = eg.hashcons_entries[hidx.to_u64()]
+            let raw = AppliedId {
+                id: hc.id,
+                map: SlotMap.compose(hc.map, ext_map),
+            }
             return eg.find(raw)
         }
         .None => {}
@@ -606,11 +643,12 @@ pub fn SlottedEGraph.add(mut eg: SlottedEGraph, n: ENode) -> AppliedId {
         is_value: is_val,
         const_id,
     })
+    let id_map = SlotMap.identity(eg.classes[cid.to_u64()].slots)
     eg.uf.push(UfEntry {
         parent: cid,
-        to_parent: SlotMap.identity(eg.classes[cid.to_u64()].slots),
+        to_parent: id_map.clone_map(),
     })
-    eg.hashcons.insert(move key, cid)
+    eg.put_hashcons(move key, AppliedId { id: cid, map: id_map })
     AppliedId { id: cid, map: ext_map }
 }
 
@@ -624,7 +662,7 @@ pub fn SlottedEGraph.union(mut eg: SlottedEGraph, a: AppliedId, b: AppliedId) ->
         return false
     }
 
-    // Keep the class with fewer public slots (or smaller id) as the canonical leader!
+    // Keep the class with fewer public slots as the canonical leader!
     let a_slots = eg.classes[fa.id.to_u64()].slots.len()
     let b_slots = eg.classes[fb.id.to_u64()].slots.len()
     let (leader, follower) = if b_slots < a_slots {
@@ -637,14 +675,12 @@ pub fn SlottedEGraph.union(mut eg: SlottedEGraph, a: AppliedId, b: AppliedId) ->
     // such that `leader.map[ls] == follower.map[fs]`.
     let inv_follower = follower.map.invert()
     let to_parent = SlotMap.empty()
-    let shared_slots = Vec.new<u32>()
     for i in 0..leader.map.keys.len() {
         let ls = leader.map.keys[i]
         let caller_s = leader.map.vals[i]
         match inv_follower.get(caller_s) {
             .Some(fs) => {
                 to_parent.insert(ls, fs)
-                shared_slots.push(ls)
             }
             .None => {}
         }
@@ -667,7 +703,7 @@ pub fn SlottedEGraph.union(mut eg: SlottedEGraph, a: AppliedId, b: AppliedId) ->
         to_parent: to_parent.clone_map(),
     }
 
-    // Translate follower's e-nodes into leader's slot space and append to leader!
+    // Translate follower's e-nodes whose free slots all survive into leader's exact slot space!
     let f_to_l = to_parent.invert()
     let fnodes = Vec.with_capacity<ENode>(eg.classes[fid].nodes.len())
     for i in 0..eg.classes[fid].nodes.len() {
@@ -679,69 +715,101 @@ pub fn SlottedEGraph.union(mut eg: SlottedEGraph, a: AppliedId, b: AppliedId) ->
         existing_keys.insert(move ek)
     }
     for i in 0..fnodes.len() {
-        let translated = remap_enode_slots(fnodes[i], f_to_l, mut eg.next_slot)
-        let (norm, _) = eg.normalize_enode(translated)
-        let key = enode_hash_key(norm)
-        if !existing_keys.contains(key) {
-            existing_keys.insert(key.clone())
-            eg.classes[lid].nodes.push(norm)
+        match try_remap_enode_slots(fnodes[i], f_to_l, mut eg.next_slot) {
+            .Some(translated) => {
+                let canon_t = eg.canon_children_only(translated)
+                let raw_key = enode_hash_key(canon_t)
+                if !existing_keys.contains(raw_key) {
+                    existing_keys.insert(move raw_key)
+                    let (norm, ext_map) = eg.normalize_enode(canon_t)
+                    let hkey = enode_hash_key(norm)
+                    let hc_entry = AppliedId { id: leader.id, map: ext_map.invert() }
+                    eg.put_hashcons(move hkey, move hc_entry)
+                    eg.classes[lid].nodes.push(canon_t)
+                }
+            }
+            .None => {}
         }
-        eg.hashcons.insert(move key, leader.id)
     }
     eg.dirty.push(leader.id)
     true
 }
 
-priv fn remap_applied_with_map(a: AppliedId, m: SlotMap, mut next_slot: u32) -> AppliedId {
+priv fn try_remap_applied(a: AppliedId, m: SlotMap) -> Option<AppliedId> {
     let nm = SlotMap.empty()
     for i in 0..a.map.keys.len() {
         let ck = a.map.keys[i]
         let cv = a.map.vals[i]
         match m.get(cv) {
             .Some(dst) => nm.insert(ck, dst)
-            .None => {
-                let fresh = next_slot
-                next_slot += 1u32
-                nm.insert(ck, fresh)
-            }
+            .None => return .None
         }
     }
     nm.sort_by_key()
-    AppliedId { id: a.id, map: nm }
+    .Some(AppliedId { id: a.id, map: nm })
 }
 
-priv fn remap_enode_slots(n: ENode, m: SlotMap, mut next_slot: u32) -> ENode {
+priv fn try_remap_enode_slots(n: ENode, m: SlotMap, mut next_slot: u32) -> Option<ENode> {
     match n {
-        .Var(s) => .Var(m.get_or(s, s))
-        .Const(c) => .Const(c)
-        .Builtin(b) => .Builtin(b)
-        .Error => .Error
-        .Delay(a) => .Delay(remap_applied_with_map(a, m, mut next_slot))
-        .Force(a) => .Force(remap_applied_with_map(a, m, mut next_slot))
+        .Var(s) => match m.get(s) {
+            .Some(dst) => .Some(.Var(dst))
+            .None => .None
+        }
+        .Const(c) => .Some(.Const(c))
+        .Builtin(b) => .Some(.Builtin(b))
+        .Error => .Some(.Error)
+        .Delay(a) => match try_remap_applied(a, m) {
+            .Some(na) => .Some(.Delay(na))
+            .None => .None
+        }
+        .Force(a) => match try_remap_applied(a, m) {
+            .Some(na) => .Some(.Force(na))
+            .None => .None
+        }
         .Lam(b, body) => {
             let fresh_b = next_slot
             next_slot += 1u32
             let m2 = m.clone_map()
             m2.insert(b, fresh_b)
-            .Lam(fresh_b, remap_applied_with_map(body, m2, mut next_slot))
+            match try_remap_applied(body, m2) {
+                .Some(nb) => .Some(.Lam(fresh_b, nb))
+                .None => .None
+            }
         }
-        .Apply(f, x) => .Apply(
-            remap_applied_with_map(f, m, mut next_slot),
-            remap_applied_with_map(x, m, mut next_slot),
-        )
+        .Apply(f, x) => {
+            let nf = match try_remap_applied(f, m) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let nx = match try_remap_applied(x, m) {
+                .Some(v) => v
+                .None => return .None
+            }
+            .Some(.Apply(nf, nx))
+        }
         .Constr(tag, fs) => {
             let out = Vec.with_capacity<AppliedId>(fs.len())
             for i in 0..fs.len() {
-                out.push(remap_applied_with_map(fs[i], m, mut next_slot))
+                match try_remap_applied(fs[i], m) {
+                    .Some(v) => out.push(v)
+                    .None => return .None
+                }
             }
-            .Constr(tag, out)
+            .Some(.Constr(tag, out))
         }
         .Case(sc, brs) => {
+            let nsc = match try_remap_applied(sc, m) {
+                .Some(v) => v
+                .None => return .None
+            }
             let out = Vec.with_capacity<AppliedId>(brs.len())
             for i in 0..brs.len() {
-                out.push(remap_applied_with_map(brs[i], m, mut next_slot))
+                match try_remap_applied(brs[i], m) {
+                    .Some(v) => out.push(v)
+                    .None => return .None
+                }
             }
-            .Case(remap_applied_with_map(sc, m, mut next_slot), out)
+            .Some(.Case(nsc, out))
         }
     }
 }
@@ -758,6 +826,7 @@ pub fn SlottedEGraph.rebuild(mut eg: SlottedEGraph) {
         changed = false
         guard += 1u32
         eg.hashcons = Map.new<str, u32>()
+        eg.hashcons_entries.clear()
         let nc = eg.classes.len()
         for cid in 0..nc {
             if eg.uf[cid].parent != cid.to_u32() {
@@ -765,30 +834,41 @@ pub fn SlottedEGraph.rebuild(mut eg: SlottedEGraph) {
             }
             let nn = eg.classes[cid].nodes.len()
             let new_nodes = Vec.with_capacity<ENode>(nn)
+            let seen_raw = Set.new<str>()
             for ni in 0..nn {
+                if eg.uf[cid].parent != cid.to_u32() {
+                    break
+                }
                 let raw = eg.classes[cid].nodes[ni].clone_node()
-                let (norm, ext_map) = eg.normalize_enode(raw)
-                if eg.enode_is_value(norm) {
+                let canon_raw = eg.canon_children_only(raw)
+                if eg.enode_is_value(canon_raw) {
                     eg.classes[cid].is_value = true
                 }
+                let (norm, ext_map) = eg.normalize_enode(canon_raw)
                 let key = enode_hash_key(norm)
+                let cur_in_norm = AppliedId { id: cid.to_u32(), map: ext_map.invert() }
                 match eg.hashcons.get_cloned(key) {
-                    .Some(other_id) => {
-                        if other_id != cid.to_u32() {
-                            let a1 = AppliedId { id: cid.to_u32(), map: ext_map.clone_map() }
-                            let a2 = AppliedId { id: other_id, map: ext_map }
-                            if eg.union(a1, a2) {
+                    .Some(hidx) => {
+                        let other_in_norm = eg.hashcons_entries[hidx.to_u64()].clone_id()
+                        if eg.find_id(other_in_norm.id) != eg.find_id(cid.to_u32()) {
+                            if eg.union(cur_in_norm, other_in_norm) {
                                 changed = true
                             }
                         }
                     }
                     .None => {
-                        eg.hashcons.insert(move key, cid.to_u32())
-                        new_nodes.push(norm)
+                        eg.put_hashcons(move key, move cur_in_norm)
                     }
                 }
+                let rkey = enode_hash_key(canon_raw)
+                if !seen_raw.contains(rkey) {
+                    seen_raw.insert(move rkey)
+                    new_nodes.push(canon_raw)
+                }
             }
-            eg.classes[cid].nodes = new_nodes
+            if eg.uf[cid].parent == cid.to_u32() && !new_nodes.is_empty() {
+                eg.classes[cid].nodes = new_nodes
+            }
         }
     }
 }

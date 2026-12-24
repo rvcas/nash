@@ -1,0 +1,858 @@
+namespace nash
+
+/// Deterministic 64-bit SplitMix64 PRNG for reproducible fuzz runs (`--seed`).
+@derive(Copy)
+pub struct SplitMix64 {
+    pub state: u64,
+}
+
+pub fn SplitMix64.new(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+@overflow(wrap)
+pub fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state = rng.state + 0x9E37_79B9_7F4A_7C15u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+pub fn SplitMix64.next_range(mut rng: SplitMix64, bound: u64) -> u64 {
+    if bound <= 1u64 {
+        return 0u64
+    }
+    rng.next_u64() % bound
+}
+
+pub fn SplitMix64.next_bool(mut rng: SplitMix64) -> bool {
+    (rng.next_u64() & 1u64) == 1u64
+}
+
+/// Owned, shrinkable CBOR `Data` tree generated from Nash types for fuzzing & shrinking.
+pub enum FuzzData {
+    I(i64),
+    B(Vec<u8>),
+    List(Vec<FuzzData>),
+    Map(Vec<(FuzzData, FuzzData)>),
+    Constr(u64, Vec<FuzzData>),
+}
+
+priv fn clone_fuzz_data(d: FuzzData) -> FuzzData {
+    match d {
+        .I(n) => .I(n)
+        .B(bs) => .B(bs.clone())
+        .List(xs) => {
+            let out = Vec.with_capacity<FuzzData>(xs.len())
+            for i in 0..xs.len() { out.push(clone_fuzz_data(xs[i])) }
+            .List(out)
+        }
+        .Map(kvs) => {
+            let out = Vec.with_capacity<(FuzzData, FuzzData)>(kvs.len())
+            for i in 0..kvs.len() {
+                let (k, v) = kvs[i]
+                out.push((clone_fuzz_data(k), clone_fuzz_data(v)))
+            }
+            .Map(out)
+        }
+        .Constr(tag, fs) => {
+            let out = Vec.with_capacity<FuzzData>(fs.len())
+            for i in 0..fs.len() { out.push(clone_fuzz_data(fs[i])) }
+            .Constr(tag, out)
+        }
+    }
+}
+
+priv fn clone_fuzz_args(args: [FuzzData]) -> Vec<FuzzData> {
+    let out = Vec.with_capacity<FuzzData>(args.len())
+    for i in 0..args.len() { out.push(clone_fuzz_data(args[i])) }
+    out
+}
+
+/// Intern a `FuzzData` tree into a `uplc.VmArena` as a `DataId`.
+priv fn intern_fuzz_data(d: FuzzData, mut arena: uplc.VmArena) -> u32 {
+    match d {
+        .I(n) => arena.mk_data_i64(n)
+        .B(bs) => arena.mk_data_bytes(bs)
+        .List(xs) => {
+            let ids = Vec.with_capacity<u32>(xs.len())
+            for i in 0..xs.len() {
+                ids.push(intern_fuzz_data(xs[i], mut arena))
+            }
+            arena.mk_data_list(ids)
+        }
+        .Map(kvs) => {
+            let flat = Vec.with_capacity<u32>(kvs.len() * 2u64)
+            for i in 0..kvs.len() {
+                let (k, v) = kvs[i]
+                flat.push(intern_fuzz_data(k, mut arena))
+                flat.push(intern_fuzz_data(v, mut arena))
+            }
+            arena.mk_data_map(flat)
+        }
+        .Constr(tag, fs) => {
+            let ids = Vec.with_capacity<u32>(fs.len())
+            for i in 0..fs.len() {
+                ids.push(intern_fuzz_data(fs[i], mut arena))
+            }
+            arena.mk_data_constr(tag, ids)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type-Driven CBOR Data Generator (with edge-case & equality-pool biasing)
+// ---------------------------------------------------------------------------
+
+priv fn gen_int_val(mut rng: SplitMix64, size: u64) -> i64 {
+    let pick = rng.next_range(20u64)
+    if pick == 0u64 { return 0i64 }
+    if pick == 1u64 { return 1i64 }
+    if pick == 2u64 { return -1i64 }
+    if pick == 3u64 { return 2i64 }
+    if pick == 4u64 { return 1_000_000i64 }
+    let span = (size + 2u64) * 16u64
+    let raw = rng.next_range(span * 2u64 + 1u64)
+    raw.to_i64() - span.to_i64()
+}
+
+priv fn gen_bytes_val(mut rng: SplitMix64, size: u64) -> Vec<u8> {
+    let pick = rng.next_range(10u64)
+    // 40% small canonical pool so `==` and `x in xs` predicates hit naturally!
+    if pick < 4u64 {
+        let out = Vec.with_capacity<u8>(4)
+        let tag = (pick + 1u64).to_u8()
+        out.push(0xAAu8 ^ tag)
+        out.push(tag * 17u8)
+        out.push(0x00u8)
+        out.push(tag)
+        return out
+    }
+    if pick == 4u64 {
+        return Vec.new<u8>()
+    }
+    let max_len = if size < 16u64 { size + 1u64 } else { 32u64 }
+    let len = if pick == 5u64 { 28u64 } else { rng.next_range(max_len + 1u64) }
+    let out = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        out.push((rng.next_u64() & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn gen_ascii_bytes(mut rng: SplitMix64, size: u64) -> Vec<u8> {
+    let max_len = if size < 8u64 { size + 1u64 } else { 12u64 }
+    let len = rng.next_range(max_len + 1u64)
+    let out = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        out.push((97u64 + rng.next_range(26u64)).to_u8())
+    }
+    out
+}
+
+/// Generate a valid canonical Plutus `Value` encoded as `Data.Map`:
+/// `Map([ (B(currency), Map([ (B(token), I(nonzero_qty)) ])) ])` with sorted unique keys <= 32B.
+priv fn gen_value_data(mut rng: SplitMix64, size: u64) -> FuzzData {
+    let n_pol = rng.next_range(3u64)
+    if n_pol == 0u64 {
+        return .Map(Vec.new<(FuzzData, FuzzData)>())
+    }
+    let outer = Vec.with_capacity<(FuzzData, FuzzData)>(n_pol)
+    for pi in 0..n_pol {
+        // Policy IDs strictly increasing: `#` (ADA) for pi==0, then `#01..`, `#02..`
+        let pol = if pi == 0u64 {
+            Vec.new<u8>()
+        } else {
+            let bs = Vec.with_capacity<u8>(4)
+            bs.push(pi.to_u8())
+            bs.push(0x11u8)
+            bs.push(0x22u8)
+            bs.push(0x33u8)
+            bs
+        }
+        let inner = Vec.with_capacity<(FuzzData, FuzzData)>(1)
+        let tok = if pi == 0u64 {
+            Vec.new<u8>()
+        } else {
+            let tb = Vec.with_capacity<u8>(2)
+            tb.push(0x54u8)
+            tb.push((48u64 + pi).to_u8())
+            tb
+        }
+        let mag = (rng.next_range((size + 1u64) * 50u64) + 1u64).to_i64()
+        inner.push((.B(tok), .I(mag)))
+        outer.push((.B(pol), .Map(inner)))
+    }
+    .Map(outer)
+}
+
+priv fn gen_fuzz_data(
+    types: TypeArena,
+    ty: u32,
+    mut rng: SplitMix64,
+    size: u64,
+    depth: u32,
+) -> FuzzData {
+    let u = types.underlying(ty)
+    match types.tys[u.to_u64()] {
+        .Int => .I(gen_int_val(mut rng, size))
+        .Bytes => .B(gen_bytes_val(mut rng, size))
+        .String => .B(gen_ascii_bytes(mut rng, size))
+        .Bool => {
+            let tag = if rng.next_bool() { 1u64 } else { 0u64 }
+            .Constr(tag, Vec.new<FuzzData>())
+        }
+        .Unit => .Constr(0u64, Vec.new<FuzzData>())
+        .Value => gen_value_data(mut rng, size)
+        .List(elem_ty) | .Array(elem_ty) => {
+            if depth >= 4u32 {
+                return .List(Vec.new<FuzzData>())
+            }
+            let max_len = if size < 12u64 { size / 3u64 + 2u64 } else { 5u64 }
+            let len = rng.next_range(max_len + 1u64)
+            let elems = Vec.with_capacity<FuzzData>(len)
+            for _ in 0..len {
+                elems.push(gen_fuzz_data(types, elem_ty, mut rng, size, depth + 1u32))
+            }
+            .List(elems)
+        }
+        .Option(inner_ty) => {
+            if depth >= 4u32 || rng.next_range(10u64) < 3u64 {
+                .Constr(1u64, Vec.new<FuzzData>())
+            } else {
+                let fs = Vec.with_capacity<FuzzData>(1)
+                fs.push(gen_fuzz_data(types, inner_ty, mut rng, size, depth + 1u32))
+                .Constr(0u64, fs)
+            }
+        }
+        .Pair(a, b) => {
+            let fs = Vec.with_capacity<FuzzData>(2)
+            fs.push(gen_fuzz_data(types, a, mut rng, size, depth + 1u32))
+            fs.push(gen_fuzz_data(types, b, mut rng, size, depth + 1u32))
+            .Constr(0u64, fs)
+        }
+        .Named(did, _) => {
+            let layout = types.defs[did.to_u64()].layout
+            match types.defs[did.to_u64()].kind {
+                .Distinct(base) => gen_fuzz_data(types, base, mut rng, size, depth)
+                .Record(fields) => {
+                    if layout == .Transparent && !fields.is_empty() {
+                        return gen_fuzz_data(types, fields[0].ty, mut rng, size, depth + 1u32)
+                    }
+                    let fs = Vec.with_capacity<FuzzData>(fields.len())
+                    for fi in 0..fields.len() {
+                        fs.push(gen_fuzz_data(types, fields[fi].ty, mut rng, size, depth + 1u32))
+                    }
+                    if layout == .ListLayout {
+                        .List(fs)
+                    } else {
+                        .Constr(0u64, fs)
+                    }
+                }
+                .Enum(vars) => {
+                    if vars.is_empty() {
+                        return .Constr(0u64, Vec.new<FuzzData>())
+                    }
+                    let chosen = rng.next_range(vars.len())
+                    if depth >= 4u32 {
+                        for vi in 0..vars.len() {
+                            if vars[vi].fields.is_empty() {
+                                chosen = vi
+                                break
+                            }
+                        }
+                    }
+                    let nf = vars[chosen].fields.len()
+                    let fs = Vec.with_capacity<FuzzData>(nf)
+                    for fi in 0..nf {
+                        fs.push(gen_fuzz_data(types, vars[chosen].fields[fi].ty, mut rng, size, depth + 1u32))
+                    }
+                    .Constr(chosen, fs)
+                }
+            }
+        }
+        .Data => {
+            let k = if depth >= 3u32 { rng.next_range(2u64) } else { rng.next_range(4u64) }
+            if k == 0u64 {
+                .I(gen_int_val(mut rng, size))
+            } else if k == 1u64 {
+                .B(gen_bytes_val(mut rng, size))
+            } else if k == 2u64 {
+                let len = rng.next_range(3u64)
+                let xs = Vec.with_capacity<FuzzData>(len)
+                for _ in 0..len { xs.push(gen_fuzz_data(types, TY_NASH_DATA, mut rng, size, depth + 1u32)) }
+                .List(xs)
+            } else {
+                let tag = rng.next_range(3u64)
+                let len = rng.next_range(3u64)
+                let fs = Vec.with_capacity<FuzzData>(len)
+                for _ in 0..len { fs.push(gen_fuzz_data(types, TY_NASH_DATA, mut rng, size, depth + 1u32)) }
+                .Constr(tag, fs)
+            }
+        }
+        _ => .I(gen_int_val(mut rng, size))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type-Preserving Counterexample Shrinking
+// ---------------------------------------------------------------------------
+
+priv fn shrink_data_candidates(d: FuzzData, types: TypeArena, ty: u32) -> Vec<FuzzData> {
+    let cands = Vec.new<FuzzData>()
+    let u = types.underlying(ty)
+
+    // Value maps must remain valid canonical Value CBOR maps when shrunk
+    let is_value = match types.tys[u.to_u64()] {
+        .Value => true
+        _ => false
+    }
+
+    match d {
+        .I(n) => {
+            if n == 0i64 { return cands }
+            cands.push(.I(0i64))
+            if n < 0i64 {
+                cands.push(.I(-n))
+            }
+            let half = n / 2i64
+            if half != 0i64 && half != n {
+                cands.push(.I(half))
+            }
+            let step = if n > 0i64 { n - 1i64 } else { n + 1i64 }
+            if step != 0i64 && step != half {
+                cands.push(.I(step))
+            }
+        }
+        .B(bs) => {
+            if bs.is_empty() { return cands }
+            cands.push(.B(Vec.new<u8>()))
+            if bs.len() > 1u64 {
+                let half_len = bs.len() / 2u64
+                let h = Vec.with_capacity<u8>(half_len)
+                for i in 0..half_len { h.push(bs[i]) }
+                cands.push(.B(h))
+                let drop_last = Vec.with_capacity<u8>(bs.len() - 1u64)
+                for i in 0..(bs.len() - 1u64) { drop_last.push(bs[i]) }
+                cands.push(.B(drop_last))
+            }
+            // Try zeroing the first non-zero byte
+            for i in 0..bs.len() {
+                if bs[i] != 0u8 {
+                    let z = bs.clone()
+                    z[i] = 0u8
+                    cands.push(.B(z))
+                    break
+                }
+            }
+        }
+        .List(xs) => {
+            // Check whether this list is a fixed-arity @list record or a variable-length List<E>
+            let elem_ty_opt: Option<u32> = match types.tys[u.to_u64()] {
+                .List(e) | .Array(e) => .Some(e)
+                _ => .None
+            }
+            match elem_ty_opt {
+                .Some(elem_ty) => {
+                    if xs.is_empty() { return cands }
+                    cands.push(.List(Vec.new<FuzzData>()))
+                    if xs.len() > 1u64 {
+                        for drop_i in 0..xs.len() {
+                            let sub = Vec.with_capacity<FuzzData>(xs.len() - 1u64)
+                            for j in 0..xs.len() {
+                                if j != drop_i { sub.push(clone_fuzz_data(xs[j])) }
+                            }
+                            cands.push(.List(sub))
+                        }
+                    }
+                    for i in 0..xs.len() {
+                        let ecands = shrink_data_candidates(xs[i], types, elem_ty)
+                        for ci in 0..ecands.len() {
+                            let next = Vec.with_capacity<FuzzData>(xs.len())
+                            for j in 0..xs.len() {
+                                if j == i { next.push(clone_fuzz_data(ecands[ci])) } else { next.push(clone_fuzz_data(xs[j])) }
+                            }
+                            cands.push(.List(next))
+                        }
+                    }
+                }
+                .None => {
+                    // Fixed-arity @list record: only shrink fields in place
+                    let ftys = record_field_tys(types, u)
+                    for i in 0..xs.len() {
+                        let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
+                        let fcands = shrink_data_candidates(xs[i], types, fty)
+                        for ci in 0..fcands.len() {
+                            let next = Vec.with_capacity<FuzzData>(xs.len())
+                            for j in 0..xs.len() {
+                                if j == i { next.push(clone_fuzz_data(fcands[ci])) } else { next.push(clone_fuzz_data(xs[j])) }
+                            }
+                            cands.push(.List(next))
+                        }
+                    }
+                }
+            }
+        }
+        .Map(kvs) => {
+            if kvs.is_empty() { return cands }
+            cands.push(.Map(Vec.new<(FuzzData, FuzzData)>()))
+            if kvs.len() > 1u64 {
+                for drop_i in 0..kvs.len() {
+                    let sub = Vec.with_capacity<(FuzzData, FuzzData)>(kvs.len() - 1u64)
+                    for j in 0..kvs.len() {
+                        if j != drop_i {
+                            let (k, v) = kvs[j]
+                            sub.push((clone_fuzz_data(k), clone_fuzz_data(v)))
+                        }
+                    }
+                    cands.push(.Map(sub))
+                }
+            }
+            if is_value {
+                // Shrink inner token quantities toward 1 (non-zero so Value stays canonical!)
+                for i in 0..kvs.len() {
+                    let (pk, pv) = kvs[i]
+                    match pv {
+                        .Map(toks) => {
+                            for ti in 0..toks.len() {
+                                let (tk, tv) = toks[ti]
+                                match tv {
+                                    .I(q) if q > 1i64 => {
+                                        let smaller_q = if q > 2i64 { q / 2i64 } else { 1i64 }
+                                        let next = Vec.with_capacity<(FuzzData, FuzzData)>(kvs.len())
+                                        for j in 0..kvs.len() {
+                                            if j == i {
+                                                let new_toks = Vec.with_capacity<(FuzzData, FuzzData)>(toks.len())
+                                                for tj in 0..toks.len() {
+                                                    if tj == ti {
+                                                        new_toks.push((clone_fuzz_data(tk), .I(smaller_q)))
+                                                    } else {
+                                                        let (ok, ov) = toks[tj]
+                                                        new_toks.push((clone_fuzz_data(ok), clone_fuzz_data(ov)))
+                                                    }
+                                                }
+                                                next.push((clone_fuzz_data(pk), .Map(new_toks)))
+                                            } else {
+                                                let (ok, ov) = kvs[j]
+                                                next.push((clone_fuzz_data(ok), clone_fuzz_data(ov)))
+                                            }
+                                        }
+                                        cands.push(.Map(next))
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        .Constr(tag, fs) => {
+            // For Bool, shrink true (1) -> false (0); for Option, shrink Some(x) -> None
+            match types.tys[u.to_u64()] {
+                .Bool => {
+                    if tag == 1u64 {
+                        cands.push(.Constr(0u64, Vec.new<FuzzData>()))
+                    }
+                    return cands
+                }
+                .Option(inner_ty) => {
+                    if tag == 0u64 && !fs.is_empty() {
+                        cands.push(.Constr(1u64, Vec.new<FuzzData>()))
+                        let icands = shrink_data_candidates(fs[0], types, inner_ty)
+                        for ci in 0..icands.len() {
+                            let nfs = Vec.with_capacity<FuzzData>(1)
+                            nfs.push(clone_fuzz_data(icands[ci]))
+                            cands.push(.Constr(0u64, nfs))
+                        }
+                    }
+                    return cands
+                }
+                _ => {}
+            }
+            let ftys = constr_field_tys(types, u, tag)
+            for i in 0..fs.len() {
+                let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
+                let fcands = shrink_data_candidates(fs[i], types, fty)
+                for ci in 0..fcands.len() {
+                    let nfs = Vec.with_capacity<FuzzData>(fs.len())
+                    for j in 0..fs.len() {
+                        if j == i { nfs.push(clone_fuzz_data(fcands[ci])) } else { nfs.push(clone_fuzz_data(fs[j])) }
+                    }
+                    cands.push(.Constr(tag, nfs))
+                }
+            }
+        }
+    }
+    cands
+}
+
+priv fn record_field_tys(types: TypeArena, u: u32) -> Vec<u32> {
+    match types.tys[u.to_u64()] {
+        .Named(did, _) => match types.defs[did.to_u64()].kind {
+            .Record(fs) => {
+                let out = Vec.with_capacity<u32>(fs.len())
+                for i in 0..fs.len() { out.push(fs[i].ty) }
+                out
+            }
+            _ => Vec.new<u32>()
+        }
+        _ => Vec.new<u32>()
+    }
+}
+
+priv fn constr_field_tys(types: TypeArena, u: u32, tag: u64) -> Vec<u32> {
+    match types.tys[u.to_u64()] {
+        .Pair(a, b) => {
+            let out = Vec.with_capacity<u32>(2)
+            out.push(a)
+            out.push(b)
+            out
+        }
+        .Named(did, _) => match types.defs[did.to_u64()].kind {
+            .Record(fs) => {
+                let out = Vec.with_capacity<u32>(fs.len())
+                for i in 0..fs.len() { out.push(fs[i].ty) }
+                out
+            }
+            .Enum(vars) => {
+                if tag < vars.len() {
+                    let fs = vars[tag].fields.view_of()
+                    let out = Vec.with_capacity<u32>(fs.len())
+                    for i in 0..fs.len() { out.push(fs[i].ty) }
+                    return out
+                }
+                Vec.new<u32>()
+            }
+            .Distinct(base) => constr_field_tys(types, types.underlying(base), tag)
+        }
+        _ => Vec.new<u32>()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counterexample Pretty-Printer
+// ---------------------------------------------------------------------------
+
+priv fn format_fuzz_data(d: FuzzData, types: TypeArena, ty: u32) -> str {
+    let u = types.underlying(ty)
+    match d {
+        .I(n) => std.text.show(n)
+        .B(bs) => match types.tys[u.to_u64()] {
+            .String => {
+                let s = std.text.from_utf8_slice(bs) catch { std.Malformed { .. } => "<bytes>" }
+                "\"${s}\""
+            }
+            _ => "#${bytes_to_hex(bs)}"
+        }
+        .List(xs) => {
+            let elem_ty = match types.tys[u.to_u64()] {
+                .List(e) | .Array(e) => e
+                _ => TY_NASH_DATA
+            }
+            let out = "["
+            for i in 0..xs.len() {
+                if i > 0u64 { out = "${out}, " }
+                out = "${out}${format_fuzz_data(xs[i], types, elem_ty)}"
+            }
+            "${out}]"
+        }
+        .Map(kvs) => {
+            let out = "{"
+            for i in 0..kvs.len() {
+                if i > 0u64 { out = "${out}, " }
+                let (k, v) = kvs[i]
+                out = "${out}${format_fuzz_data(k, types, TY_NASH_BYTES)}: ${format_fuzz_data(v, types, TY_NASH_DATA)}"
+            }
+            "${out}}"
+        }
+        .Constr(tag, fs) => match types.tys[u.to_u64()] {
+            .Bool => if tag == 1u64 { "true" } else { "false" }
+            .Unit => "()"
+            .Option(inner_ty) => if tag == 0u64 && !fs.is_empty() {
+                "Option::Some(${format_fuzz_data(fs[0], types, inner_ty)})"
+            } else {
+                "Option::None"
+            }
+            .Named(did, _) => {
+                let tname = types.defs[did.to_u64()].name.clone()
+                match types.defs[did.to_u64()].kind {
+                    .Record(rfs) => {
+                        let out = "${tname} { "
+                        for i in 0..fs.len() {
+                            if i > 0u64 { out = "${out}, " }
+                            let fname = if i < rfs.len() { rfs[i].name.clone() } else { "f${std.text.show(i)}" }
+                            let fty = if i < rfs.len() { rfs[i].ty } else { TY_NASH_DATA }
+                            out = "${out}${fname}: ${format_fuzz_data(fs[i], types, fty)}"
+                        }
+                        "${out} }"
+                    }
+                    .Enum(vars) => {
+                        let vname = if tag < vars.len() { vars[tag].name.clone() } else { "Tag${std.text.show(tag)}" }
+                        if fs.is_empty() {
+                            "${tname}::${vname}"
+                        } else {
+                            let out = "${tname}::${vname}("
+                            for i in 0..fs.len() {
+                                if i > 0u64 { out = "${out}, " }
+                                let fty = if tag < vars.len() && i < vars[tag].fields.len() {
+                                    vars[tag].fields[i].ty
+                                } else {
+                                    TY_NASH_DATA
+                                }
+                                out = "${out}${format_fuzz_data(fs[i], types, fty)}"
+                            }
+                            "${out})"
+                        }
+                    }
+                    .Distinct(base) => format_fuzz_data(d, types, base)
+                }
+            }
+            _ => {
+                let out = "Constr(${std.text.show(tag)}, ["
+                for i in 0..fs.len() {
+                    if i > 0u64 { out = "${out}, " }
+                    out = "${out}${format_fuzz_data(fs[i], types, TY_NASH_DATA)}"
+                }
+                "${out}])"
+            }
+        }
+    }
+}
+
+priv fn format_counterexample(
+    param_names: [str],
+    param_tys: [u32],
+    args: [FuzzData],
+    types: TypeArena,
+) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0u64 { out = "${out}, " }
+        let pname = if i < param_names.len() { param_names[i].clone() } else { "arg${std.text.show(i)}" }
+        let pty = if i < param_tys.len() { param_tys[i] } else { TY_NASH_DATA }
+        out = "${out}${pname} = ${format_fuzz_data(args[i], types, pty)}"
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// In-Process UPLC 1.2 Fuzz Execution & Shrinking Loop
+// ---------------------------------------------------------------------------
+
+/// Configuration for running Nash `fuzz` property tests.
+@derive(Copy, Eq, Show)
+pub struct FuzzConfig {
+    pub runs: u32,
+    pub seed: u64,
+    pub max_discards: u32,
+}
+
+pub fn FuzzConfig.default_cfg() -> FuzzConfig {
+    FuzzConfig { runs: 200u32, seed: 0x4E41_5348_2026u64, max_discards: 2000u32 }
+}
+
+/// Outcome of executing a single Nash `fuzz` property.
+pub struct FuzzRunResult {
+    pub name: str,
+    pub passed: bool,
+    pub runs_completed: u32,
+    pub discards: u32,
+    pub seed: u64,
+    pub counterexample: str,
+    pub error_msg: str,
+    pub shrink_steps: u32,
+    pub total_cpu: i64,
+    pub flat_bytes: u64,
+}
+
+@derive(Copy, Eq)
+priv enum TrialOutcome {
+    Pass,
+    Discard,
+    Fail,
+}
+
+priv fn eval_fuzz_trial(
+    mut base_ast: uplc.ProgramAst,
+    base_root: u32,
+    base_terms_len: u64,
+    base_consts_len: u64,
+    mut arena: uplc.VmArena,
+    base_mark: uplc.ArenaMark,
+    args: [FuzzData],
+    cm: uplc.CostModel,
+) -> (TrialOutcome, i64, str) {
+    arena.reset_to(base_mark)
+    base_ast.terms.truncate(base_terms_len)
+    base_ast.consts.truncate(base_consts_len)
+    let root = base_root
+    for i in 0..args.len() {
+        let did = intern_fuzz_data(args[i], mut arena)
+        let arg_node = base_ast.add_const(uplc.Val.from_data(did))
+        root = base_ast.add_apply(root, arg_node)
+    }
+    base_ast.root = root
+    let ir = uplc.compile_ir(base_ast, true)
+    let init_budget = default_eval_budget()
+    let outcome = provide { uplc.PureCrypto } {
+        let res = uplc.run_ir_with_model(ir, mut arena, init_budget, cm) catch {
+            err => return (.Fail, 0i64, std.text.show(err))
+        }
+        // Check `assume` discard sentinel: `Constr(1, [])`
+        if res.value.tag() == uplc.VAL_CONSTR {
+            let cid = res.value.handle().to_u64()
+            let cv = arena.constr_vals.view_of()
+            if cv.tag[cid] == 1u64 && cv.fields_len[cid] == 0u32 {
+                return (.Discard, res.spent.cpu, "")
+            }
+        }
+        (.Pass, res.spent.cpu, "")
+    }
+    outcome
+}
+
+/// Execute a single compiled `fuzz` property with deterministic SplitMix64 generation
+/// and automatic type-preserving counterexample shrinking.
+pub fn run_compiled_fuzz(
+    cf: CompiledFuzz,
+    types: TypeArena,
+    cfg: FuzzConfig,
+) -> FuzzRunResult {
+    let fname = cf.artifact.name.clone()
+    let flat_len = cf.artifact.flat_bytes.len()
+    let arena = uplc.VmArena.new()
+    let base_ast = uplc.flat_decode(cf.artifact.flat_bytes, mut arena, true) catch {
+        err => return FuzzRunResult {
+            name: fname,
+            passed: false,
+            runs_completed: 0u32,
+            discards: 0u32,
+            seed: cfg.seed,
+            counterexample: "",
+            error_msg: "flat decode failed: ${std.text.show(err)}",
+            shrink_steps: 0u32,
+            total_cpu: 0i64,
+            flat_bytes: flat_len,
+        }
+    }
+    let base_root = base_ast.root
+    let base_terms_len = base_ast.terms.len()
+    let base_consts_len = base_ast.consts.len()
+    let base_mark = arena.mark()
+    let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
+
+    let rng = SplitMix64.new(cfg.seed)
+    let completed: u32 = 0u32
+    let discards: u32 = 0u32
+    let total_cpu: i64 = 0i64
+    let np = cf.param_tys.len()
+
+    while completed < cfg.runs {
+        if discards >= cfg.max_discards {
+            return FuzzRunResult {
+                name: fname,
+                passed: false,
+                runs_completed: completed,
+                discards,
+                seed: cfg.seed,
+                counterexample: "",
+                error_msg: "too many `assume` discards (${std.text.show(discards)}/${std.text.show(cfg.max_discards)})",
+                shrink_steps: 0u32,
+                total_cpu,
+                flat_bytes: flat_len,
+            }
+        }
+        let size = (completed.to_u64() / 4u64) + 1u64
+        let trial_args = Vec.with_capacity<FuzzData>(np)
+        for pi in 0..np {
+            trial_args.push(gen_fuzz_data(types, cf.param_tys[pi], mut rng, size, 0u32))
+        }
+        let (outcome, cpu, err_msg) = eval_fuzz_trial(
+            mut base_ast,
+            base_root,
+            base_terms_len,
+            base_consts_len,
+            mut arena,
+            base_mark,
+            trial_args,
+            cm,
+        )
+        total_cpu += cpu
+        match outcome {
+            .Pass => {
+                completed += 1u32
+            }
+            .Discard => {
+                discards += 1u32
+            }
+            .Fail => {
+                // Found a counterexample — shrink deterministically to minimal failing inputs!
+                let best = clone_fuzz_args(trial_args)
+                let best_err = err_msg
+                let shrink_steps: u32 = 0u32
+                let max_shrink_rounds: u32 = 64u32
+                let round: u32 = 0u32
+                while round < max_shrink_rounds {
+                    let improved = false
+                    for pi in 0..np {
+                        let cands = shrink_data_candidates(best[pi], types, cf.param_tys[pi])
+                        for ci in 0..cands.len() {
+                            let next_args = clone_fuzz_args(best)
+                            next_args[pi] = clone_fuzz_data(cands[ci])
+                            let (s_out, s_cpu, s_err) = eval_fuzz_trial(
+                                mut base_ast,
+                                base_root,
+                                base_terms_len,
+                                base_consts_len,
+                                mut arena,
+                                base_mark,
+                                next_args,
+                                cm,
+                            )
+                            total_cpu += s_cpu
+                            if s_out == .Fail {
+                                best = next_args
+                                best_err = s_err
+                                shrink_steps += 1u32
+                                improved = true
+                                break
+                            }
+                        }
+                        if improved { break }
+                    }
+                    if !improved { break }
+                    round += 1u32
+                }
+                let ce_str = format_counterexample(cf.param_names, cf.param_tys, best, types)
+                return FuzzRunResult {
+                    name: fname,
+                    passed: false,
+                    runs_completed: completed + 1u32,
+                    discards,
+                    seed: cfg.seed,
+                    counterexample: ce_str,
+                    error_msg: best_err,
+                    shrink_steps,
+                    total_cpu,
+                    flat_bytes: flat_len,
+                }
+            }
+        }
+    }
+
+    FuzzRunResult {
+        name: fname,
+        passed: true,
+        runs_completed: completed,
+        discards,
+        seed: cfg.seed,
+        counterexample: "",
+        error_msg: "",
+        shrink_steps: 0u32,
+        total_cpu,
+        flat_bytes: flat_len,
+    }
+}

@@ -31,6 +31,7 @@ pub struct CheckedModule {
     pub fn_sigs: Vec<ResolvedFnSig>,
     pub script_param_tys: Vec<Vec<u32>>,
     pub script_ctx_tys: Vec<Vec<u32>>,
+    pub fuzz_param_tys: Vec<Vec<u32>>,
     pub const_tys: Vec<u32>,
 }
 
@@ -528,6 +529,7 @@ pub fn check_modules(move parsed_mods: Vec<ParsedModule>) -> CheckedProgram fail
             fn_sigs: Vec.new<ResolvedFnSig>(),
             script_param_tys: Vec.new<Vec<u32>>(),
             script_ctx_tys: Vec.new<Vec<u32>>(),
+            fuzz_param_tys: Vec.new<Vec<u32>>(),
             const_tys: Vec.new<u32>(),
         })
     }
@@ -860,6 +862,17 @@ priv fn Checker.register_fn_and_script_sigs(mut c: Checker) fails { CompileError
             for pi in 0..ncp { cptys.push(c.resolve_type_expr(m, cptes[pi], empty_tp)?) }
             c.modules[m].script_ctx_tys.push(cptys)
         }
+        // Fuzzes
+        let nfz = c.modules[m].parsed.fuzzes.len()
+        for fzi in 0..nfz {
+            let empty_tp = Map.new<str, u32>()
+            let nfp = c.modules[m].parsed.fuzzes[fzi].params.len()
+            let fptes = Vec.with_capacity<u32>(nfp)
+            for pi in 0..nfp { fptes.push(c.modules[m].parsed.fuzzes[fzi].params[pi].ty) }
+            let fptys = Vec.with_capacity<u32>(nfp)
+            for pi in 0..nfp { fptys.push(c.resolve_type_expr(m, fptes[pi], empty_tp)?) }
+            c.modules[m].fuzz_param_tys.push(fptys)
+        }
     }
 }
 
@@ -928,6 +941,24 @@ priv fn Checker.check_module_bodies(mut c: Checker, m: u64) fails { CompileError
         c.push_scope()
         let body = c.modules[m].parsed.tests[ti].body
         let sp = c.modules[m].parsed.tests[ti].span
+        let (bty, _) = c.check_expr(body)?
+        c.types.unify(TY_NASH_UNIT, bty, sp)?
+        c.pop_scope()
+    }
+
+    // Check fuzz blocks (failable, returns Unit)
+    let nfz = c.modules[m].parsed.fuzzes.len()
+    for fzi in 0..nfz {
+        c.allow_fail = true
+        c.push_scope()
+        let nfp = c.modules[m].parsed.fuzzes[fzi].params.len()
+        for pi in 0..nfp {
+            let pn = c.modules[m].parsed.fuzzes[fzi].params[pi].name.clone()
+            let pt = c.modules[m].fuzz_param_tys[fzi][pi]
+            c.bind(pn, pt)
+        }
+        let body = c.modules[m].parsed.fuzzes[fzi].body
+        let sp = c.modules[m].parsed.fuzzes[fzi].span
         let (bty, _) = c.check_expr(body)?
         c.types.unify(TY_NASH_UNIT, bty, sp)?
         c.pop_scope()

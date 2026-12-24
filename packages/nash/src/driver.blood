@@ -268,3 +268,38 @@ pub fn run_sources_tests_cached(
     }
     results
 }
+
+priv fn execute_compiled_fuzzes(
+    types: TypeArena,
+    compiled: [CompiledFuzz],
+    cfg: FuzzConfig,
+) -> Vec<FuzzRunResult> {
+    let out = Vec.with_capacity<FuzzRunResult>(compiled.len())
+    for i in 0..compiled.len() {
+        out.push(run_compiled_fuzz(compiled[i], types, cfg))
+    }
+    out
+}
+
+/// Compile and run all `fuzz` properties in a single Nash source string.
+pub fn run_source_fuzzes(
+    src: str,
+    opts: CodegenOpts,
+    cfg: FuzzConfig,
+) -> Vec<FuzzRunResult> fails { CompileError } {
+    let prog = check_source(src)?
+    let (types, compiled) = compile_all_fuzzes(move prog, opts)?
+    execute_compiled_fuzzes(types, compiled, cfg)
+}
+
+/// Compile and run all `fuzz` properties across multiple Nash modules.
+pub fn run_sources_fuzzes(
+    units: [SourceUnit],
+    opts: CodegenOpts,
+    cfg: FuzzConfig,
+) -> Vec<FuzzRunResult> fails { CompileError } {
+    let prog = check_sources(units)?
+    let (types, compiled) = compile_all_fuzzes(move prog, opts)?
+    execute_compiled_fuzzes(types, compiled, cfg)
+}
+
