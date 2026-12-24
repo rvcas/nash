@@ -135,18 +135,34 @@ priv fn bigint_mod_inv(move a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.b
     inv
 }
 
+/// Checks `x < -2^8191 || x > 2^8191 - 1` (CIP-0109 `PlutusCore.Crypto.ExpMod.oob`).
+priv fn expmod_oob(x: std.bigint.BigInt) -> bool {
+    if !x.is_neg() {
+        x.bit_len() > 8191u64
+    } else {
+        let abs_minus_one = x.abs().sub(std.bigint.BigInt.one())
+        abs_minus_one.bit_len() > 8191u64
+    }
+}
+
 /// Batch 6 `expModInteger(base, exp, modulus)` (CIP-0109).
 priv fn bigint_exp_mod(
     base: std.bigint.BigInt,
     move exp: std.bigint.BigInt,
     modulus: std.bigint.BigInt,
 ) -> std.bigint.BigInt fails { EvalError } {
-    if !modulus.is_pos() {
+    if !modulus.is_pos() || modulus.bit_len() > 8191u64 {
         fail .InvalidModulus
     }
     let one = std.bigint.BigInt.one()
     if modulus == one {
         return std.bigint.BigInt.zero()
+    }
+    if base.is_zero() && exp.is_neg() {
+        fail .ExpModNotInvertible
+    }
+    if expmod_oob(base) || expmod_oob(exp) {
+        fail .InvalidModulus
     }
     let (_, b0) = bigint_div_mod(base, modulus, true)?
     let cur = move b0

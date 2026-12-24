@@ -1,32 +1,14 @@
 namespace uplc
 
-/// Compact 16-byte Myers random-access De Bruijn environment slot (4 slots per 64B cache line).
-/// `meta` packs: bits 0..24 = `parent` (u24), bits 24..48 = `skip` (u24), bits 48..64 = `depth` (u16).
+/// Myers random-access De Bruijn environment slot.
 /// O(1) push (1 Vec push), O(1) lookup for De Bruijn index 1, O(log d) lookup for deep indices.
+/// Full `u32` `parent`/`skip`/`depth` avoid `u16` depth wraparound past 65,535 bindings.
 @derive(Copy)
 pub struct EnvSlot {
     pub val: Val,
-    pub meta: u64,
-}
-
-@inline
-priv fn pack_env_meta(parent: u32, skip: u32, depth: u32) -> u64 {
-    (depth.to_u64() << 48u64) | (skip.to_u64() << 24u64) | parent.to_u64()
-}
-
-@inline
-priv fn env_meta_parent(meta: u64) -> u32 {
-    (meta & 0x00FF_FFFFu64).to_u32()
-}
-
-@inline
-priv fn env_meta_skip(meta: u64) -> u32 {
-    ((meta >> 24u64) & 0x00FF_FFFFu64).to_u32()
-}
-
-@inline
-priv fn env_meta_depth(meta: u64) -> u32 {
-    (meta >> 48u64).to_u32()
+    pub parent: u32,
+    pub skip: u32,
+    pub depth: u32,
 }
 
 /// Plutus Data node kind discriminants.
@@ -203,7 +185,7 @@ pub struct VmArena {
 pub fn VmArena.new() -> VmArena {
     let envs = Vec.with_capacity<EnvSlot>(256)
     // Index 0 is the empty environment sentinel.
-    envs.push(EnvSlot { val: Val.unit(), meta: 0u64 })
+    envs.push(EnvSlot { val: Val.unit(), parent: 0u32, skip: 0u32, depth: 0u32 })
     VmArena {
         types: TypePool.new(),
         envs,
@@ -280,16 +262,16 @@ pub fn VmArena.reset_to(mut a: VmArena, m: ArenaMark) {
 @inline
 pub fn VmArena.env_push(mut a: VmArena, parent_env: u32, val: Val) -> u32 {
     let new_id = a.envs.len().to_u32()
-    let p_meta = a.envs[parent_env.to_u64()].meta
-    let p_depth = env_meta_depth(p_meta)
+    let p_slot = a.envs[parent_env.to_u64()]
+    let p_depth = p_slot.depth
     let skip = if parent_env == 0u32 {
         0u32
     } else {
-        let s1 = env_meta_skip(p_meta)
-        let s1_meta = a.envs[s1.to_u64()].meta
-        let s2 = env_meta_skip(s1_meta)
-        let d1 = env_meta_depth(s1_meta)
-        let d2 = env_meta_depth(a.envs[s2.to_u64()].meta)
+        let s1 = p_slot.skip
+        let s1_slot = a.envs[s1.to_u64()]
+        let s2 = s1_slot.skip
+        let d1 = s1_slot.depth
+        let d2 = a.envs[s2.to_u64()].depth
         if p_depth - d1 == d1 - d2 {
             s2
         } else {
@@ -298,7 +280,9 @@ pub fn VmArena.env_push(mut a: VmArena, parent_env: u32, val: Val) -> u32 {
     }
     a.envs.push(EnvSlot {
         val,
-        meta: pack_env_meta(parent_env, skip, p_depth + 1u32),
+        parent: parent_env,
+        skip,
+        depth: p_depth + 1u32,
     })
     new_id
 }
@@ -307,23 +291,22 @@ pub fn VmArena.env_push(mut a: VmArena, parent_env: u32, val: Val) -> u32 {
 priv fn env_lookup_deep(
     a: VmArena,
     env_id: u32,
-    cur_depth: u32,
-    start_meta: u64,
+    start_slot: EnvSlot,
     idx: u32,
 ) -> Option<Val> {
-    let target_depth = cur_depth - (idx - 1u32)
-    let cur_meta = start_meta
+    let target_depth = start_slot.depth - (idx - 1u32)
+    let cur_slot = start_slot
     let cur_id = env_id
-    while env_meta_depth(cur_meta) > target_depth {
-        let sk = env_meta_skip(cur_meta)
-        let sk_meta = a.envs[sk.to_u64()].meta
-        if env_meta_depth(sk_meta) >= target_depth {
+    while cur_slot.depth > target_depth {
+        let sk = cur_slot.skip
+        let sk_slot = a.envs[sk.to_u64()]
+        if sk_slot.depth >= target_depth {
             cur_id = sk
-            cur_meta = sk_meta
+            cur_slot = sk_slot
         } else {
-            let par = env_meta_parent(cur_meta)
+            let par = cur_slot.parent
             cur_id = par
-            cur_meta = a.envs[par.to_u64()].meta
+            cur_slot = a.envs[par.to_u64()]
         }
     }
     .Some(a.envs[cur_id.to_u64()].val)
@@ -333,17 +316,16 @@ priv fn env_lookup_deep(
 @inline
 pub fn VmArena.env_lookup(a: VmArena, env_id: u32, idx: u32) -> Option<Val> {
     let slot = a.envs[env_id.to_u64()]
-    let cur_depth = env_meta_depth(slot.meta)
-    if idx == 0u32 || idx > cur_depth {
+    if idx == 0u32 || idx > slot.depth {
         return .None
     }
     if idx == 1u32 {
         return .Some(slot.val)
     }
     if idx == 2u32 {
-        return .Some(a.envs[env_meta_parent(slot.meta).to_u64()].val)
+        return .Some(a.envs[slot.parent.to_u64()].val)
     }
-    env_lookup_deep(a, env_id, cur_depth, slot.meta, idx)
+    env_lookup_deep(a, env_id, slot, idx)
 }
 
 /// Intern an `i64` as inline `SmallInt` when possible, else spill to `bigints`.

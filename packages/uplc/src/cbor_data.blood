@@ -429,81 +429,98 @@ priv fn cbor_write_bigint(mut out: std.bytes.Bytes, bi: std.bigint.BigInt) {
 }
 
 @overflow(wrap)
-priv fn cbor_encode_node(arena: VmArena, id: u32, mut out: std.bytes.Bytes) {
+priv fn cbor_encode_node(arena: VmArena, root_id: u32, mut out: std.bytes.Bytes) {
     let dv = arena.data_nodes.view_of()
     let cv = arena.data_children.view_of()
     let bv = arena.byte_slab.view_of()
-    let idx = id.to_u64()
-    match dv.tag[idx] {
-        0 => {
-            // DATA_CONSTR
-            let ctag = dv.payload[idx]
-            if ctag <= 6u64 {
-                cbor_write_head(mut out, 6u8, 121u64 + ctag)
-            } else if ctag <= 127u64 {
-                cbor_write_head(mut out, 6u8, 1280u64 + (ctag - 7u64))
-            } else {
-                cbor_write_head(mut out, 6u8, 102u64)
-                cbor_write_head(mut out, 4u8, 2u64)
-                cbor_write_head(mut out, 0u8, ctag)
-            }
-            let off = dv.off[idx].to_u64()
-            let len = dv.len[idx].to_u64()
-            if len == 0u64 {
-                out.push_byte(0x80u8)
-            } else {
-                out.push_byte(0x9Fu8)
-                for i in 0..len {
-                    cbor_encode_node(arena, cv[off + i], mut out)
+    // `NONE_IDX` marks an indefinite-array break byte `0xFF`.
+    let stack = Vec.with_capacity<u32>(32)
+    let end_marker = NONE_IDX
+    stack.push(root_id)
+    while !stack.is_empty() {
+        let item = stack.pop() catch { NotFound => break }
+        if item == end_marker {
+            out.push_byte(0xFFu8)
+            continue
+        }
+        let idx = item.to_u64()
+        match dv.tag[idx] {
+            0 => {
+                // DATA_CONSTR
+                let ctag = dv.payload[idx]
+                if ctag <= 6u64 {
+                    cbor_write_head(mut out, 6u8, 121u64 + ctag)
+                } else if ctag <= 127u64 {
+                    cbor_write_head(mut out, 6u8, 1280u64 + (ctag - 7u64))
+                } else {
+                    cbor_write_head(mut out, 6u8, 102u64)
+                    cbor_write_head(mut out, 4u8, 2u64)
+                    cbor_write_head(mut out, 0u8, ctag)
                 }
-                out.push_byte(0xFFu8)
-            }
-        }
-        1 => {
-            // DATA_MAP (interleaved k, v pairs; len = 2 * num_pairs)
-            let off = dv.off[idx].to_u64()
-            let len = dv.len[idx].to_u64()
-            cbor_write_head(mut out, 5u8, len / 2u64)
-            for i in 0..len {
-                cbor_encode_node(arena, cv[off + i], mut out)
-            }
-        }
-        2 => {
-            // DATA_LIST
-            let off = dv.off[idx].to_u64()
-            let len = dv.len[idx].to_u64()
-            if len == 0u64 {
-                out.push_byte(0x80u8)
-            } else {
-                out.push_byte(0x9Fu8)
-                for i in 0..len {
-                    cbor_encode_node(arena, cv[off + i], mut out)
+                let off = dv.off[idx].to_u64()
+                let len = dv.len[idx].to_u64()
+                if len == 0u64 {
+                    out.push_byte(0x80u8)
+                } else {
+                    out.push_byte(0x9Fu8)
+                    stack.push(end_marker)
+                    let i = len
+                    while i > 0u64 {
+                        i -= 1u64
+                        stack.push(cv[off + i])
+                    }
                 }
-                out.push_byte(0xFFu8)
             }
-        }
-        3 => {
-            // DATA_SMALL_INT
-            let n = dv.payload[idx].to_i64()
-            if n >= 0i64 {
-                cbor_write_head(mut out, 0u8, n.to_u64())
-            } else {
-                // -1 - n fits in u64 even for i64::MIN!
-                let mag = (0u64 - n.to_u64()) - 1u64
-                cbor_write_head(mut out, 1u8, mag)
+            1 => {
+                // DATA_MAP (interleaved k, v pairs; len = 2 * num_pairs)
+                let off = dv.off[idx].to_u64()
+                let len = dv.len[idx].to_u64()
+                cbor_write_head(mut out, 5u8, len / 2u64)
+                let i = len
+                while i > 0u64 {
+                    i -= 1u64
+                    stack.push(cv[off + i])
+                }
             }
+            2 => {
+                // DATA_LIST
+                let off = dv.off[idx].to_u64()
+                let len = dv.len[idx].to_u64()
+                if len == 0u64 {
+                    out.push_byte(0x80u8)
+                } else {
+                    out.push_byte(0x9Fu8)
+                    stack.push(end_marker)
+                    let i = len
+                    while i > 0u64 {
+                        i -= 1u64
+                        stack.push(cv[off + i])
+                    }
+                }
+            }
+            3 => {
+                // DATA_SMALL_INT
+                let n = dv.payload[idx].to_i64()
+                if n >= 0i64 {
+                    cbor_write_head(mut out, 0u8, n.to_u64())
+                } else {
+                    // -1 - n fits in u64 even for i64::MIN!
+                    let mag = (0u64 - n.to_u64()) - 1u64
+                    cbor_write_head(mut out, 1u8, mag)
+                }
+            }
+            4 => {
+                // DATA_BIG_INT
+                cbor_write_bigint(mut out, arena.bigints[dv.off[idx].to_u64()])
+            }
+            5 => {
+                // DATA_BYTES
+                let off = dv.off[idx].to_u64()
+                let len = dv.len[idx].to_u64()
+                cbor_write_restricted_bytes(mut out, bv[off..off + len])
+            }
+            _ => {}
         }
-        4 => {
-            // DATA_BIG_INT
-            cbor_write_bigint(mut out, arena.bigints[dv.off[idx].to_u64()])
-        }
-        5 => {
-            // DATA_BYTES
-            let off = dv.off[idx].to_u64()
-            let len = dv.len[idx].to_u64()
-            cbor_write_restricted_bytes(mut out, bv[off..off + len])
-        }
-        _ => {}
     }
 }
 
