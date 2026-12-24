@@ -1,7 +1,8 @@
 namespace uplc
 
 /// Compact 16-byte Myers random-access De Bruijn environment slot (4 slots per 64B cache line).
-/// `meta` packs: bits 0..24 = `parent` (u24), bits 24..48 = `skip` (u24), bits 48..64 = `depth` (u16).
+/// `meta` packs: bits 0..22 = `parent` (u22), bits 22..44 = `skip` (u22), bits 44..64 = `depth` (u20).
+/// Supports up to 4,194,303 env slots and 1,048,575 nested De Bruijn bindings without breaking 16B layout.
 /// O(1) push (1 Vec push), O(1) lookup for De Bruijn index 1, O(log d) lookup for deep indices.
 @derive(Copy)
 pub struct EnvSlot {
@@ -11,22 +12,22 @@ pub struct EnvSlot {
 
 @inline
 priv fn pack_env_meta(parent: u32, skip: u32, depth: u32) -> u64 {
-    (depth.to_u64() << 48u64) | (skip.to_u64() << 24u64) | parent.to_u64()
+    (depth.to_u64() << 44u64) | (skip.to_u64() << 22u64) | parent.to_u64()
 }
 
 @inline
 priv fn env_meta_parent(meta: u64) -> u32 {
-    (meta & 0x00FF_FFFFu64).to_u32()
+    (meta & 0x003F_FFFFu64).to_u32()
 }
 
 @inline
 priv fn env_meta_skip(meta: u64) -> u32 {
-    ((meta >> 24u64) & 0x00FF_FFFFu64).to_u32()
+    ((meta >> 22u64) & 0x003F_FFFFu64).to_u32()
 }
 
 @inline
 priv fn env_meta_depth(meta: u64) -> u32 {
-    (meta >> 48u64).to_u32()
+    (meta >> 44u64).to_u32()
 }
 
 /// Plutus Data node kind discriminants.
