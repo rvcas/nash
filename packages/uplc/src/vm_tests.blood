@@ -907,4 +907,192 @@ test "conformance edge cases: escapes, 0x bls, canonical value, shift/rotate i64
     assert eval_expect_err("(program 1.0.0 [(builtin rotateByteString) (con bytestring #aa) (con integer -9223372036854775809)])", .V3) == .BitIndexOutOfBounds
 }
 
+priv fn eval_expmod_direct(
+    mut arena: VmArena,
+    cm: CostModel,
+    base: std.bigint.BigInt,
+    exp: std.bigint.BigInt,
+    modulus: std.bigint.BigInt,
+) -> Result<i64, EvalError> needs { Crypto } {
+    let a0 = arena.intern_bigint(base.clone())
+    let a1 = arena.intern_bigint(exp.clone())
+    let a2 = arena.intern_bigint(modulus.clone())
+    let cpu: i64 = 1_000_000_000_000i64
+    let mem: i64 = 1_000_000_000i64
+    let v = try eval_builtin(
+        mut arena,
+        BI_EXP_MOD_INTEGER,
+        cm,
+        a0,
+        a1,
+        a2,
+        Val.unit(),
+        Val.unit(),
+        Val.unit(),
+        mut cpu,
+        mut mem,
+    )
+    match v {
+        .Ok(val) => .Ok(val.as_small_int()),
+        .Err(e) => .Err(e),
+    }
+}
+
+test "expModInteger CIP-0109 bounds and check ordering" {
+    let one = std.bigint.BigInt.one()
+    let two = std.bigint.BigInt.from_i64(2i64)
+    let five = std.bigint.BigInt.from_i64(5i64)
+    let zero = std.bigint.BigInt.zero()
+    let pow_8191 = one.shl(8191u64)
+    let max_i = pow_8191.sub(one)
+    let min_i = pow_8191.neg()
+    let below_min = min_i.sub(one)
+    let cm = CostModel.v3_default()
+
+    provide { PureCrypto } {
+        let a = VmArena.new()
+        // modulus == 2^8191 - 1 succeeds; 2^8191 fails InvalidModulus before 0^neg
+        assert eval_expmod_direct(mut a, cm, zero, one, max_i) == .Ok(0i64)
+        assert eval_expmod_direct(mut a, cm, two, one, pow_8191) == .Err(.InvalidModulus)
+        assert eval_expmod_direct(mut a, cm, zero, below_min, pow_8191) == .Err(.InvalidModulus)
+
+        // modulus == 1 returns 0 even when base and exp are out of bounds
+        assert eval_expmod_direct(mut a, cm, pow_8191, below_min, one) == .Ok(0i64)
+
+        // base == 0 && exp < 0 fails ExpModNotInvertible before oob check
+        assert eval_expmod_direct(mut a, cm, zero, below_min, five) == .Err(.ExpModNotInvertible)
+
+        // base boundary: -2^8191 and 2^8191 - 1 allowed; -2^8191 - 1 and 2^8191 rejected
+        assert eval_expmod_direct(mut a, cm, min_i, one, five) == .Ok(2i64)
+        assert eval_expmod_direct(mut a, cm, max_i, one, five) == .Ok(2i64)
+        assert eval_expmod_direct(mut a, cm, below_min, one, five) == .Err(.InvalidModulus)
+        assert eval_expmod_direct(mut a, cm, pow_8191, one, five) == .Err(.InvalidModulus)
+
+        // exp boundary: -2^8191 and 2^8191 - 1 allowed; -2^8191 - 1 and 2^8191 rejected
+        // 2^4 == 1 (mod 5) and 4 | 2^8191, so 2^(-2^8191) == 1 (mod 5) and 2^(2^8191 - 1) == 2^3 == 3 (mod 5)
+        assert eval_expmod_direct(mut a, cm, two, min_i, five) == .Ok(1i64)
+        assert eval_expmod_direct(mut a, cm, two, max_i, five) == .Ok(3i64)
+        assert eval_expmod_direct(mut a, cm, two, below_min, five) == .Err(.InvalidModulus)
+        assert eval_expmod_direct(mut a, cm, two, pow_8191, five) == .Err(.InvalidModulus)
+    }
+}
+
+test "huge custom step costs fail OutOfBudget without i64 overflow" {
+    let huge = 4_611_686_018_427_387_904i64 // 2^62; 3 * huge wraps signed i64 if unchecked
+    let i64_max = 9_223_372_036_854_775_807i64
+    let step = ExBudget { cpu: huge, mem: 0i64 }
+    let costs = MachineCosts {
+        startup: ExBudget { cpu: 0i64, mem: 0i64 },
+        var_cost: step,
+        const_cost: step,
+        lam_cost: step,
+        delay_cost: step,
+        force_cost: step,
+        apply_cost: step,
+        builtin_cost: step,
+        constr_cost: step,
+        case_cost: step,
+    }
+    let mem_step = ExBudget { cpu: 0i64, mem: i64_max }
+    let mem_costs = MachineCosts {
+        startup: ExBudget { cpu: 0i64, mem: 0i64 },
+        var_cost: mem_step,
+        const_cost: mem_step,
+        lam_cost: mem_step,
+        delay_cost: mem_step,
+        force_cost: mem_step,
+        apply_cost: mem_step,
+        builtin_cost: mem_step,
+        constr_cost: mem_step,
+        case_cost: mem_step,
+    }
+    provide { PureCrypto } {
+        let arena = VmArena.new()
+        let ast = parse_program("(program 1.1.0 [(lam x x) (con integer 7)])", mut arena)?
+        let ir = compile_ir(ast, true)
+        let res = try run_ir(ir, mut arena, ExBudget { cpu: 1_000_000i64, mem: 1_000_000i64 }, costs, .V3)
+        assert res == .Err(.OutOfBudget)
+
+        // Also fails when budget is i64::MAX (both opt IR and raw IR).
+        let ir2 = compile_ir(ast, true)
+        let res2 = try run_ir(ir2, mut arena, ExBudget { cpu: i64_max, mem: 1_000_000i64 }, costs, .V3)
+        assert res2 == .Err(.OutOfBudget)
+
+        let ir2_raw = compile_ir(ast, false)
+        let res2_raw = try run_ir(ir2_raw, mut arena, ExBudget { cpu: i64_max, mem: 1_000_000i64 }, costs, .V3)
+        assert res2_raw == .Err(.OutOfBudget)
+
+        let ir3 = compile_ir(ast, true)
+        let res3 = try run_ir(ir3, mut arena, ExBudget { cpu: 1_000_000i64, mem: i64_max }, mem_costs, .V3)
+        assert res3 == .Err(.OutOfBudget)
+
+        // Exact fit at cpu_rem == i64::MAX with step_cpu == 0 still succeeds on uniform fast path.
+        let zero_step = ExBudget { cpu: 0i64, mem: 0i64 }
+        let zero_costs = MachineCosts {
+            startup: zero_step,
+            var_cost: zero_step,
+            const_cost: zero_step,
+            lam_cost: zero_step,
+            delay_cost: zero_step,
+            force_cost: zero_step,
+            apply_cost: zero_step,
+            builtin_cost: zero_step,
+            constr_cost: zero_step,
+            case_cost: zero_step,
+        }
+        let ir4 = compile_ir(ast, true)
+        let res4 = try run_ir(ir4, mut arena, ExBudget { cpu: i64_max, mem: i64_max }, zero_costs, .V3)
+        assert res4.is_ok()
+    }
+}
+
+test "EnvSlot 22/22/20 packing supports more than 65535 nested De Bruijn bindings" {
+    let arena = VmArena.new()
+    let env: u32 = 0u32
+    let count: u64 = 65_540u64
+    for i in 0..count {
+        env = arena.env_push(env, Val.from_small_int(i.to_i64()))
+    }
+    assert arena.env_lookup(env, 1u32) == .Some(Val.from_small_int(65_539i64))
+    assert arena.env_lookup(env, 2u32) == .Some(Val.from_small_int(65_538i64))
+    assert arena.env_lookup(env, 32_768u32) == .Some(Val.from_small_int(32_772i64))
+    assert arena.env_lookup(env, 65_535u32) == .Some(Val.from_small_int(5i64))
+    assert arena.env_lookup(env, 65_536u32) == .Some(Val.from_small_int(4i64))
+    assert arena.env_lookup(env, 65_537u32) == .Some(Val.from_small_int(3i64))
+    assert arena.env_lookup(env, 65_540u32) == .Some(Val.from_small_int(0i64))
+    assert arena.env_lookup(env, 65_541u32) == .None
+}
+
+test "cbor_encode_data handles leaf and deeply nested Data iteratively" {
+    let arena = VmArena.new()
+    // Leaf fast path (no container stack needed)
+    let leaf_i = arena.mk_data_i64(42i64)
+    let leaf_i_enc = cbor_encode_data(arena, leaf_i)
+    assert leaf_i_enc.len() == 2u64
+    assert leaf_i_enc[0] == 0x18u8
+    assert leaf_i_enc[1] == 42u8
+
+    let d_k = arena.mk_data_i64(1i64)
+    let d_v = arena.mk_data_bytes([0xAAu8])
+    let d_map = arena.mk_data_map([d_k, d_v])
+    let d_i = arena.mk_data_i64(7i64)
+    let cur = arena.mk_data_constr(0u64, [d_i, d_map])
+    let leaf_enc = cbor_encode_data(arena, cur)
+
+    let depth: u64 = 4_000u64
+    for _ in 0..depth {
+        cur = arena.mk_data_list([cur])
+    }
+    let enc = cbor_encode_data(arena, cur)
+    assert enc.len() == leaf_enc.len() + depth * 2u64
+    for i in 0..depth {
+        assert enc[i] == 0x9Fu8
+        assert enc[enc.len() - 1u64 - i] == 0xFFu8
+    }
+    for i in 0..leaf_enc.len() {
+        assert enc[depth + i] == leaf_enc[i]
+    }
+}
+
+
 

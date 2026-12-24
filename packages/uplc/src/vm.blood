@@ -28,7 +28,13 @@ priv fn step_force(v: Val) -> (bool, u32, u32, Val) fails { EvalError } {
     fail .ForceOnNonDelay
 }
 
+/// Maximum per-step cost allowed on the uniform slippage-batched fast path (`i64::MAX / 256`).
+/// Because `unbudgeted` is strictly `< 256`, any uniform cost in `0..=UNIFORM_MAX_STEP`
+/// guarantees `n * step` cannot overflow `i64` in `flush_budget_uniform` with zero hot-path overhead.
+const UNIFORM_MAX_STEP: i64 = 36_028_797_018_963_967i64
+
 /// Flush batched uniform step budget (`slippage = 200`) into `cpu_rem` / `mem_rem`.
+/// Caller guarantees `0 <= step_cpu, step_mem <= UNIFORM_MAX_STEP` so `n * step` cannot overflow.
 @inline
 priv fn flush_budget_uniform(
     mut cpu_rem: i64,
@@ -45,6 +51,23 @@ priv fn flush_budget_uniform(
         if cpu_rem < 0i64 || mem_rem < 0i64 {
             fail .OutOfBudget
         }
+    }
+}
+
+/// Overflow-safe single-step budget charge for the cold `run_ir_nonuniform` loop.
+@inline
+priv fn charge_step(
+    mut cpu_rem: i64,
+    mut mem_rem: i64,
+    cost: ExBudget,
+) fails { EvalError } {
+    if cost.cpu > cpu_rem || cost.mem > mem_rem {
+        fail .OutOfBudget
+    }
+    cpu_rem = std.i64.saturating_sub(cpu_rem, cost.cpu)
+    mem_rem = std.i64.saturating_sub(mem_rem, cost.mem)
+    if cpu_rem < 0i64 || mem_rem < 0i64 {
+        fail .OutOfBudget
     }
 }
 
@@ -358,8 +381,15 @@ priv fn run_ir_uniform(
     let startup = cm.machine.startup
     let step_cpu = cm.machine.var_cost.cpu
     let step_mem = cm.machine.var_cost.mem
-    let cpu_rem = initial_budget.cpu - startup.cpu
-    let mem_rem = initial_budget.mem - startup.mem
+    if initial_budget.cpu < 0i64
+        || initial_budget.mem < 0i64
+        || startup.cpu > initial_budget.cpu
+        || startup.mem > initial_budget.mem
+    {
+        fail .OutOfBudget
+    }
+    let cpu_rem = std.i64.saturating_sub(initial_budget.cpu, startup.cpu)
+    let mem_rem = std.i64.saturating_sub(initial_budget.mem, startup.mem)
     if cpu_rem < 0i64 || mem_rem < 0i64 {
         fail .OutOfBudget
     }
@@ -804,8 +834,16 @@ priv fn run_ir_nonuniform(
     initial_budget: ExBudget,
     cm: CostModel,
 ) -> EvalResult needs { Crypto } fails { EvalError } {
-    let cpu_rem = initial_budget.cpu - cm.machine.startup.cpu
-    let mem_rem = initial_budget.mem - cm.machine.startup.mem
+    let startup = cm.machine.startup
+    if initial_budget.cpu < 0i64
+        || initial_budget.mem < 0i64
+        || startup.cpu > initial_budget.cpu
+        || startup.mem > initial_budget.mem
+    {
+        fail .OutOfBudget
+    }
+    let cpu_rem = std.i64.saturating_sub(initial_budget.cpu, startup.cpu)
+    let mem_rem = std.i64.saturating_sub(initial_budget.mem, startup.mem)
     if cpu_rem < 0i64 || mem_rem < 0i64 {
         fail .OutOfBudget
     }
@@ -830,52 +868,38 @@ priv fn run_ir_nonuniform(
             steps += 1u64
             match ins.op {
                 0 => {
-                    cpu_rem -= cm.machine.var_cost.cpu
-                    mem_rem -= cm.machine.var_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.var_cost)?
                     let .Some(v) = arena.env_lookup(env, ins.arg) else { fail .UnboundVariable(ins.arg) }
                     val = v
                     break
                 }
                 1 => {
-                    cpu_rem -= cm.machine.const_cost.cpu
-                    mem_rem -= cm.machine.const_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.const_cost)?
                     val = consts[ins.arg.to_u64()]
                     break
                 }
                 2 => {
-                    cpu_rem -= cm.machine.builtin_cost.cpu
-                    mem_rem -= cm.machine.builtin_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.builtin_cost)?
                     val = Val.from_builtin0(ins.aux8, (ins.aux16 >> 8u16).to_u8(), (ins.aux16 & 0xFFu16).to_u8())
                     break
                 }
                 3 => {
-                    cpu_rem -= cm.machine.lam_cost.cpu
-                    mem_rem -= cm.machine.lam_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.lam_cost)?
                     val = Val.from_lam(ins.arg, env)
                     break
                 }
                 4 => {
-                    cpu_rem -= cm.machine.delay_cost.cpu
-                    mem_rem -= cm.machine.delay_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.delay_cost)?
                     val = Val.from_delay(ins.arg, env)
                     break
                 }
                 5 => {
-                    cpu_rem -= cm.machine.force_cost.cpu
-                    mem_rem -= cm.machine.force_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.force_cost)?
                     arena.frames.push(Frame { kind: FRAME_FORCE, pad0: 0, aux16: 0, aux32: 0, payload: 0u64 })
                     pc += 1u32
                 }
                 6 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
                     arena.frames.push(Frame {
                         kind: FRAME_APPLY_ARG, pad0: 0, aux16: 0, aux32: 0,
                         payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
@@ -884,17 +908,13 @@ priv fn run_ir_nonuniform(
                 }
                 7 => fail .ErrorTerm
                 8 => {
-                    cpu_rem -= cm.machine.constr_cost.cpu
-                    mem_rem -= cm.machine.constr_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.constr_cost)?
                     let empty_fields: [Val] = []
                     val = arena.mk_constr(constr_tags[ins.arg.to_u64()], empty_fields)
                     break
                 }
                 9 => {
-                    cpu_rem -= cm.machine.constr_cost.cpu
-                    mem_rem -= cm.machine.constr_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.constr_cost)?
                     let acc_start = arena.constr_acc.len().to_u32()
                     arena.frames.push(Frame {
                         kind: FRAME_CONSTR, pad0: 0, aux16: 0u16, aux32: acc_start,
@@ -903,9 +923,7 @@ priv fn run_ir_nonuniform(
                     pc += 1u32
                 }
                 10 => {
-                    cpu_rem -= cm.machine.case_cost.cpu
-                    mem_rem -= cm.machine.case_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.case_cost)?
                     arena.frames.push(Frame {
                         kind: FRAME_CASE, pad0: 0, aux16: ins.aux16, aux32: 0,
                         payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
@@ -913,26 +931,23 @@ priv fn run_ir_nonuniform(
                     pc += 1u32
                 }
                 11 => {
-                    let nf = ins.aux16.to_i64()
-                    cpu_rem -= cm.machine.force_cost.cpu * nf + cm.machine.builtin_cost.cpu
-                    mem_rem -= cm.machine.force_cost.mem * nf + cm.machine.builtin_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    for _ in 0..ins.aux16.to_u64() {
+                        charge_step(mut cpu_rem, mut mem_rem, cm.machine.force_cost)?
+                    }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.builtin_cost)?
                     let btag = ins.aux8
                     val = Val.from_builtin0(btag, builtin_forces(btag) - ins.aux16.to_u8(), builtin_arity(btag))
                     break
                 }
                 12 => {
-                    cpu_rem -= cm.machine.force_cost.cpu + cm.machine.var_cost.cpu
-                    mem_rem -= cm.machine.force_cost.mem + cm.machine.var_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.force_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.var_cost)?
                     let .Some(v) = arena.env_lookup(env, ins.arg) else { fail .UnboundVariable(ins.arg) }
                     let (nc, npc, nenv, nval) = step_force(v)?
                     if nc { pc = npc; env = nenv } else { val = nval; break }
                 }
                 13 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
                     arena.frames.push(Frame {
                         kind: FRAME_APPLY_ARG_VAR, pad0: 0, aux16: 0, aux32: 0,
                         payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
@@ -940,9 +955,7 @@ priv fn run_ir_nonuniform(
                     pc += 1u32
                 }
                 14 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
                     arena.frames.push(Frame {
                         kind: FRAME_APPLY_ARG_CONST, pad0: 0, aux16: 0, aux32: 0,
                         payload: ins.arg.to_u64(),
@@ -950,9 +963,7 @@ priv fn run_ir_nonuniform(
                     pc += 1u32
                 }
                 15 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
                     arena.frames.push(Frame {
                         kind: FRAME_APPLY_ARG_LAM, pad0: 0, aux16: 0, aux32: 0,
                         payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
@@ -960,9 +971,7 @@ priv fn run_ir_nonuniform(
                     pc += 1u32
                 }
                 16 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
                     arena.frames.push(Frame {
                         kind: FRAME_APPLY_ARG_DELAY, pad0: 0, aux16: 0, aux32: 0,
                         payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
@@ -970,15 +979,13 @@ priv fn run_ir_nonuniform(
                     pc += 1u32
                 }
                 17 => {
-                    cpu_rem -= cm.machine.force_cost.cpu + cm.machine.delay_cost.cpu
-                    mem_rem -= cm.machine.force_cost.mem + cm.machine.delay_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.force_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.delay_cost)?
                     pc += 1u32
                 }
                 18 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu + cm.machine.lam_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem + cm.machine.lam_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.lam_cost)?
                     arena.frames.push(Frame {
                         kind: FRAME_BIND, pad0: 0, aux16: 0, aux32: 0,
                         payload: (env.to_u64() << 32u64) | ins.arg.to_u64(),
@@ -986,31 +993,31 @@ priv fn run_ir_nonuniform(
                     pc += 1u32
                 }
                 19 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu + cm.machine.lam_cost.cpu + cm.machine.var_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem + cm.machine.lam_cost.mem + cm.machine.var_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.lam_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.var_cost)?
                     let .Some(arg_v) = arena.env_lookup(env, ins.arg) else { fail .UnboundVariable(ins.arg) }
                     env = arena.env_push(env, arg_v)
                     pc += 1u32
                 }
                 20 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu + cm.machine.lam_cost.cpu + cm.machine.const_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem + cm.machine.lam_cost.mem + cm.machine.const_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.lam_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.const_cost)?
                     env = arena.env_push(env, consts[ins.arg.to_u64()])
                     pc += 1u32
                 }
                 21 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu + cm.machine.lam_cost.cpu * 2i64
-                    mem_rem -= cm.machine.apply_cost.mem + cm.machine.lam_cost.mem * 2i64
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.lam_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.lam_cost)?
                     env = arena.env_push(env, Val.from_lam(ins.arg, env))
                     pc += 1u32
                 }
                 22 => {
-                    cpu_rem -= cm.machine.apply_cost.cpu + cm.machine.lam_cost.cpu + cm.machine.delay_cost.cpu
-                    mem_rem -= cm.machine.apply_cost.mem + cm.machine.lam_cost.mem + cm.machine.delay_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.apply_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.lam_cost)?
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.delay_cost)?
                     env = arena.env_push(env, Val.from_delay(ins.arg, env))
                     pc += 1u32
                 }
@@ -1099,9 +1106,7 @@ priv fn run_ir_nonuniform(
                 }
                 6 => {
                     arena.frames.truncate(top)
-                    cpu_rem -= cm.machine.var_cost.cpu
-                    mem_rem -= cm.machine.var_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.var_cost)?
                     let db_idx = (fr.payload & 0xFFFF_FFFFu64).to_u32()
                     let fenv = (fr.payload >> 32u64).to_u32()
                     let .Some(arg_v) = arena.env_lookup(fenv, db_idx) else { fail .UnboundVariable(db_idx) }
@@ -1114,9 +1119,7 @@ priv fn run_ir_nonuniform(
                 }
                 7 => {
                     arena.frames.truncate(top)
-                    cpu_rem -= cm.machine.const_cost.cpu
-                    mem_rem -= cm.machine.const_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.const_cost)?
                     let arg_v = consts[fr.payload]
                     if val.tag() == VAL_LAM {
                         env = arena.env_push(val.hi28(), arg_v)
@@ -1127,9 +1130,7 @@ priv fn run_ir_nonuniform(
                 }
                 8 => {
                     arena.frames.truncate(top)
-                    cpu_rem -= cm.machine.lam_cost.cpu
-                    mem_rem -= cm.machine.lam_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.lam_cost)?
                     let body_pc = (fr.payload & 0xFFFF_FFFFu64).to_u32()
                     let fenv = (fr.payload >> 32u64).to_u32()
                     let arg_v = Val.from_lam(body_pc, fenv)
@@ -1142,9 +1143,7 @@ priv fn run_ir_nonuniform(
                 }
                 9 => {
                     arena.frames.truncate(top)
-                    cpu_rem -= cm.machine.delay_cost.cpu
-                    mem_rem -= cm.machine.delay_cost.mem
-                    if cpu_rem < 0i64 || mem_rem < 0i64 { fail .OutOfBudget }
+                    charge_step(mut cpu_rem, mut mem_rem, cm.machine.delay_cost)?
                     let body_pc = (fr.payload & 0xFFFF_FFFFu64).to_u32()
                     let fenv = (fr.payload >> 32u64).to_u32()
                     let arg_v = Val.from_delay(body_pc, fenv)
@@ -1177,8 +1176,14 @@ pub fn run_ir_with_model(
     initial_budget: ExBudget,
     cm: CostModel,
 ) -> EvalResult needs { Crypto } fails { EvalError } {
+    arena.frames.clear()
+    arena.constr_acc.clear()
     let vc = cm.machine.var_cost
-    let uniform = vc == cm.machine.const_cost
+    let uniform = vc.cpu >= 0i64
+        && vc.mem >= 0i64
+        && vc.cpu <= UNIFORM_MAX_STEP
+        && vc.mem <= UNIFORM_MAX_STEP
+        && vc == cm.machine.const_cost
         && vc == cm.machine.lam_cost
         && vc == cm.machine.delay_cost
         && vc == cm.machine.force_cost
