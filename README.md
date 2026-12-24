@@ -34,13 +34,16 @@ blood bench                     # Microbenchmarks (-O3)
 
 ### Real-World 89 Plutus Mainnet Validator Suite (`plutigo/tests/bench/*.flat`, 20-iter medians, full ExBudget)
 
-| Engine | Eval Sum | Eval Geomean | Decode+Compile | End-to-End Sum | E2E Geomean |
-|---|---:|---:|---:|---:|---:|
-| **Nash (`packages/uplc`, Blood)** | **32.51 ms** | **293.1 µs** | **19.91 ms** | **52.41 ms** | **501.1 µs** |
-| Plutigo (Go 1.26) | 52.63 ms | 483.2 µs | 23.24 ms | 75.88 ms | 731.3 µs |
-| Amaru `uplc-turbo` (Rust Bytecode) | 55.69 ms | 516.1 µs | 23.08 ms | 78.77 ms | 763.9 µs |
-| Amaru `uplc` (Rust AST CEK) | 80.43 ms | 736.5 µs | 17.91 ms | 98.34 ms | 931.9 µs |
-| Plutuz (Zig 0.15.2 `ReleaseFast`) | 77.52 ms | 693.2 µs | 31.33 ms | 108.85 ms | 1026.5 µs |
+| Engine | Eval Sum | Eval Geomean | Decode+Compile | End-to-End Sum | E2E Geomean | Nash Script Wins (Eval / E2E) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Nash (`packages/uplc`, Blood)** | **32.51 ms** | **293.1 µs** | **19.91 ms** | **52.41 ms** | **501.1 µs** | — |
+| Plutigo (Go 1.26) | 52.63 ms | 483.2 µs | 23.24 ms | 75.88 ms | 731.3 µs | **89/89** (1.62×) / **89/89** (1.45×) |
+| Amaru `uplc-turbo` (Rust Bytecode) | 55.69 ms | 516.1 µs | 23.08 ms | 78.77 ms | 763.9 µs | **89/89** (1.71×) / **89/89** (1.50×) |
+| Amaru `uplc` (Rust AST CEK) | 80.43 ms | 736.5 µs | 17.91 ms | 98.34 ms | 931.9 µs | **89/89** (2.47×) / **89/89** (1.88×) |
+| Plutuz (Zig 0.15.2 `ReleaseFast`) | 77.52 ms | 693.2 µs | 31.33 ms | 108.85 ms | 1026.5 µs | **89/89** (2.38×) / **89/89** (2.08×) |
+
+- **89/89 scripts pass** with **0 `mem` diffs** against Plutigo and Haskell `uplc` `1.73.0.0`.
+- Nash's **End-to-End** total (**52.41 ms**, including Flat decode + De Bruijn scope check + CBOR `Data` decode + IR compile + VM eval) is faster than both Plutigo's (**52.63 ms**) and Amaru `uplc-turbo`'s (**55.69 ms**) **Eval-only** totals.
 
 ### Microbenchmarks (`blood bench`)
 
