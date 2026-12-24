@@ -22,19 +22,24 @@ pub struct EnvEntry {
     pub is_self_rec: bool,
 }
 
-/// Codegen options (dev vs release traces, optimize profile).
+/// Codegen options (dev vs release traces, optimize profile, e-graph toggle).
 @derive(Copy, Eq, Show)
 pub struct CodegenOpts {
     pub release: bool,
     pub profile: OptimizeProfile,
+    pub enable_egraph: bool,
 }
 
 pub fn CodegenOpts.dev() -> CodegenOpts {
-    CodegenOpts { release: false, profile: .Balanced }
+    CodegenOpts { release: false, profile: .Balanced, enable_egraph: true }
 }
 
 pub fn CodegenOpts.release_balanced() -> CodegenOpts {
-    CodegenOpts { release: true, profile: .Balanced }
+    CodegenOpts { release: true, profile: .Balanced, enable_egraph: true }
+}
+
+pub fn CodegenOpts.release_unoptimized() -> CodegenOpts {
+    CodegenOpts { release: true, profile: .Balanced, enable_egraph: false }
 }
 
 /// Compiled UPLC 1.2 output for a single Nash script or test.
@@ -44,6 +49,7 @@ pub struct CompiledArtifact {
     pub arena: uplc.VmArena,
     pub flat_bytes: Vec<u8>,
     pub fused_query_count: u32,
+    pub opt_stats: OptStats,
 }
 
 /// Lowering & UPLC 1.2 code generator backed directly by `uplc.ProgramAst` + `uplc.VmArena`.
@@ -2428,6 +2434,46 @@ priv fn Codegen.emit_script_lambda(mut g: Codegen, script_idx: u32) -> u32 fails
     lam
 }
 
+priv fn finalize_artifact(
+    name: str,
+    move raw_ast: uplc.ProgramAst,
+    move arena: uplc.VmArena,
+    opts: CodegenOpts,
+    fused_query_count: u32,
+) -> CompiledArtifact fails { CompileError } {
+    if !raw_ast.check_closed() {
+        fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for `${name}` is not closed"))
+    }
+    let final_ast = move raw_ast
+    let stats = OptStats {
+        iterations: 0u32,
+        rewrites_applied: 0u32,
+        vm_const_folds: 0u32,
+        cse_hoisted: 0u32,
+        eclasses: 0u32,
+        terms_before: final_ast.terms.len().to_u32(),
+        terms_after: final_ast.terms.len().to_u32(),
+    }
+    if opts.enable_egraph {
+        let (opt_ast, opt_stats) = optimize_uplc(final_ast, mut arena, opts.profile)
+        if opt_ast.check_closed() {
+            final_ast = move opt_ast
+            stats = opt_stats
+        }
+    }
+    let flat_bytes = uplc.flat_encode(final_ast, mut arena) catch {
+        _ => fail .Error(Diag.new(Span.empty(), "flat encode failed"))
+    }
+    CompiledArtifact {
+        name: name.clone(),
+        ast: final_ast,
+        arena,
+        flat_bytes,
+        fused_query_count,
+        opt_stats: stats,
+    }
+}
+
 /// Compile a single `script` from a checked program to a UPLC 1.2 `CompiledArtifact` + Flat bytes.
 pub fn compile_script(
     move prog: CheckedProgram,
@@ -2447,19 +2493,7 @@ pub fn compile_script(
     }
     let root = g.emit_script_lambda(script_idx)?
     g.ast.root = root
-    if !g.ast.check_closed() {
-        fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for script `${sname}` is not closed"))
-    }
-    let flat_bytes = uplc.flat_encode(g.ast, mut g.arena) catch {
-        _ => fail .Error(Diag.new(Span.empty(), "flat encode failed"))
-    }
-    CompiledArtifact {
-        name: sname,
-        ast: g.ast,
-        arena: g.arena,
-        flat_bytes,
-        fused_query_count: g.fused_query_count,
-    }
+    finalize_artifact(sname, move g.ast, move g.arena, opts, g.fused_query_count)?
 }
 
 /// Compile a single `test` block to a closed UPLC 1.2 program ready to execute on `packages/uplc`.
@@ -2482,19 +2516,7 @@ pub fn compile_test(
     }
     let (root, _) = g.emit_expr(body_id)?
     g.ast.root = root
-    if !g.ast.check_closed() {
-        fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for test `${tname}` is not closed"))
-    }
-    let flat_bytes = uplc.flat_encode(g.ast, mut g.arena) catch {
-        _ => fail .Error(Diag.new(Span.empty(), "flat encode failed"))
-    }
-    CompiledArtifact {
-        name: tname,
-        ast: g.ast,
-        arena: g.arena,
-        flat_bytes,
-        fused_query_count: g.fused_query_count,
-    }
+    finalize_artifact(tname, move g.ast, move g.arena, opts, g.fused_query_count)?
 }
 
 /// Compile every `script` across all modules in a `CheckedProgram` (single ownership, zero clones).
@@ -2521,23 +2543,12 @@ pub fn compile_all_scripts(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<
             g.fused_query_count = 0u32
             let root = g.emit_script_lambda(si.to_u32())?
             g.ast.root = root
-            if !g.ast.check_closed() {
-                fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for script `${sname}` is not closed"))
-            }
-            let flat_bytes = uplc.flat_encode(g.ast, mut g.arena) catch {
-                _ => fail .Error(Diag.new(Span.empty(), "flat encode failed"))
-            }
             let ast_out = move g.ast
             let arena_out = move g.arena
             g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
             g.arena = uplc.VmArena.new()
-            out.push(CompiledArtifact {
-                name: sname,
-                ast: ast_out,
-                arena: arena_out,
-                flat_bytes,
-                fused_query_count: g.fused_query_count,
-            })
+            let art = finalize_artifact(sname, move ast_out, move arena_out, opts, g.fused_query_count)?
+            out.push(move art)
         }
     }
     out
@@ -2575,24 +2586,13 @@ pub fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<Co
             g.fused_query_count = 0u32
             let (root, _) = g.emit_expr(body_id)?
             g.ast.root = root
-            if !g.ast.check_closed() {
-                fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for test `${tname}` is not closed"))
-            }
-            let flat_bytes = uplc.flat_encode(g.ast, mut g.arena) catch {
-                _ => fail .Error(Diag.new(Span.empty(), "flat encode failed"))
-            }
             let ast_out = move g.ast
             let arena_out = move g.arena
             g.ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
             g.arena = uplc.VmArena.new()
+            let art = finalize_artifact(tname, move ast_out, move arena_out, opts, g.fused_query_count)?
             out.push(CompiledTest {
-                artifact: CompiledArtifact {
-                    name: tname,
-                    ast: ast_out,
-                    arena: arena_out,
-                    flat_bytes,
-                    fused_query_count: g.fused_query_count,
-                },
+                artifact: art,
                 budget,
             })
         }

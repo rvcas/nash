@@ -1,0 +1,743 @@
+namespace nash
+
+/// Statistics returned by the Slotted E-Graph optimizer pass.
+@derive(Copy, Eq, Show)
+pub struct OptStats {
+    pub iterations: u32,
+    pub rewrites_applied: u32,
+    pub vm_const_folds: u32,
+    pub cse_hoisted: u32,
+    pub eclasses: u32,
+    pub terms_before: u32,
+    pub terms_after: u32,
+}
+
+/// Match a saturated builtin call `(btag, [arg0, arg1, ...])` from an `ENode.Apply(f, last_arg)`.
+priv fn match_builtin_app(eg: SlottedEGraph, f: AppliedId, last_arg: AppliedId) -> Option<(u8, Vec<AppliedId>)> {
+    let args_rev = Vec.with_capacity<AppliedId>(4)
+    args_rev.push(last_arg.clone_id())
+    let cur = eg.find(f)
+    let depth: u32 = 0u32
+    while depth < 6u32 {
+        depth += 1u32
+        let cid = cur.id.to_u64()
+        let found_next = false
+        let nodes = eg.classes[cid].nodes.view_of()
+        for i in 0..nodes.len() {
+            match nodes[i] {
+                .Builtin(btag) => {
+                    if uplc.builtin_forces(btag) == 0u8 && args_rev.len() == uplc.builtin_arity(btag).to_u64() {
+                        let args = reverse_applied(args_rev)
+                        return .Some((btag, args))
+                    }
+                }
+                .Force(inner) => {
+                    let btag_opt = unwrap_forced_builtin(eg, inner.id, 1u8)
+                    match btag_opt {
+                        .Some(btag) => {
+                            if args_rev.len() == uplc.builtin_arity(btag).to_u64() {
+                                let args = reverse_applied(args_rev)
+                                return .Some((btag, args))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .Apply(f2, a2) => {
+                    let mapped_f2 = AppliedId { id: f2.id, map: SlotMap.compose(f2.map, cur.map) }
+                    let mapped_a2 = AppliedId { id: a2.id, map: SlotMap.compose(a2.map, cur.map) }
+                    args_rev.push(mapped_a2)
+                    cur = eg.find(mapped_f2)
+                    found_next = true
+                    break
+                }
+                _ => {}
+            }
+        }
+        if !found_next {
+            break
+        }
+    }
+    .None
+}
+
+priv fn unwrap_forced_builtin(eg: SlottedEGraph, cid: u32, forces_seen: u8) -> Option<u8> {
+    let root = eg.find_id(cid)
+    let nodes = eg.classes[root.to_u64()].nodes.view_of()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Builtin(btag) => {
+                if uplc.builtin_forces(btag) == forces_seen {
+                    return .Some(btag)
+                }
+            }
+            .Force(inner) => {
+                if forces_seen < 2u8 {
+                    return unwrap_forced_builtin(eg, inner.id, forces_seen + 1u8)
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn reverse_applied(v: [AppliedId]) -> Vec<AppliedId> {
+    let n = v.len()
+    let out = Vec.with_capacity<AppliedId>(n)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        out.push(v[i].clone_id())
+    }
+    out
+}
+
+/// Check if an e-class contains a `Const(cid)` and return its `uplc.Val`.
+priv fn get_class_const(eg: SlottedEGraph, cid: u32) -> Option<uplc.Val> {
+    let r = eg.find_id(cid)
+    let c = eg.classes[r.to_u64()].const_id
+    if c == EG_NONE {
+        return .None
+    }
+    .Some(eg.consts[c.to_u64()])
+}
+
+/// Check if `body` contains self-application `Apply(Var(b), Var(b))` (to avoid unrolling fixpoint combinators).
+priv fn body_has_self_app(eg: SlottedEGraph, body: AppliedId, bound_slot: u32, depth: u32) -> bool {
+    if depth > 6u32 {
+        return false
+    }
+    let f = eg.find(body)
+    let nodes = eg.classes[f.id.to_u64()].nodes.view_of()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Apply(fun, arg) => {
+                let mf = AppliedId { id: fun.id, map: SlotMap.compose(fun.map, f.map) }
+                let ma = AppliedId { id: arg.id, map: SlotMap.compose(arg.map, f.map) }
+                if is_var_slot(eg, mf, bound_slot) && is_var_slot(eg, ma, bound_slot) {
+                    return true
+                }
+                if body_has_self_app(eg, mf, bound_slot, depth + 1u32)
+                    || body_has_self_app(eg, ma, bound_slot, depth + 1u32)
+                {
+                    return true
+                }
+            }
+            .Lam(b2, inner) => {
+                let m2 = f.map.clone_map()
+                m2.insert(b2, EG_NONE)
+                let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, m2) }
+                if body_has_self_app(eg, mi, bound_slot, depth + 1u32) {
+                    return true
+                }
+            }
+            .Case(sc, brs) => {
+                let msc = AppliedId { id: sc.id, map: SlotMap.compose(sc.map, f.map) }
+                if body_has_self_app(eg, msc, bound_slot, depth + 1u32) {
+                    return true
+                }
+                for k in 0..brs.len() {
+                    let mk = AppliedId { id: brs[k].id, map: SlotMap.compose(brs[k].map, f.map) }
+                    if body_has_self_app(eg, mk, bound_slot, depth + 1u32) {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_var_slot(eg: SlottedEGraph, a: AppliedId, slot: u32) -> bool {
+    let f = eg.find(a)
+    let nodes = eg.classes[f.id.to_u64()].nodes.view_of()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Var(s) => {
+                if f.map.get_or(s, s) == slot {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Count approximate occurrences of `slot` in the representative term of `a` (capped at 2).
+priv fn count_slot_uses(eg: SlottedEGraph, a: AppliedId, slot: u32, depth: u32) -> u32 {
+    if depth > 24u32 {
+        return 2u32
+    }
+    let f = eg.find(a)
+    let mentions = for i in 0..f.map.vals.len() {
+        if f.map.vals[i] == slot {
+            break true
+        }
+    } else {
+        false
+    }
+    if !mentions {
+        return 0u32
+    }
+    let r = f.id.to_u64()
+    if eg.classes[r].nodes.is_empty() {
+        return 2u32
+    }
+    match eg.classes[r].nodes[0] {
+        .Var(s) => if f.map.get_or(s, s) == slot { 1u32 } else { 0u32 }
+        .Const(_) | .Builtin(_) | .Error => 0u32
+        .Delay(inner) | .Force(inner) => {
+            let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, f.map) }
+            count_slot_uses(eg, mi, slot, depth + 1u32)
+        }
+        .Lam(b, inner) => {
+            let m2 = f.map.clone_map()
+            m2.insert(b, EG_NONE)
+            let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, m2) }
+            // Lambda may be invoked multiple times -> treat uses under Lam conservatively as 2 if used at all!
+            let c = count_slot_uses(eg, mi, slot, depth + 1u32)
+            if c > 0u32 { 2u32 } else { 0u32 }
+        }
+        .Apply(fun, arg) => {
+            let mf = AppliedId { id: fun.id, map: SlotMap.compose(fun.map, f.map) }
+            let ma = AppliedId { id: arg.id, map: SlotMap.compose(arg.map, f.map) }
+            let c1 = count_slot_uses(eg, mf, slot, depth + 1u32)
+            if c1 >= 2u32 { return 2u32 }
+            let c2 = count_slot_uses(eg, ma, slot, depth + 1u32)
+            if c1 + c2 >= 2u32 { 2u32 } else { c1 + c2 }
+        }
+        .Constr(_, fs) => {
+            let sum: u32 = 0u32
+            for i in 0..fs.len() {
+                let mi = AppliedId { id: fs[i].id, map: SlotMap.compose(fs[i].map, f.map) }
+                sum += count_slot_uses(eg, mi, slot, depth + 1u32)
+                if sum >= 2u32 { return 2u32 }
+            }
+            sum
+        }
+        .Case(sc, brs) => {
+            let msc = AppliedId { id: sc.id, map: SlotMap.compose(sc.map, f.map) }
+            let sum = count_slot_uses(eg, msc, slot, depth + 1u32)
+            if sum >= 2u32 { return 2u32 }
+            let max_br: u32 = 0u32
+            for i in 0..brs.len() {
+                let mi = AppliedId { id: brs[i].id, map: SlotMap.compose(brs[i].map, f.map) }
+                let cb = count_slot_uses(eg, mi, slot, depth + 1u32)
+                if cb > max_br { max_br = cb }
+            }
+            if sum + max_br >= 2u32 { 2u32 } else { sum + max_br }
+        }
+    }
+}
+
+/// Evaluate a saturated closed builtin call `(btag, const_vals)` at compile time on `packages/uplc`!
+/// Rejects `BI_TRACE` (side effect) and non-Flat-serializable BLS constants (Appendix C.3.4).
+priv fn fold_builtin_on_vm(
+    mut arena: uplc.VmArena,
+    btag: u8,
+    arg_vals: [uplc.Val],
+    cm: uplc.CostModel,
+) -> Option<uplc.Val> {
+    if btag == uplc.BI_TRACE {
+        return .None
+    }
+    let ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
+    let term = ast.add_builtin(btag)
+    let forces = uplc.builtin_forces(btag)
+    for _ in 0..forces {
+        term = ast.add_force(term)
+    }
+    for i in 0..arg_vals.len() {
+        let c = ast.add_const(arg_vals[i])
+        term = ast.add_apply(term, c)
+    }
+    ast.root = term
+    let ir = uplc.compile_ir(ast, false)
+    let budget = uplc.ExBudget { cpu: 50_000_000i64, mem: 500_000i64 }
+    provide { uplc.PureCrypto } {
+        let res = uplc.run_ir_with_model(ir, mut arena, budget, cm) catch {
+            uplc.EvalError.ErrorTerm
+            | uplc.EvalError.OutOfBudget
+            | uplc.EvalError.DivisionByZero
+            | uplc.EvalError.ByteStringIndexOutOfBounds
+            | uplc.EvalError.InvalidByteValue
+            | uplc.EvalError.InvalidUtf8
+            | uplc.EvalError.EmptyList
+            | uplc.EvalError.InvalidDataVariant
+            | uplc.EvalError.InvalidSignatureLength
+            | uplc.EvalError.InvalidConstrTag
+            | uplc.EvalError.BlsError
+            | uplc.EvalError.IntegerToByteStringError
+            | uplc.EvalError.BitIndexOutOfBounds
+            | uplc.EvalError.InvalidModulus
+            | uplc.EvalError.ExpModNotInvertible
+            | uplc.EvalError.ArrayIndexOutOfBounds
+            | uplc.EvalError.MultiIndexTooLong
+            | uplc.EvalError.ValueError
+            | uplc.EvalError.PolicyListTooLong
+            | uplc.EvalError.BuiltinTypeMismatch(_)
+            | uplc.EvalError.BuiltinArityError(_)
+            | uplc.EvalError.UnsupportedBuiltin(_)
+            | uplc.EvalError.UnboundVariable(_)
+            | uplc.EvalError.NonFunctionalApplication
+            | uplc.EvalError.ForceOnNonDelay
+            | uplc.EvalError.CaseOnNonConstr
+            | uplc.EvalError.CaseBranchOutOfBounds(_)
+            | uplc.EvalError.CaseInvalidBranchCount => return .None
+        }
+        let v = res.value
+        let vt = v.tag()
+        // Only splice Flat-serializable primitive / Value / Data constants (never BLS or closures!)
+        if vt == uplc.VAL_UNIT
+            || vt == uplc.VAL_BOOL
+            || vt == uplc.VAL_SMALL_INT
+            || vt == uplc.VAL_BIG_INT
+            || vt == uplc.VAL_BYTESTRING
+            || vt == uplc.VAL_STRING
+            || vt == uplc.VAL_DATA
+            || vt == uplc.VAL_EXT
+        {
+            if vt == uplc.VAL_EXT && !v.is_ext(uplc.EXT_VALUE) {
+                return .None
+            }
+            return .Some(v)
+        }
+        .None
+    }
+}
+
+/// Record of a discovered equivalence `(lhs_eclass, rhs_applied_in_lhs_slot_space)` to apply in batch.
+priv struct PendingUnion {
+    pub lhs_id: u32,
+    pub rhs: AppliedId,
+}
+
+/// Run one equality-saturation pass over all canonical e-classes, applying all CBV-sound UPLC 1.2
+/// rewrite rules plus compile-time VM constant folding!
+priv fn saturation_step(
+    mut eg: SlottedEGraph,
+    mut arena: uplc.VmArena,
+    cm: uplc.CostModel,
+    mut vm_folds: u32,
+) -> u32 {
+    let pending = Vec.new<PendingUnion>()
+    let nc = eg.classes.len()
+
+    for cid in 0..nc {
+        if eg.uf[cid].parent != cid.to_u32() {
+            continue
+        }
+        let nn = eg.classes[cid].nodes.len()
+        // Snapshot nodes of this class (e-graph may grow as we add RHS terms)
+        let snap = Vec.with_capacity<ENode>(nn)
+        for ni in 0..nn {
+            snap.push(eg.classes[cid].nodes[ni].clone_node())
+        }
+
+        for ni in 0..snap.len() {
+            match snap[ni] {
+                // Rule 1: Force(Delay(e)) -> e
+                .Force(inner) => {
+                    let ir = eg.find(inner)
+                    let inodes = eg.classes[ir.id.to_u64()].nodes.view_of()
+                    for j in 0..inodes.len() {
+                        match inodes[j] {
+                            .Delay(body) => {
+                                let mapped = AppliedId { id: body.id, map: SlotMap.compose(body.map, ir.map) }
+                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: mapped })
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Rule 2: Eta-reduction `Lam(b, Apply(f, Var(b))) -> f` when `b ∉ f.slots` and `f` is pure function
+                .Lam(b, body) => {
+                    let br = eg.find(body)
+                    let bnodes = eg.classes[br.id.to_u64()].nodes.view_of()
+                    for j in 0..bnodes.len() {
+                        match bnodes[j] {
+                            .Apply(fun, arg) => {
+                                let mf = AppliedId { id: fun.id, map: SlotMap.compose(fun.map, br.map) }
+                                let ma = AppliedId { id: arg.id, map: SlotMap.compose(arg.map, br.map) }
+                                if is_var_slot(eg, ma, b) {
+                                    let f_uses_b = for k in 0..mf.map.vals.len() {
+                                        if mf.map.vals[k] == b {
+                                            break true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                    if !f_uses_b && eg.classes[eg.find_id(mf.id).to_u64()].is_value {
+                                        pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: mf })
+                                        break
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Rule 3: Apply — Safe CBV Beta-reduction + Builtin Algebraic / Data↔Native / VM Constant Folding
+                .Apply(fun, arg) => {
+                    let fr = eg.find(fun)
+                    let ar = eg.find(arg)
+
+                    // 3a. Safe CBV beta-reduction `(λb. body) arg`
+                    if eg.classes[ar.id.to_u64()].is_value {
+                        let arg_is_atomic = false
+                        let anodes = eg.classes[ar.id.to_u64()].nodes.view_of()
+                        for j in 0..anodes.len() {
+                            match anodes[j] {
+                                .Var(_) | .Const(_) | .Builtin(_) => {
+                                    arg_is_atomic = true
+                                    break
+                                }
+                                _ => {}
+                            }
+                        }
+                        let fnodes = Vec.with_capacity<ENode>(eg.classes[fr.id.to_u64()].nodes.len())
+                        for j in 0..eg.classes[fr.id.to_u64()].nodes.len() {
+                            fnodes.push(eg.classes[fr.id.to_u64()].nodes[j].clone_node())
+                        }
+                        for j in 0..fnodes.len() {
+                            match fnodes[j] {
+                                .Lam(b, body) => {
+                                    let fresh_b = eg.fresh_slot()
+                                    let m2 = fr.map.clone_map()
+                                    m2.insert(b, fresh_b)
+                                    let mapped_body = AppliedId { id: body.id, map: SlotMap.compose(body.map, m2) }
+                                    // Never unroll self-application fixpoint `(λf. f f) X`!
+                                    if !body_has_self_app(eg, mapped_body, fresh_b, 0u32) {
+                                        let uses = count_slot_uses(eg, mapped_body, fresh_b, 0u32)
+                                        if arg_is_atomic || uses <= 1u32 {
+                                            match eg.subst(mapped_body, fresh_b, ar.clone_id(), 0u32) {
+                                                .Some(reduced) => {
+                                                    pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: reduced })
+                                                }
+                                                .None => {}
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    // 3b. Builtin rules (Data<->Native cancellations, dropList fusion, identities, VM constant fold)
+                    match match_builtin_app(eg, fr, ar) {
+                        .Some((btag, bargs)) => {
+                            // (i) Closed constant VM folding!
+                            if eg.classes[cid].const_id == EG_NONE {
+                                let all_const = true
+                                let cvals = Vec.with_capacity<uplc.Val>(bargs.len())
+                                for k in 0..bargs.len() {
+                                    match get_class_const(eg, bargs[k].id) {
+                                        .Some(v) => cvals.push(v)
+                                        .None => {
+                                            all_const = false
+                                            break
+                                        }
+                                    }
+                                }
+                                if all_const {
+                                    match fold_builtin_on_vm(mut arena, btag, cvals, cm) {
+                                        .Some(folded_v) => {
+                                            let fcid = eg.intern_const(arena, folded_v)
+                                            let cnode = eg.add(.Const(fcid))
+                                            pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: cnode })
+                                            vm_folds += 1u32
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+
+                            // (ii) Data <-> Native roundtrip cancellations
+                            if bargs.len() == 1u64 {
+                                let a0 = eg.find(bargs[0])
+                                let cancel_src: u8 = if btag == uplc.BI_UN_I_DATA {
+                                    uplc.BI_I_DATA
+                                } else if btag == uplc.BI_UN_B_DATA {
+                                    uplc.BI_B_DATA
+                                } else if btag == uplc.BI_UN_LIST_DATA {
+                                    uplc.BI_LIST_DATA
+                                } else if btag == uplc.BI_UN_MAP_DATA {
+                                    uplc.BI_MAP_DATA
+                                } else if btag == uplc.BI_UN_VALUE_DATA {
+                                    uplc.BI_VALUE_DATA
+                                } else {
+                                    255u8
+                                }
+                                if cancel_src != 255u8 {
+                                    let a0_nodes = eg.classes[a0.id.to_u64()].nodes.view_of()
+                                    for j in 0..a0_nodes.len() {
+                                        match a0_nodes[j] {
+                                            .Apply(ifun, iarg) => {
+                                                let imf = AppliedId { id: ifun.id, map: SlotMap.compose(ifun.map, a0.map) }
+                                                let ima = AppliedId { id: iarg.id, map: SlotMap.compose(iarg.map, a0.map) }
+                                                match match_builtin_app(eg, imf, ima) {
+                                                    .Some((ib, iargs)) => {
+                                                        if ib == cancel_src && iargs.len() == 1u64 {
+                                                            pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: iargs[0].clone_id() })
+                                                        }
+                                                    }
+                                                    .None => {}
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            // (iii) Binary algebraic & dropList rules
+                            if bargs.len() == 2u64 {
+                                let a0 = eg.find(bargs[0])
+                                let a1 = eg.find(bargs[1])
+
+                                // `dropList 0 xs -> xs`
+                                if btag == uplc.BI_DROP_LIST {
+                                    match get_class_const(eg, a0.id) {
+                                        .Some(v0) => {
+                                            if v0.tag() == uplc.VAL_SMALL_INT && v0.as_small_int() == 0i64 {
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1.clone_id() })
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+
+                                // `x + 0 -> x`, `0 + x -> x`
+                                if btag == uplc.BI_ADD_INTEGER {
+                                    match get_class_const(eg, a1.id) {
+                                        .Some(v1) => {
+                                            if v1.tag() == uplc.VAL_SMALL_INT && v1.as_small_int() == 0i64 {
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0.clone_id() })
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                    match get_class_const(eg, a0.id) {
+                                        .Some(v0) => {
+                                            if v0.tag() == uplc.VAL_SMALL_INT && v0.as_small_int() == 0i64 {
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1.clone_id() })
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+
+                                // `x - 0 -> x`
+                                if btag == uplc.BI_SUBTRACT_INTEGER {
+                                    match get_class_const(eg, a1.id) {
+                                        .Some(v1) => {
+                                            if v1.tag() == uplc.VAL_SMALL_INT && v1.as_small_int() == 0i64 {
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0.clone_id() })
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+
+                                // `x * 1 -> x`, `1 * x -> x`
+                                if btag == uplc.BI_MULTIPLY_INTEGER {
+                                    match get_class_const(eg, a1.id) {
+                                        .Some(v1) => {
+                                            if v1.tag() == uplc.VAL_SMALL_INT && v1.as_small_int() == 1i64 {
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a0.clone_id() })
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                    match get_class_const(eg, a0.id) {
+                                        .Some(v0) => {
+                                            if v0.tag() == uplc.VAL_SMALL_INT && v0.as_small_int() == 1i64 {
+                                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: a1.clone_id() })
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+
+                                // Reflexive equality `x == x -> true` when `x` is pure value
+                                if (btag == uplc.BI_EQUALS_INTEGER || btag == uplc.BI_EQUALS_BYTESTRING || btag == uplc.BI_EQUALS_DATA)
+                                    && a0.eq(a1)
+                                    && eg.classes[a0.id.to_u64()].is_value
+                                {
+                                    let tcid = eg.intern_const(arena, uplc.Val.from_bool(true))
+                                    pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: eg.add(.Const(tcid)) })
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+
+                // Rule 4: UPLC 1.2 `Case` simplifications
+                .Case(sc, brs) => {
+                    let sr = eg.find(sc)
+
+                    // 4a. Constant scrutinee (`Bool` or `SmallInt`)
+                    match get_class_const(eg, sr.id) {
+                        .Some(sv) => {
+                            if sv.tag() == uplc.VAL_BOOL && brs.len() == 2u64 {
+                                let pick = if sv.as_bool() { brs[1].clone_id() } else { brs[0].clone_id() }
+                                pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: pick })
+                            } else if sv.tag() == uplc.VAL_SMALL_INT {
+                                let k = sv.as_small_int()
+                                if k >= 0i64 && k.to_u64() < brs.len() {
+                                    pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: brs[k.to_u64()].clone_id() })
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+
+                    // 4b. `case (constr tag [f0..fk]) [b0..bn]` -> `b_tag f0 ... fk` (when all fields are pure values)
+                    let snodes = Vec.with_capacity<ENode>(eg.classes[sr.id.to_u64()].nodes.len())
+                    for j in 0..eg.classes[sr.id.to_u64()].nodes.len() {
+                        snodes.push(eg.classes[sr.id.to_u64()].nodes[j].clone_node())
+                    }
+                    for j in 0..snodes.len() {
+                        match snodes[j] {
+                            .Constr(tag, fs) => {
+                                if tag < brs.len() {
+                                    let all_pure = for k in 0..fs.len() {
+                                        if !eg.classes[eg.find_id(fs[k].id).to_u64()].is_value {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    if all_pure {
+                                        let app = brs[tag].clone_id()
+                                        for k in 0..fs.len() {
+                                            let fk = AppliedId { id: fs[k].id, map: SlotMap.compose(fs[k].map, sr.map) }
+                                            app = eg.add(.Apply(app, fk))
+                                        }
+                                        pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: app })
+                                    }
+                                }
+                            }
+                            // 4c. `not`-branch flip: `Case(Case(c, [true, false]), [b0, b1]) -> Case(c, [b1, b0])`!
+                            .Case(inner_sc, inner_brs) => {
+                                if inner_brs.len() == 2u64 && brs.len() == 2u64 {
+                                    let ib0 = get_class_const(eg, inner_brs[0].id)
+                                    let ib1 = get_class_const(eg, inner_brs[1].id)
+                                    match ib0 {
+                                        .Some(v0) => match ib1 {
+                                            .Some(v1) => {
+                                                if v0.tag() == uplc.VAL_BOOL && v1.tag() == uplc.VAL_BOOL
+                                                    && v0.as_bool() && !v1.as_bool()
+                                                {
+                                                    let mapped_c = AppliedId {
+                                                        id: inner_sc.id,
+                                                        map: SlotMap.compose(inner_sc.map, sr.map),
+                                                    }
+                                                    let flipped = Vec.with_capacity<AppliedId>(2)
+                                                    flipped.push(brs[1].clone_id())
+                                                    flipped.push(brs[0].clone_id())
+                                                    let new_case = eg.add(.Case(mapped_c, flipped))
+                                                    pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: new_case })
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // 4d. Redundant bool identity: `Case(c, [false, true]) -> c`
+                    //     Dead branch collapse: `Case(c, [b, b]) -> b` when `c` is pure value
+                    if brs.len() == 2u64 {
+                        let b0 = eg.find(brs[0])
+                        let b1 = eg.find(brs[1])
+                        if b0.eq(b1) && eg.classes[sr.id.to_u64()].is_value {
+                            pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: b0 })
+                        } else {
+                            match get_class_const(eg, b0.id) {
+                                .Some(v0) => match get_class_const(eg, b1.id) {
+                                    .Some(v1) => {
+                                        if v0.tag() == uplc.VAL_BOOL && v1.tag() == uplc.VAL_BOOL
+                                            && !v0.as_bool() && v1.as_bool()
+                                        {
+                                            pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: sr.clone_id() })
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+
+                _ => {}
+            }
+        }
+    }
+
+    // Apply all discovered unions in batch
+    let applied: u32 = 0u32
+    for i in 0..pending.len() {
+        let lid = pending[i].lhs_id
+        let lhs = AppliedId { id: lid, map: SlotMap.identity(eg.classes[lid.to_u64()].slots) }
+        if eg.union(lhs, pending[i].rhs) {
+            applied += 1u32
+        }
+    }
+    applied
+}
+
+/// Optimize a closed UPLC 1.2 `ProgramAst` using our Slotted E-Graph ([PLDI 2025])
+/// and extract the lowest-cost term against the Plutus V4 `CostModel` under `profile`!
+pub fn optimize_uplc(
+    ast: uplc.ProgramAst,
+    mut arena: uplc.VmArena,
+    profile: OptimizeProfile,
+) -> (uplc.ProgramAst, OptStats) {
+    let terms_before = ast.terms.len().to_u32()
+    let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
+    let eg = SlottedEGraph.new()
+    let root = eg.from_uplc(ast, arena)
+
+    let max_iters: u32 = 8u32
+    let iters: u32 = 0u32
+    let total_rewrites: u32 = 0u32
+    let vm_folds: u32 = 0u32
+
+    while iters < max_iters {
+        iters += 1u32
+        let n_rewrites = saturation_step(mut eg, mut arena, cm, mut vm_folds)
+        total_rewrites += n_rewrites
+        eg.rebuild()
+        if n_rewrites == 0u32 || eg.classes.len() > 4096u64 {
+            break
+        }
+    }
+
+    let (opt_ast, cse_hoisted) = eg.extract_to_uplc(arena, root, cm, profile)
+    let terms_after = opt_ast.terms.len().to_u32()
+    let stats = OptStats {
+        iterations: iters,
+        rewrites_applied: total_rewrites,
+        vm_const_folds: vm_folds,
+        cse_hoisted,
+        eclasses: eg.classes.len().to_u32(),
+        terms_before,
+        terms_after,
+    }
+    (opt_ast, stats)
+}

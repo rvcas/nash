@@ -384,3 +384,72 @@ test "multi-module 3-root imports (stdlib + ~/local + @external)" {
     assert(res.passed)
     assert(res.cpu < 3_000_000i64)
 }
+
+test "Slotted E-Graph alpha-equivalence shares subterms across different binder depths" {
+    let arena = uplc.VmArena.new()
+    let eg = SlottedEGraph.new()
+    let c1 = eg.intern_const(arena, arena.intern_i64(1i64))
+    let one = eg.add(.Const(c1))
+    let add_b = eg.add(.Builtin(uplc.BI_ADD_INTEGER))
+
+    // Subterm A: `addInteger(slot 10, 1)` under outer binder depth 2
+    let sx = eg.add(.Var(10u32))
+    let a1 = eg.add(.Apply(eg.add(.Apply(add_b.clone_id(), sx)), one.clone_id()))
+
+    // Subterm B: `addInteger(slot 99, 1)` under binder depth 1 (different slot / different De Bruijn!)
+    let sy = eg.add(.Var(99u32))
+    let a2 = eg.add(.Apply(eg.add(.Apply(add_b, sy)), one))
+
+    // Slotted E-Graph normalizes BOTH to the EXACT SAME 1-slot e-class!
+    assert(a1.id == a2.id)
+    assert(eg.classes[a1.id.to_u64()].slots.len() == 1u64)
+
+    // And wrapping them in lambdas `(λs10. s10 + 1)` vs `(λs99. s99 + 1)` yields the EXACT SAME closed e-class!
+    let lam1 = eg.add(.Lam(10u32, a1))
+    let lam2 = eg.add(.Lam(99u32, a2))
+    assert(lam1.id == lam2.id)
+    assert(eg.classes[lam1.id.to_u64()].slots.is_empty())
+}
+
+test "Slotted E-Graph rewrites: VM constant folding, not-flip, Data<->Native cancellation, and profiles" {
+    let src = "import (\n  bytes,\n  crypto/hash,\n  data,\n  value,\n)\n\nscript check_opt(x: Int):\n  let roundtrip = data.un_int(data.int(x))\n  let folded_hash = #dead_beef_cafe_babe |> bytes.slice(0, 4) |> hash.blake2b_256\n  assert not (roundtrip == 0)\n  assert bytes.length(folded_hash) == 32\n  let v = value.empty() |> value.insert(#\"\", #\"\", 100) |> value.scale(5)\n  assert roundtrip + 0 >= v[#\"\", #\"\"]\n"
+
+    let unopt = compile_source_scripts(src, CodegenOpts.release_unoptimized())?
+    let opt_bal = compile_source_scripts(src, CodegenOpts.release_balanced())?
+    let opt_size = compile_source_scripts(src, CodegenOpts { release: true, profile: .Size, enable_egraph: true })?
+    let opt_bud = compile_source_scripts(src, CodegenOpts { release: true, profile: .Budget, enable_egraph: true })?
+
+    // Prove VM constant folding + rewrites fired and shrank the AST & Flat bytes dramatically!
+    assert(opt_bal[0].opt_stats.vm_const_folds >= 3u32)
+    assert(opt_bal[0].opt_stats.rewrites_applied >= 5u32)
+    assert(opt_bal[0].flat_bytes.len() < unopt[0].flat_bytes.len())
+    assert(opt_size[0].flat_bytes.len() <= opt_bud[0].flat_bytes.len())
+
+    // Differential equivalence + ExBudget speedup verification on UPLC 1.2 VM!
+    let a_unopt = uplc.VmArena.new()
+    let arg_ok1 = Vec.with_capacity<uplc.Val>(1)
+    arg_ok1.push(uplc.Val.from_data(a_unopt.mk_data_i64(500i64)))
+    let r_unopt = eval_flat_script(unopt[0].flat_bytes, mut a_unopt, arg_ok1)
+
+    let a_opt = uplc.VmArena.new()
+    let arg_ok2 = Vec.with_capacity<uplc.Val>(1)
+    arg_ok2.push(uplc.Val.from_data(a_opt.mk_data_i64(500i64)))
+    let r_opt = eval_flat_script(opt_bal[0].flat_bytes, mut a_opt, arg_ok2)
+
+    assert(r_unopt.passed)
+    assert(r_opt.passed)
+    // Optimized version must consume strictly LESS CPU and strictly LESS Mem!
+    assert(r_opt.cpu < r_unopt.cpu)
+    assert(r_opt.mem < r_unopt.mem)
+
+    // Both must reject x = 0 and x = 499 identically!
+    let a_f1 = uplc.VmArena.new()
+    let af1 = Vec.with_capacity<uplc.Val>(1)
+    af1.push(uplc.Val.from_data(a_f1.mk_data_i64(0i64)))
+    assert(!eval_flat_script(opt_bal[0].flat_bytes, mut a_f1, af1).passed)
+
+    let a_f2 = uplc.VmArena.new()
+    let af2 = Vec.with_capacity<uplc.Val>(1)
+    af2.push(uplc.Val.from_data(a_f2.mk_data_i64(499i64)))
+    assert(!eval_flat_script(opt_bal[0].flat_bytes, mut a_f2, af2).passed)
+}

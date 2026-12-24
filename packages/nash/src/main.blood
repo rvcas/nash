@@ -62,11 +62,14 @@ pub fn main() needs { std.sys.Host } {
     let cmd = argv[0].clone()
     let path = argv[1].clone()
     let release = false
+    let no_opt = false
     let profile_override = ""
     let i: u64 = 2u64
     while i < argv.len() {
         if argv[i] == "--release" {
             release = true
+        } else if argv[i] == "--no-opt" {
+            no_opt = true
         } else if argv[i] == "--optimize" && i + 1u64 < argv.len() {
             profile_override = argv[i + 1u64].clone()
             i += 1u64
@@ -75,7 +78,15 @@ pub fn main() needs { std.sys.Host } {
     }
 
     let is_single_file = path.ends_with(".nash")
-    let opts = if release { CodegenOpts.release_balanced() } else { CodegenOpts.dev() }
+    let opts = if release && no_opt {
+        CodegenOpts.release_unoptimized()
+    } else if release {
+        CodegenOpts.release_balanced()
+    } else {
+        let d = CodegenOpts.dev()
+        if no_opt { d.enable_egraph = false }
+        d
+    }
 
     if is_single_file {
         let src = std.sys.Fs.read_text(path) catch {
@@ -114,8 +125,9 @@ pub fn main() needs { std.sys.Host } {
                 }
             }
             for k in 0..arts.len() {
+                let st = arts[k].opt_stats
                 println(
-                    "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())} bytes (UPLC 1.2 Flat, fused_queries=${std.text.show(arts[k].fused_query_count)})",
+                    "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())}B (UPLC 1.2 Flat, terms=${std.text.show(st.terms_before)}->${std.text.show(st.terms_after)}, rewrites=${std.text.show(st.rewrites_applied)}, vm_folds=${std.text.show(st.vm_const_folds)}, cse=${std.text.show(st.cse_hoisted)}, fused=${std.text.show(arts[k].fused_query_count)})",
                 )
             }
             return
@@ -181,8 +193,9 @@ pub fn main() needs { std.sys.Host } {
             }
         }
         for k in 0..arts.len() {
+            let st = arts[k].opt_stats
             println(
-                "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())} bytes (UPLC 1.2 Flat, fused_queries=${std.text.show(arts[k].fused_query_count)})",
+                "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())}B (UPLC 1.2 Flat, terms=${std.text.show(st.terms_before)}->${std.text.show(st.terms_after)}, rewrites=${std.text.show(st.rewrites_applied)}, vm_folds=${std.text.show(st.vm_const_folds)}, cse=${std.text.show(st.cse_hoisted)}, fused=${std.text.show(arts[k].fused_query_count)})",
             )
         }
         return
