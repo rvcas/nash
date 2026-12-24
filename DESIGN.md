@@ -373,7 +373,7 @@ Whole-program dataflow over monomorphic Core IR classifies every `Data`-originat
 3. **Compile-Time `script_bytes`**: Scripts form a compile-time DAG; dependencies compile first and fold directly into literal constants via `packages/uplc`.
 4. **Storage Layout**:
    - `nash.lock` (committed JSON): pins `@author/pkg` dependency content hashes for clean Git diffs and reproducible builds.
-   - `.nash/store.db` (gitignored local/CI store, optionally backed by Blood's pure-Blood `bsqlite` package): atomic/crash-safe storage for `(core_hash, profile, cost_model_hash)` artifacts, reverse-dependency invalidation, LRU eviction, and historical `nash test` CPU/Mem/size deltas — zero C dependencies and WASM-compatible.
+   - `.nash/store.db` (gitignored local/CI store, built on Blood's pure-Blood `bsqlite` package): atomic, crash-safe storage for `(core_hash, profile, cost_model_hash)` artifacts, reverse-dependency invalidation, LRU eviction, and historical `nash test` CPU/Mem/size deltas — zero C dependencies and WASM-compatible.
 
 ### 8.4 Dev vs Release Traces
 - **Dev / Test**: Every `assert` and `let?` automatically emits `file:line: <expr> failed` (or custom `? "msg"` label) via UPLC `trace` before `(error)`.
