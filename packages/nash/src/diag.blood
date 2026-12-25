@@ -1,0 +1,239 @@
+namespace nash
+
+/// Line-oriented syntax highlighter for Nash (`.nash`) source snippets rendered by `biopsy`.
+@derive(Copy, Eq, Show)
+pub struct NashHighlighter {}
+
+priv fn is_nash_ident_start(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+}
+
+priv fn is_nash_ident_cont(b: u8) -> bool {
+    is_nash_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_nash_keyword(word: str) -> bool {
+    word == "import"
+        || word == "pub"
+        || word == "as"
+        || word == "type"
+        || word == "distinct"
+        || word == "const"
+        || word == "fn"
+        || word == "script"
+        || word == "test"
+        || word == "fuzz"
+        || word == "let"
+        || word == "assert"
+        || word == "match"
+        || word == "if"
+        || word == "else"
+        || word == "and"
+        || word == "or"
+        || word == "not"
+        || word == "in"
+        || word == "true"
+        || word == "false"
+        || word == "some"
+        || word == "only"
+        || word == "all"
+        || word == "none"
+        || word == "sum"
+        || word == "count"
+        || word == "fold"
+        || word == "for"
+        || word == "by"
+        || word == "where"
+        || word == "with"
+        || word == "assume"
+}
+
+impl biopsy.Highlighter for NashHighlighter {
+    fn highlight_line(h: NashHighlighter, language: str, line: str) -> Vec<biopsy.HighlightSpan> {
+        let _ = h
+        let spans = Vec.new<biopsy.HighlightSpan>()
+        if language != "" && language != "nash" {
+            return spans
+        }
+        let bs = std.bytes.of_str(line)
+        let n = bs.len()
+        let kw_style = biopsy.Style.color(.Magenta).with_bold()
+        let ty_style = biopsy.Style.color(.Blue)
+        let str_style = biopsy.Style.color(.Green)
+        let num_style = biopsy.Style.color(.Yellow)
+        let cmt_style = biopsy.Style.color(.BrightBlack).with_italic()
+        let attr_style = biopsy.Style.color(.Cyan)
+
+        let i: u64 = 0u64
+        while i < n {
+            let b = bs[i]
+            // Line comment `-- ...`
+            if b == 45u8 && i + 1u64 < n && bs[i + 1u64] == 45u8 {
+                spans.push(biopsy.HighlightSpan { start: i, end: n, style: cmt_style })
+                break
+            }
+            // String literal `"..."`
+            if b == 34u8 {
+                let start = i
+                i += 1u64
+                while i < n {
+                    if bs[i] == 92u8 && i + 1u64 < n {
+                        i += 2u64
+                    } else if bs[i] == 34u8 {
+                        i += 1u64
+                        break
+                    } else {
+                        i += 1u64
+                    }
+                }
+                spans.push(biopsy.HighlightSpan { start, end: i, style: str_style })
+                continue
+            }
+            // Hex bytes literal `#deadbeef` or UTF-8 bytes literal `#"..."`
+            if b == 35u8 {
+                let start = i
+                i += 1u64
+                if i < n && bs[i] == 34u8 {
+                    i += 1u64
+                    while i < n {
+                        if bs[i] == 92u8 && i + 1u64 < n {
+                            i += 2u64
+                        } else if bs[i] == 34u8 {
+                            i += 1u64
+                            break
+                        } else {
+                            i += 1u64
+                        }
+                    }
+                    spans.push(biopsy.HighlightSpan { start, end: i, style: str_style })
+                } else {
+                    while i < n && ((bs[i] >= 48u8 && bs[i] <= 57u8)
+                        || (bs[i] >= 97u8 && bs[i] <= 102u8)
+                        || (bs[i] >= 65u8 && bs[i] <= 70u8)
+                        || bs[i] == 95u8)
+                    {
+                        i += 1u64
+                    }
+                    spans.push(biopsy.HighlightSpan { start, end: i, style: num_style })
+                }
+                continue
+            }
+            // Attribute `@budget`
+            if b == 64u8 && i + 1u64 < n && is_nash_ident_start(bs[i + 1u64]) {
+                let start = i
+                i += 1u64
+                while i < n && is_nash_ident_cont(bs[i]) {
+                    i += 1u64
+                }
+                spans.push(biopsy.HighlightSpan { start, end: i, style: attr_style })
+                continue
+            }
+            // Numeric literal
+            if b >= 48u8 && b <= 57u8 {
+                let start = i
+                while i < n && ((bs[i] >= 48u8 && bs[i] <= 57u8) || bs[i] == 95u8) {
+                    i += 1u64
+                }
+                spans.push(biopsy.HighlightSpan { start, end: i, style: num_style })
+                continue
+            }
+            // Identifier / keyword / UpperIdent type
+            if is_nash_ident_start(b) {
+                let start = i
+                i += 1u64
+                while i < n && is_nash_ident_cont(bs[i]) {
+                    i += 1u64
+                }
+                let word = line[start..i].clone()
+                if b >= 65u8 && b <= 90u8 {
+                    spans.push(biopsy.HighlightSpan { start, end: i, style: ty_style })
+                } else if is_nash_keyword(word) {
+                    // Include trailing `?` on `fn?` / `let?`
+                    let end_kw = if i < n && bs[i] == 63u8 && (word == "fn" || word == "let") {
+                        i += 1u64
+                        i
+                    } else {
+                        i
+                    }
+                    spans.push(biopsy.HighlightSpan { start, end: end_kw, style: kw_style })
+                }
+                continue
+            }
+            i += 1u64
+        }
+        spans
+    }
+}
+
+/// Ambient `biopsy.Highlight` layer highlighting `.nash` source snippets.
+pub layer NashHighlight: biopsy.Highlight {
+    fn highlight_line(language: str, line: str) -> Vec<biopsy.HighlightSpan> {
+        NashHighlighter {}.highlight_line(language, line)
+    }
+}
+
+priv fn span_to_biopsy(sp: Span) -> biopsy.SourceSpan {
+    biopsy.SourceSpan.new(sp.off.to_u64(), sp.len.to_u64())
+}
+
+priv fn has_real_span(sp: Span) -> bool {
+    sp.len > 0u32 || sp.off > 0u32 || sp.line > 1u32 || sp.col > 1u32
+}
+
+/// Convert a Nash `Diag` into a `biopsy.Report` attached to a `SourceMap`.
+pub fn Diag.to_report(d: Diag, sources: biopsy.SourceMap) -> biopsy.Report {
+    let report = biopsy.Report.new(d.severity, d.msg)
+        .with_source_map(sources)
+
+    match d.code {
+        .Some(c) if c != "" => { report = report.with_code(c) }
+        _ => {}
+    }
+    match d.help {
+        .Some(h) if h != "" => { report = report.with_help(h) }
+        _ => {}
+    }
+
+    if has_real_span(d.span) {
+        let primary_label = match d.label {
+            .Some(l) if l != "" => biopsy.LabeledSpan.primary(span_to_biopsy(d.span), l)
+            _ => biopsy.LabeledSpan.primary(span_to_biopsy(d.span), d.msg)
+        }
+        report.add_label(primary_label.in_source(d.span.file_id))
+    }
+
+    for i in 0..d.notes.len() {
+        let note = d.notes[i]
+        if has_real_span(note.span) {
+            report.add_label(
+                biopsy.LabeledSpan.at(span_to_biopsy(note.span), note.msg).in_source(note.span.file_id),
+            )
+        }
+    }
+    report
+}
+
+impl biopsy.Diagnostic for Diag {
+    fn diagnostic(d: Diag) -> biopsy.Report {
+        d.to_report(biopsy.SourceMap.new())
+    }
+}
+
+/// Build a single-file `biopsy.NamedSource` tagged as Nash source.
+pub fn named_source_for_file(file_path: str, src: str) -> biopsy.NamedSource {
+    biopsy.NamedSource.new(file_path, src).with_language("nash")
+}
+
+/// Build a multi-file `biopsy.SourceMap` matching `check_sources` `file_id` assignment.
+pub fn source_map_for_units(units: [SourceUnit]) -> biopsy.SourceMap {
+    let sm = biopsy.SourceMap.new()
+    for i in 0..units.len() {
+        let display = if units[i].file_path != "" {
+            units[i].file_path.clone()
+        } else {
+            units[i].module_path.clone()
+        }
+        let _ = sm.add(biopsy.NamedSource.new(display, units[i].src).with_language("nash"))
+    }
+    sm
+}

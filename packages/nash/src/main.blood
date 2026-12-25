@@ -3,7 +3,22 @@ namespace nash
 /// Nash programming language compiler & UPLC 1.2 VM toolchain.
 @derive(cli.Command)
 @cli.Command(name: "nash", version: "0.1.0")
-pub enum NashCli {
+pub struct NashCli {
+    /// Suppress non-error status output (keeps diagnostics, failures, and explicit hash output).
+    @cli.Command(short: "q")
+    pub quiet: bool = false,
+    /// Show detailed optimizer and VM step metrics.
+    @cli.Command(short: "v")
+    pub verbose: bool = false,
+    /// Diagnostic and status output format (auto, graphical, rgb, plain, ascii, narratable, json, compact).
+    pub format: biopsy.stdio.Format = .Auto,
+    /// Subcommand to execute.
+    pub cmd: NashCmd,
+}
+
+/// Subcommands supported by the `nash` CLI.
+@derive(cli.Command)
+pub enum NashCmd {
     /// Typecheck and effect-check a .nash file or project directory.
     Check {
         /// Path to a .nash file or project directory containing nash.json.
@@ -63,15 +78,6 @@ pub enum NashCli {
     },
 }
 
-priv fn println(msg: str) needs { std.sys.Stdio } {
-    let line = std.bytes.of_str("${msg}\n")
-    let _ = std.sys.Stdio.write_out(line) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("nash: stdout write error")
-        }
-    }
-}
-
 priv fn make_opts(release: bool, no_opt: bool, profile_opt: Option<OptimizeProfile>, default_profile: OptimizeProfile) -> CodegenOpts {
     let opts = if release && no_opt {
         CodegenOpts.release_unoptimized()
@@ -124,7 +130,7 @@ priv fn collect_nash_files(dir: str, mod_prefix: str, mut units: Vec<SourceUnit>
                 let stem = name[0..stem_len].clone()
                 "${mod_prefix}/${stem}"
             }
-            units.push(SourceUnit { module_path: mod_path, src })
+            units.push(SourceUnit { module_path: mod_path, src, file_path: full })
         }
     }
 }
@@ -148,62 +154,32 @@ priv fn read_single_file(path: str) -> str needs { std.sys.Fs } fails { CompileE
     }
 }
 
-priv fn print_build_artifacts(arts: [CompiledArtifact]) needs { std.sys.Stdio } {
+priv fn emit_build_artifacts(arts: [CompiledArtifact]) needs { Status } {
+    let cached_count: u64 = 0u64
+    let total_bytes: u64 = 0u64
     for k in 0..arts.len() {
-        let st = arts[k].opt_stats
-        let tag = if arts[k].cache_hit { " [cached]" } else { "" }
-        let short_sem = if arts[k].semantic_hash.len() >= 12u64 { arts[k].semantic_hash[0..12].clone() } else { arts[k].semantic_hash.clone() }
-        println(
-            "script ${arts[k].name}: ${std.text.show(arts[k].flat_bytes.len())}B (UPLC 1.2 Flat, sem=${short_sem}, terms=${std.text.show(st.terms_before)}->${std.text.show(st.terms_after)}, rewrites=${std.text.show(st.rewrites_applied)}, vm_folds=${std.text.show(st.vm_const_folds)}, cse=${std.text.show(st.cse_hoisted)}, fused=${std.text.show(arts[k].fused_query_count)})${tag}",
-        )
+        Status.build_artifact(arts[k])
+        if arts[k].cache_hit {
+            cached_count += 1u64
+        }
+        total_bytes += arts[k].flat_bytes.len()
     }
+    Status.build_summary(arts.len(), cached_count, total_bytes)
 }
 
-priv fn print_test_results(results: [TestRunResult]) -> u8 needs { std.sys.Stdio } {
-    let passed: u64 = 0u64
-    for k in 0..results.len() {
-        let r = results[k]
-        if r.passed {
-            passed += 1u64
-            let extra = if r.delta_note != "" { " [${r.delta_note}]" } else { "" }
-            println(
-                "  PASS ${r.name}  (cpu=${std.text.show(r.cpu)}, mem=${std.text.show(r.mem)}, size=${std.text.show(r.flat_bytes)}B)${extra}",
-            )
-        } else {
-            println("  FAIL ${r.name}: ${r.reason}")
-        }
+priv fn emit_test_and_fuzz_results(tests: [TestRunResult], fuzzes: [FuzzRunResult]) -> u8 needs { Status } {
+    let t_passed: u64 = 0u64
+    for k in 0..tests.len() {
+        if tests[k].passed { t_passed += 1u64 }
+        Status.test_result(tests[k])
     }
-    if !results.is_empty() {
-        println("${std.text.show(passed)}/${std.text.show(results.len())} tests passed")
+    let f_passed: u64 = 0u64
+    for k in 0..fuzzes.len() {
+        if fuzzes[k].passed { f_passed += 1u64 }
+        Status.fuzz_result(fuzzes[k])
     }
-    if passed == results.len() { 0u8 } else { 1u8 }
-}
-
-priv fn print_fuzz_results(results: [FuzzRunResult]) -> u8 needs { std.sys.Stdio } {
-    let passed: u64 = 0u64
-    for k in 0..results.len() {
-        let r = results[k]
-        if r.passed {
-            passed += 1u64
-            println(
-                "  FUZZ PASS ${r.name}  (runs=${std.text.show(r.runs_completed)}, discards=${std.text.show(r.discards)}, seed=${std.text.show(r.seed)}, cpu=${std.text.show(r.total_cpu)}, size=${std.text.show(r.flat_bytes)}B)",
-            )
-        } else {
-            println(
-                "  FUZZ FAIL ${r.name}  (after ${std.text.show(r.runs_completed)} runs, seed=${std.text.show(r.seed)}, shrunk=${std.text.show(r.shrink_steps)} steps)",
-            )
-            if r.counterexample != "" {
-                println("    counterexample: ${r.counterexample}")
-            }
-            if r.error_msg != "" {
-                println("    reason: ${r.error_msg}")
-            }
-        }
-    }
-    if !results.is_empty() {
-        println("${std.text.show(passed)}/${std.text.show(results.len())} fuzz properties passed")
-    }
-    if passed == results.len() { 0u8 } else { 1u8 }
+    Status.test_summary(t_passed, tests.len(), f_passed, fuzzes.len())
+    if t_passed == tests.len() && f_passed == fuzzes.len() { 0u8 } else { 1u8 }
 }
 
 priv fn make_fuzz_cfg(fuzz_runs: Option<u32>, seed: Option<u64>) -> FuzzConfig {
@@ -239,60 +215,80 @@ priv fn collect_nash_paths(dir: str, mut paths: Vec<str>) needs { std.sys.Fs } f
     }
 }
 
-priv fn format_one_file(file_path: str, check_only: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { CompileError } {
+priv fn format_one_file(file_path: str, check_only: bool) -> bool needs { std.sys.Fs, Status } fails { CompileError } {
     let src = read_single_file(file_path)?
     let formatted = format_source(src)?
     if formatted == src {
         return false
     }
     if check_only {
-        println("needs formatting: ${file_path}")
+        Status.fmt_file(file_path, true)
         return true
     }
     std.sys.Fs.write(file_path, std.bytes.of_str(formatted)) catch {
         std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to write ${file_path}"))
     }
-    println("formatted: ${file_path}")
+    Status.fmt_file(file_path, false)
     true
 }
 
-priv fn report_err(d: Diag) -> u8 needs { std.sys.Stdio } {
-    if d.span.line > 1u32 || d.span.col > 1u32 {
-        println("error [${std.text.show(d.span.line)}:${std.text.show(d.span.col)}]: ${d.msg}")
-    } else {
-        println("error: ${d.msg}")
+priv fn report_err(d: Diag) -> u8 needs { biopsy.Sink } {
+    biopsy.emit(d)
+    1u8
+}
+
+priv fn report_file_err(d: Diag, file_path: str, src: str) -> u8 needs { biopsy.Sink } {
+    let ns = named_source_for_file(file_path, src)
+    provide { biopsy.Sink.WithSource(move ns) } {
+        biopsy.emit(d)
     }
     1u8
 }
 
-priv fn run_cli(cmd: NashCli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn report_units_err(d: Diag, units: [SourceUnit]) -> u8 needs { biopsy.Sink } {
+    let sm = source_map_for_units(units)
+    provide { biopsy.Sink.WithSources(move sm) } {
+        biopsy.emit(d)
+    }
+    1u8
+}
+
+priv fn run_cmd(cmd: NashCmd) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
     match cmd {
         .Check { path, release, semantic_hash, no_opt, optimize } => {
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let opts = make_opts(release, no_opt, optimize, .Balanced)
                 if semantic_hash {
-                    let arts = compile_source_scripts(src, opts) catch { CompileError.Error(d) => return report_err(d) }
+                    let arts = compile_source_scripts(src, opts) catch {
+                        CompileError.Error(d) => return report_file_err(d, path, src)
+                    }
                     for k in 0..arts.len() {
-                        println("script ${arts[k].name}: semantic=${arts[k].semantic_hash} flat_blake2b224=${arts[k].flat_hash}")
+                        Status.semantic_hash(arts[k].name, arts[k].semantic_hash, arts[k].flat_hash)
                     }
                     return 0u8
                 }
-                let _ = check_source(src) catch { CompileError.Error(d) => return report_err(d) }
-                println("ok: ${path}")
+                let _ = check_source(src) catch {
+                    CompileError.Error(d) => return report_file_err(d, path, src)
+                }
+                Status.check_ok(path, 1u64)
                 return 0u8
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
             let opts = make_opts(release, no_opt, optimize, cfg.optimize)
             if semantic_hash {
-                let arts = compile_sources_scripts(units, opts) catch { CompileError.Error(d) => return report_err(d) }
+                let arts = compile_sources_scripts(units, opts) catch {
+                    CompileError.Error(d) => return report_units_err(d, units)
+                }
                 for k in 0..arts.len() {
-                    println("script ${arts[k].name}: semantic=${arts[k].semantic_hash} flat_blake2b224=${arts[k].flat_hash}")
+                    Status.semantic_hash(arts[k].name, arts[k].semantic_hash, arts[k].flat_hash)
                 }
                 return 0u8
             }
-            let _ = check_sources(units) catch { CompileError.Error(d) => return report_err(d) }
-            println("ok: ${path}")
+            let _ = check_sources(units) catch {
+                CompileError.Error(d) => return report_units_err(d, units)
+            }
+            Status.check_ok(path, units.len())
             0u8
         }
 
@@ -300,19 +296,23 @@ priv fn run_cli(cmd: NashCli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let opts = make_opts(release, no_opt, optimize, .Balanced)
-                let arts = compile_source_scripts(src, opts) catch { CompileError.Error(d) => return report_err(d) }
-                print_build_artifacts(arts)
+                let arts = compile_source_scripts(src, opts) catch {
+                    CompileError.Error(d) => return report_file_err(d, path, src)
+                }
+                emit_build_artifacts(arts)
                 return 0u8
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
             let opts = make_opts(release, no_opt, optimize, cfg.optimize)
             let store = open_project_store(path, no_cache) catch { CompileError.Error(d) => return report_err(d) }
             defer { store.close() }
-            let arts = compile_sources_scripts_cached(units, opts, mut store) catch { CompileError.Error(d) => return report_err(d) }
-            let _ = store.prune_scripts(256i64) catch {
-                CompileError.Error(d) => println("warning: store prune failed: ${d.msg}")
+            let arts = compile_sources_scripts_cached(units, opts, mut store) catch {
+                CompileError.Error(d) => return report_units_err(d, units)
             }
-            print_build_artifacts(arts)
+            let _ = store.prune_scripts(256i64) catch {
+                CompileError.Error(d) => Status.warn("store prune failed: ${d.msg}")
+            }
+            emit_build_artifacts(arts)
             0u8
         }
 
@@ -321,30 +321,36 @@ priv fn run_cli(cmd: NashCli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let opts = make_opts(release, no_opt, optimize, .Balanced)
-                let t_res = run_source_tests(src, opts) catch { CompileError.Error(d) => return report_err(d) }
-                let f_res = run_source_fuzzes(src, opts, fcfg) catch { CompileError.Error(d) => return report_err(d) }
-                let tc = print_test_results(t_res)
-                let fc = print_fuzz_results(f_res)
-                if tc != 0u8 || fc != 0u8 { return 1u8 }
-                return 0u8
+                let t_res = run_source_tests(src, opts) catch {
+                    CompileError.Error(d) => return report_file_err(d, path, src)
+                }
+                let f_res = run_source_fuzzes(src, opts, fcfg) catch {
+                    CompileError.Error(d) => return report_file_err(d, path, src)
+                }
+                return emit_test_and_fuzz_results(t_res, f_res)
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
             let opts = make_opts(release, no_opt, optimize, cfg.optimize)
             let store = open_project_store(path, no_cache) catch { CompileError.Error(d) => return report_err(d) }
             defer { store.close() }
-            let t_res = run_sources_tests_cached(units, opts, mut store) catch { CompileError.Error(d) => return report_err(d) }
-            let f_res = run_sources_fuzzes(units, opts, fcfg) catch { CompileError.Error(d) => return report_err(d) }
-            let tc = print_test_results(t_res)
-            let fc = print_fuzz_results(f_res)
-            if tc != 0u8 || fc != 0u8 { 1u8 } else { 0u8 }
+            let t_res = run_sources_tests_cached(units, opts, mut store) catch {
+                CompileError.Error(d) => return report_units_err(d, units)
+            }
+            let f_res = run_sources_fuzzes(units, opts, fcfg) catch {
+                CompileError.Error(d) => return report_units_err(d, units)
+            }
+            emit_test_and_fuzz_results(t_res, f_res)
         }
 
         .Fmt { path, check } => {
             if path.ends_with(".nash") {
-                let changed = format_one_file(path, check) catch { CompileError.Error(d) => return report_err(d) }
-                if check && changed { return 1u8 }
-                if !changed { println("ok: ${path}") }
-                return 0u8
+                let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
+                let changed = format_one_file(path, check) catch {
+                    CompileError.Error(d) => return report_file_err(d, path, src)
+                }
+                let changed_n: u64 = if changed { 1u64 } else { 0u64 }
+                Status.fmt_summary(1u64, changed_n, check)
+                return if check && changed { 1u8 } else { 0u8 }
             }
             let target_dir = path.clone()
             let cfg_path = std.path.join(path, "nash.json")
@@ -360,15 +366,32 @@ priv fn run_cli(cmd: NashCli) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             collect_nash_paths(target_dir, mut files) catch { CompileError.Error(d) => return report_err(d) }
             let changed_count: u64 = 0u64
             for fi in 0..files.len() {
-                let ch = format_one_file(files[fi], check) catch { CompileError.Error(d) => return report_err(d) }
+                let fsrc = read_single_file(files[fi]) catch { CompileError.Error(d) => return report_err(d) }
+                let ch = format_one_file(files[fi], check) catch {
+                    CompileError.Error(d) => return report_file_err(d, files[fi], fsrc)
+                }
                 if ch { changed_count += 1u64 }
             }
-            if check && changed_count > 0u64 {
-                println("${std.text.show(changed_count)} file(s) need formatting")
-                return 1u8
-            }
-            println("ok: ${std.text.show(files.len())} file(s) formatted (${std.text.show(changed_count)} changed)")
-            0u8
+            Status.fmt_summary(files.len(), changed_count, check)
+            if check && changed_count > 0u64 { 1u8 } else { 0u8 }
+        }
+    }
+}
+
+priv fn run_cli(cli_args: NashCli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let resolved_fmt = cli_args.format.resolve()
+    let status_color = resolved_fmt == .Graphical || resolved_fmt == .Rgb
+    provide {
+        NashHighlight,
+        biopsy.stdio.FormatReporter(resolved_fmt),
+        biopsy.stdio.StderrSink,
+    } {
+        if resolved_fmt == .Json {
+            provide { Status.Json } { run_cmd(cli_args.cmd) }
+        } else if cli_args.quiet {
+            provide { Status.Quiet(status_color) } { run_cmd(cli_args.cmd) }
+        } else {
+            provide { Status.Styled(status_color, cli_args.verbose) } { run_cmd(cli_args.cmd) }
         }
     }
 }

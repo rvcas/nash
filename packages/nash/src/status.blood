@@ -1,0 +1,503 @@
+namespace nash
+
+/// Ambient status & progress reporting service for the Nash CLI.
+///
+/// Swappable via Blood layers (`Status.Styled`, `Status.Quiet`, `Status.Json`) so `--quiet`,
+/// `--verbose`, `--format=json`, and color/plain terminal modes require zero branching inside
+/// command execution logic.
+pub service Status {
+    fn check_ok(target: str, module_count: u64);
+    fn build_artifact(art: CompiledArtifact);
+    fn build_summary(count: u64, cached_count: u64, total_bytes: u64);
+    fn test_result(res: TestRunResult);
+    fn fuzz_result(res: FuzzRunResult);
+    fn test_summary(tests_passed: u64, tests_total: u64, fuzz_passed: u64, fuzz_total: u64);
+    fn fmt_file(path: str, check_only: bool);
+    fn fmt_summary(file_count: u64, changed_count: u64, check_only: bool);
+    fn semantic_hash(name: str, semantic: str, flat_hash: str);
+    fn warn(msg: str);
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable UPLC metric & JSON helpers
+// ---------------------------------------------------------------------------
+
+/// Format a byte count into compact human-readable units (`842 B`, `1.4 KiB`, `2.3 MiB`).
+pub fn format_bytes(b: u64) -> str {
+    if b < 1024u64 {
+        return "${std.text.show(b)} B"
+    }
+    if b < 1_048_576u64 {
+        let whole = b / 1024u64
+        let tenths = ((b % 1024u64) * 10u64) / 1024u64
+        return "${std.text.show(whole)}.${std.text.show(tenths)} KiB"
+    }
+    let whole = b / 1_048_576u64
+    let tenths = ((b % 1_048_576u64) * 10u64) / 1_048_576u64
+    "${std.text.show(whole)}.${std.text.show(tenths)} MiB"
+}
+
+/// Format a Plutus CPU or Memory counter into compact units (`950`, `412.3k`, `1.25M`, `2.10B`).
+pub fn format_metric(n: i64) -> str {
+    if n < 0i64 {
+        return std.text.show(n)
+    }
+    let u = n.to_u64()
+    if u < 1_000u64 {
+        return std.text.show(u)
+    }
+    if u < 1_000_000u64 {
+        let whole = u / 1_000u64
+        let tenths = (u % 1_000u64) / 100u64
+        return "${std.text.show(whole)}.${std.text.show(tenths)}k"
+    }
+    if u < 1_000_000_000u64 {
+        let whole = u / 1_000_000u64
+        let hundredths = (u % 1_000_000u64) / 10_000u64
+        let frac = if hundredths < 10u64 { "0${std.text.show(hundredths)}" } else { std.text.show(hundredths) }
+        return "${std.text.show(whole)}.${frac}M"
+    }
+    let whole = u / 1_000_000_000u64
+    let hundredths = (u % 1_000_000_000u64) / 10_000_000u64
+    let frac = if hundredths < 10u64 { "0${std.text.show(hundredths)}" } else { std.text.show(hundredths) }
+    "${std.text.show(whole)}.${frac}B"
+}
+
+priv fn status_pad_right(s: str, width: u64) -> str {
+    let n = biopsy.utf8_char_count(s, 0u64, std.bytes.of_str(s).len())
+    if n >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    for _ in 0..(width - n) {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn status_write_out(line: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("${line}\n")
+    let _ = std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("nash: stdout write error")
+        }
+    }
+}
+
+priv fn status_hex_nibble(n: u8) -> str {
+    match n {
+        0u8 => "0"
+        1u8 => "1"
+        2u8 => "2"
+        3u8 => "3"
+        4u8 => "4"
+        5u8 => "5"
+        6u8 => "6"
+        7u8 => "7"
+        8u8 => "8"
+        9u8 => "9"
+        10u8 => "a"
+        11u8 => "b"
+        12u8 => "c"
+        13u8 => "d"
+        14u8 => "e"
+        _ => "f"
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let out: str = "\""
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        let esc = if b == 34u8 {
+            "\\\""
+        } else if b == 92u8 {
+            "\\\\"
+        } else if b == 10u8 {
+            "\\n"
+        } else if b == 13u8 {
+            "\\r"
+        } else if b == 9u8 {
+            "\\t"
+        } else if b < 32u8 {
+            let hi = status_hex_nibble((b >> 4u8) & 15u8)
+            let lo = status_hex_nibble(b & 15u8)
+            "\\u00${hi}${lo}"
+        } else {
+            ""
+        }
+        if esc != "" {
+            if i > seg_start {
+                out.push(s[seg_start..i])
+            }
+            out.push(esc)
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        out.push(s[seg_start..n])
+    }
+    out.push("\"")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Styled formatter (shared by Pretty ANSI and Plain no-color modes)
+// ---------------------------------------------------------------------------
+
+priv struct StatusPalette {
+    priv accent: biopsy.Style,
+    priv ok: biopsy.Style,
+    priv fail: biopsy.Style,
+    priv warn: biopsy.Style,
+    priv dim: biopsy.Style,
+    priv bold: biopsy.Style,
+    priv cached: biopsy.Style,
+}
+
+priv fn make_palette(color: bool) -> StatusPalette {
+    if !color {
+        let p = biopsy.Style.plain()
+        return StatusPalette {
+            accent: p,
+            ok: p,
+            fail: p,
+            warn: p,
+            dim: p,
+            bold: p,
+            cached: p,
+        }
+    }
+    StatusPalette {
+        accent: biopsy.Style.color(.Cyan).with_bold(),
+        ok: biopsy.Style.color(.Green).with_bold(),
+        fail: biopsy.Style.color(.Red).with_bold(),
+        warn: biopsy.Style.color(.Yellow).with_bold(),
+        dim: biopsy.Style.color(.BrightBlack),
+        bold: biopsy.Style.plain().with_bold(),
+        cached: biopsy.Style.color(.Cyan),
+    }
+}
+
+priv fn dot_sep(p: StatusPalette) -> str {
+    " ${p.dim.apply("·")} "
+}
+
+pub fn format_check_ok_line(target: str, module_count: u64, color: bool) -> str {
+    let p = make_palette(color)
+    let mods = if module_count == 1u64 { "1 module" } else { "${std.text.show(module_count)} modules" }
+    "  ${p.accent.apply("◆")} ${p.bold.apply("check")}   ${target}${dot_sep(p)}${p.dim.apply(mods)}"
+}
+
+priv fn format_build_artifact_line(art: CompiledArtifact, color: bool, verbose: bool) -> str {
+    let p = make_palette(color)
+    let st = art.opt_stats
+    let glyph = if art.cache_hit { p.cached.apply("◇") } else { p.accent.apply("◆") }
+    let size_s = format_bytes(art.flat_bytes.len())
+    let terms_s = "${std.text.show(st.terms_before)}→${std.text.show(st.terms_after)} terms"
+    let rw_s = "${std.text.show(st.rewrites_applied)} rewrites"
+    let out = "  ${glyph} ${p.bold.apply("build")}   ${status_pad_right(art.name, 16u64)} ${size_s} flat${dot_sep(p)}${p.dim.apply(terms_s)}${dot_sep(p)}${p.dim.apply(rw_s)}"
+    if verbose {
+        let short_sem = if art.semantic_hash.len() >= 12u64 { art.semantic_hash[0..12].clone() } else { art.semantic_hash.clone() }
+        let extra = "sem=${short_sem} · folds=${std.text.show(st.vm_const_folds)} · cse=${std.text.show(st.cse_hoisted)} · fused=${std.text.show(art.fused_query_count)}"
+        out.push(dot_sep(p))
+        out.push(p.dim.apply(extra))
+    }
+    if art.cache_hit {
+        out.push(dot_sep(p))
+        out.push(p.cached.apply("cached"))
+    }
+    out
+}
+
+priv fn format_build_summary_line(count: u64, cached_count: u64, total_bytes: u64, color: bool) -> str {
+    let p = make_palette(color)
+    let noun = if count == 1u64 { "script" } else { "scripts" }
+    let out = "  ${p.accent.apply("◆")} ${std.text.show(count)} ${noun} built${dot_sep(p)}${format_bytes(total_bytes)} flat"
+    if cached_count > 0u64 {
+        out.push(dot_sep(p))
+        out.push(p.cached.apply("${std.text.show(cached_count)} cached"))
+    }
+    out
+}
+
+priv fn format_test_result_line(res: TestRunResult, color: bool, verbose: bool) -> str {
+    let p = make_palette(color)
+    if res.passed {
+        let metrics = "${format_metric(res.cpu)} cpu · ${format_metric(res.mem)} mem · ${format_bytes(res.flat_bytes)}"
+        let out = "  ${p.ok.apply("✓")} ${p.bold.apply("test")}    ${status_pad_right(res.name, 28u64)} ${p.dim.apply(metrics)}"
+        if verbose && res.steps > 0u64 {
+            out.push(dot_sep(p))
+            out.push(p.dim.apply("${format_metric(res.steps.to_i64())} steps"))
+        }
+        if res.delta_note != "" {
+            out.push(dot_sep(p))
+            let badge = if res.cached { p.cached.apply(res.delta_note) } else { p.dim.apply(res.delta_note) }
+            out.push(badge)
+        }
+        return out
+    }
+    "  ${p.fail.apply("✗")} ${p.bold.apply("test")}    ${status_pad_right(res.name, 28u64)} ${p.fail.apply(res.reason)}"
+}
+
+priv fn format_fuzz_result_lines(res: FuzzRunResult, color: bool, verbose: bool) -> Vec<str> {
+    let p = make_palette(color)
+    let lines = Vec.new<str>()
+    if res.passed {
+        let info = "${std.text.show(res.runs_completed)} runs · seed ${std.text.show(res.seed)} · ${format_metric(res.total_cpu)} cpu · ${format_bytes(res.flat_bytes)}"
+        let line = "  ${p.ok.apply("✓")} ${p.bold.apply("fuzz")}    ${status_pad_right(res.name, 28u64)} ${p.dim.apply(info)}"
+        if verbose && res.discards > 0u32 {
+            line.push(dot_sep(p))
+            line.push(p.dim.apply("${std.text.show(res.discards)} discards"))
+        }
+        lines.push(line)
+        return lines
+    }
+    let fail_info = "failed after ${std.text.show(res.runs_completed)} runs · seed ${std.text.show(res.seed)} · ${std.text.show(res.shrink_steps)} shrinks"
+    lines.push("  ${p.fail.apply("✗")} ${p.bold.apply("fuzz")}    ${status_pad_right(res.name, 28u64)} ${p.fail.apply(fail_info)}")
+    if res.counterexample != "" {
+        lines.push("            ${p.dim.apply("counterexample:")} ${res.counterexample}")
+    }
+    if res.error_msg != "" {
+        lines.push("            ${p.dim.apply("reason:")} ${res.error_msg}")
+    }
+    lines
+}
+
+pub fn format_test_summary_line(
+    tests_passed: u64,
+    tests_total: u64,
+    fuzz_passed: u64,
+    fuzz_total: u64,
+    color: bool,
+) -> str {
+    let p = make_palette(color)
+    let all_ok = tests_passed == tests_total && fuzz_passed == fuzz_total
+    let glyph = if all_ok { p.ok.apply("◆") } else { p.fail.apply("◆") }
+    let parts = Vec.new<str>()
+    if tests_total > 0u64 {
+        let t_fail = tests_total - tests_passed
+        if t_fail == 0u64 {
+            parts.push("${std.text.show(tests_passed)} passed")
+        } else {
+            parts.push("${std.text.show(tests_passed)} passed · ${p.fail.apply("${std.text.show(t_fail)} failed")}")
+        }
+    }
+    if fuzz_total > 0u64 {
+        let f_fail = fuzz_total - fuzz_passed
+        if f_fail == 0u64 {
+            parts.push("${std.text.show(fuzz_passed)} fuzz passed")
+        } else {
+            parts.push("${std.text.show(fuzz_passed)} fuzz passed · ${p.fail.apply("${std.text.show(f_fail)} fuzz failed")}")
+        }
+    }
+    let joined: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { joined.push(dot_sep(p)) }
+        joined.push(parts[i])
+    }
+    if joined == "" {
+        joined = p.dim.apply("0 tests found")
+    }
+    "  ${glyph} ${joined}"
+}
+
+priv fn format_rule_line(color: bool) -> str {
+    let p = make_palette(color)
+    "  ${p.dim.apply("────────────────────────────────────────────────────────────────")}"
+}
+
+// ---------------------------------------------------------------------------
+// Service Layers: Status.Styled, Status.Quiet, Status.Json
+// ---------------------------------------------------------------------------
+
+/// Human-friendly Nash status layer with optional ANSI colors and verbose optimizer stats.
+pub layer Status.Styled(color: bool, verbose: bool): Status needs { std.sys.Stdio, biopsy.Sink } {
+    fn check_ok(target: str, module_count: u64) {
+        status_write_out(format_check_ok_line(target, module_count, color))
+    }
+
+    fn build_artifact(art: CompiledArtifact) {
+        status_write_out(format_build_artifact_line(art, color, verbose))
+    }
+
+    fn build_summary(count: u64, cached_count: u64, total_bytes: u64) {
+        if count > 0u64 {
+            status_write_out(format_rule_line(color))
+            status_write_out(format_build_summary_line(count, cached_count, total_bytes, color))
+        }
+    }
+
+    fn test_result(res: TestRunResult) {
+        status_write_out(format_test_result_line(res, color, verbose))
+    }
+
+    fn fuzz_result(res: FuzzRunResult) {
+        let lines = format_fuzz_result_lines(res, color, verbose)
+        for i in 0..lines.len() {
+            status_write_out(lines[i])
+        }
+    }
+
+    fn test_summary(tests_passed: u64, tests_total: u64, fuzz_passed: u64, fuzz_total: u64) {
+        if tests_total > 0u64 || fuzz_total > 0u64 {
+            status_write_out(format_rule_line(color))
+        }
+        status_write_out(format_test_summary_line(tests_passed, tests_total, fuzz_passed, fuzz_total, color))
+    }
+
+    fn fmt_file(path: str, check_only: bool) {
+        let p = make_palette(color)
+        if check_only {
+            status_write_out("  ${p.warn.apply("◇")} ${p.bold.apply("fmt")}     ${path}${dot_sep(p)}${p.warn.apply("needs formatting")}")
+        } else {
+            status_write_out("  ${p.ok.apply("✓")} ${p.bold.apply("fmt")}     ${path}${dot_sep(p)}${p.dim.apply("formatted")}")
+        }
+    }
+
+    fn fmt_summary(file_count: u64, changed_count: u64, check_only: bool) {
+        let p = make_palette(color)
+        let noun = if file_count == 1u64 { "file" } else { "files" }
+        if check_only && changed_count > 0u64 {
+            let cnoun = if changed_count == 1u64 { "file needs" } else { "files need" }
+            status_write_out("  ${p.fail.apply("✗")} ${p.bold.apply("fmt")}     ${std.text.show(changed_count)} ${cnoun} formatting")
+        } else if changed_count == 0u64 {
+            status_write_out("  ${p.accent.apply("◆")} ${p.bold.apply("fmt")}     ${std.text.show(file_count)} ${noun}${dot_sep(p)}${p.dim.apply("all formatted")}")
+        } else {
+            status_write_out("  ${p.accent.apply("◆")} ${p.bold.apply("fmt")}     ${std.text.show(file_count)} ${noun}${dot_sep(p)}${std.text.show(changed_count)} changed")
+        }
+    }
+
+    fn semantic_hash(name: str, semantic: str, flat_hash: str) {
+        let p = make_palette(color)
+        status_write_out("  ${p.accent.apply("◆")} ${p.bold.apply("hash")}    ${status_pad_right(name, 16u64)} ${p.dim.apply("sem=")}${semantic}${dot_sep(p)}${p.dim.apply("flat_blake2b224=")}${flat_hash}")
+    }
+
+    fn warn(msg: str) {
+        biopsy.emit(biopsy.Report.warning(msg))
+    }
+}
+
+/// Quiet status layer (`-q` / `--quiet`): suppresses progress and passing lines, keeping only
+/// failures, `fmt --check` mismatches, warnings, and explicitly requested `--semantic-hash` rows.
+pub layer Status.Quiet(color: bool): Status needs { std.sys.Stdio, biopsy.Sink } {
+    fn check_ok(target: str, module_count: u64) {
+        let _ = target
+        let _ = module_count
+    }
+
+    fn build_artifact(art: CompiledArtifact) {
+        let _ = art
+    }
+
+    fn build_summary(count: u64, cached_count: u64, total_bytes: u64) {
+        let _ = count
+        let _ = cached_count
+        let _ = total_bytes
+    }
+
+    fn test_result(res: TestRunResult) {
+        if !res.passed {
+            status_write_out(format_test_result_line(res, color, false))
+        }
+    }
+
+    fn fuzz_result(res: FuzzRunResult) {
+        if !res.passed {
+            let lines = format_fuzz_result_lines(res, color, false)
+            for i in 0..lines.len() {
+                status_write_out(lines[i])
+            }
+        }
+    }
+
+    fn test_summary(tests_passed: u64, tests_total: u64, fuzz_passed: u64, fuzz_total: u64) {
+        if tests_passed != tests_total || fuzz_passed != fuzz_total {
+            status_write_out(format_test_summary_line(tests_passed, tests_total, fuzz_passed, fuzz_total, color))
+        }
+    }
+
+    fn fmt_file(path: str, check_only: bool) {
+        if check_only {
+            status_write_out(path)
+        }
+    }
+
+    fn fmt_summary(file_count: u64, changed_count: u64, check_only: bool) {
+        let _ = file_count
+        let _ = changed_count
+        let _ = check_only
+    }
+
+    fn semantic_hash(name: str, semantic: str, flat_hash: str) {
+        status_write_out("${name}\t${semantic}\t${flat_hash}")
+    }
+
+    fn warn(msg: str) {
+        biopsy.emit(biopsy.Report.warning(msg))
+    }
+}
+
+/// Machine-readable NDJSON status layer (used automatically when `--format=json` is active).
+pub layer Status.Json: Status needs { std.sys.Stdio, biopsy.Sink } {
+    fn check_ok(target: str, module_count: u64) {
+        status_write_out("{\"event\":\"check\",\"status\":\"ok\",\"target\":${json_escape(target)},\"modules\":${std.text.show(module_count)}}")
+    }
+
+    fn build_artifact(art: CompiledArtifact) {
+        let st = art.opt_stats
+        let cached_s = if art.cache_hit { "true" } else { "false" }
+        status_write_out(
+            "{\"event\":\"build_artifact\",\"name\":${json_escape(art.name)},\"flat_bytes\":${std.text.show(art.flat_bytes.len())},\"semantic_hash\":${json_escape(art.semantic_hash)},\"flat_hash\":${json_escape(art.flat_hash)},\"cache_hit\":${cached_s},\"terms_before\":${std.text.show(st.terms_before)},\"terms_after\":${std.text.show(st.terms_after)},\"rewrites\":${std.text.show(st.rewrites_applied)},\"vm_folds\":${std.text.show(st.vm_const_folds)},\"cse_hoisted\":${std.text.show(st.cse_hoisted)},\"fused_queries\":${std.text.show(art.fused_query_count)}}",
+        )
+    }
+
+    fn build_summary(count: u64, cached_count: u64, total_bytes: u64) {
+        status_write_out("{\"event\":\"build_summary\",\"scripts\":${std.text.show(count)},\"cached\":${std.text.show(cached_count)},\"total_flat_bytes\":${std.text.show(total_bytes)}}")
+    }
+
+    fn test_result(res: TestRunResult) {
+        let pass_s = if res.passed { "true" } else { "false" }
+        let b_s = if res.budget_ok { "true" } else { "false" }
+        let c_s = if res.cached { "true" } else { "false" }
+        status_write_out(
+            "{\"event\":\"test\",\"name\":${json_escape(res.name)},\"passed\":${pass_s},\"budget_ok\":${b_s},\"cached\":${c_s},\"cpu\":${std.text.show(res.cpu)},\"mem\":${std.text.show(res.mem)},\"steps\":${std.text.show(res.steps)},\"flat_bytes\":${std.text.show(res.flat_bytes)},\"delta_note\":${json_escape(res.delta_note)},\"reason\":${json_escape(res.reason)}}",
+        )
+    }
+
+    fn fuzz_result(res: FuzzRunResult) {
+        let pass_s = if res.passed { "true" } else { "false" }
+        status_write_out(
+            "{\"event\":\"fuzz\",\"name\":${json_escape(res.name)},\"passed\":${pass_s},\"runs\":${std.text.show(res.runs_completed)},\"discards\":${std.text.show(res.discards)},\"seed\":${std.text.show(res.seed)},\"shrink_steps\":${std.text.show(res.shrink_steps)},\"cpu\":${std.text.show(res.total_cpu)},\"flat_bytes\":${std.text.show(res.flat_bytes)},\"counterexample\":${json_escape(res.counterexample)},\"error\":${json_escape(res.error_msg)}}",
+        )
+    }
+
+    fn test_summary(tests_passed: u64, tests_total: u64, fuzz_passed: u64, fuzz_total: u64) {
+        status_write_out(
+            "{\"event\":\"test_summary\",\"tests_passed\":${std.text.show(tests_passed)},\"tests_total\":${std.text.show(tests_total)},\"fuzz_passed\":${std.text.show(fuzz_passed)},\"fuzz_total\":${std.text.show(fuzz_total)}}",
+        )
+    }
+
+    fn fmt_file(path: str, check_only: bool) {
+        let chk_s = if check_only { "true" } else { "false" }
+        status_write_out("{\"event\":\"fmt_file\",\"path\":${json_escape(path)},\"check_only\":${chk_s}}")
+    }
+
+    fn fmt_summary(file_count: u64, changed_count: u64, check_only: bool) {
+        let chk_s = if check_only { "true" } else { "false" }
+        status_write_out("{\"event\":\"fmt_summary\",\"files\":${std.text.show(file_count)},\"changed\":${std.text.show(changed_count)},\"check_only\":${chk_s}}")
+    }
+
+    fn semantic_hash(name: str, semantic: str, flat_hash: str) {
+        status_write_out("{\"event\":\"semantic_hash\",\"name\":${json_escape(name)},\"semantic_hash\":${json_escape(semantic)},\"flat_blake2b224\":${json_escape(flat_hash)}}")
+    }
+
+    fn warn(msg: str) {
+        biopsy.emit(biopsy.Report.warning(msg))
+    }
+}

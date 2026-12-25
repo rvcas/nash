@@ -14,15 +14,52 @@ pub fn Span.empty() -> Span {
     Span { file_id: 0u32, off: 0u32, len: 0u32, line: 1u32, col: 1u32 }
 }
 
-/// Compiler diagnostic with source span and human-readable message.
-@derive(Show)
-pub struct Diag {
+/// Secondary labeled span attached to a compiler diagnostic.
+@derive(Eq, Show)
+pub struct DiagNote {
     pub span: Span,
     pub msg: str,
 }
 
+/// Compiler diagnostic with source span, message, and optional rich biopsy metadata.
+@derive(Show)
+pub struct Diag {
+    pub span: Span,
+    pub msg: str,
+    pub code: Option<str> = .None,
+    pub help: Option<str> = .None,
+    pub label: Option<str> = .None,
+    pub notes: Vec<DiagNote> = [],
+    pub severity: biopsy.Severity = .Error,
+}
+
 pub fn Diag.new(span: Span, msg: str) -> Diag {
     Diag { span, msg: msg.clone() }
+}
+
+pub fn Diag.with_code(move d: Diag, code: str) -> Diag {
+    d.code = .Some(code.clone())
+    d
+}
+
+pub fn Diag.with_help(move d: Diag, help: str) -> Diag {
+    d.help = .Some(help.clone())
+    d
+}
+
+pub fn Diag.with_label(move d: Diag, label: str) -> Diag {
+    d.label = .Some(label.clone())
+    d
+}
+
+pub fn Diag.with_note(move d: Diag, span: Span, msg: str) -> Diag {
+    d.notes.push(DiagNote { span, msg: msg.clone() })
+    d
+}
+
+pub fn Diag.with_severity(move d: Diag, severity: biopsy.Severity) -> Diag {
+    d.severity = severity
+    d
 }
 
 /// Compiler error carrying a structured diagnostic.

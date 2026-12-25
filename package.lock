@@ -1,6 +1,26 @@
 Lock {
   deps: [
     LockedDep {
+      name: "biopsy"
+      url: "https://github.com/rvcas/biopsy.git"
+      version: "0.2.1"
+      ref: "refs/tags/v0.2.1"
+      commit: "b88067248bb18dc30376aa44a8604ab82d27b1da"
+      hash: "blake3:94947a6d6591a5f9d82d052363fe9f8f04d0b936153f1bf6751d84efb565aafd"
+      path: "packages/biopsy"
+    }
+    LockedDep {
+      name: "biopsy.stdio"
+      url: "https://github.com/rvcas/biopsy.git"
+      version: "0.2.1"
+      ref: "refs/tags/v0.2.1"
+      commit: "b88067248bb18dc30376aa44a8604ab82d27b1da"
+      hash: "blake3:2139ef91b7faae2189e8dd55231709eafa48fc984b1a41b63a0bb71f77876321"
+      path: "packages/stdio"
+      deps: ["biopsy"]
+      caps: [.Env, .Stdio]
+    }
+    LockedDep {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

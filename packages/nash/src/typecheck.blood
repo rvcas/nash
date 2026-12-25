@@ -1226,7 +1226,12 @@ priv fn Checker.check_module_bodies(mut c: Checker, m: u64) fails { CompileError
 
 priv fn Checker.require_fail_ctx(c: Checker, span: Span, what: str) fails { CompileError } {
     if !c.allow_fail {
-        fail .Error(Diag.new(span, "${what} is only allowed inside `fn?`, `script`, `test`, or a local `holds`/`opt`/`else` recovery"))
+        fail .Error(
+            Diag.new(span, "${what} is only allowed inside `fn?`, `script`, `test`, or a local `holds`/`opt`/`else` recovery")
+                .with_code("nash::effect::failable_in_total")
+                .with_label("failable operation in a total `fn`")
+                .with_help("mark the enclosing function as `fn?` or handle failure locally with `holds`, `opt`, or `else`"),
+        )
     }
 }
 
@@ -1245,7 +1250,13 @@ priv fn Checker.check_pat(mut c: Checker, pat_id: u32, expected_ty: u32, is_refu
                 match c.types.tys[exp_r.to_u64()] {
                     .Data => {
                         if !is_refutable_ok {
-                            fail .Error(Diag.new(span, "decoding `Data` into `${c.types.format_ty(ann_ty)}` can fail; use `let?`"))
+                            let target_ty = c.types.format_ty(ann_ty)
+                            fail .Error(
+                                Diag.new(span, "decoding `Data` into `${target_ty}` can fail; use `let?`")
+                                    .with_code("nash::type::failable_decode")
+                                    .with_label("cannot narrow `Data` with total `let`")
+                                    .with_help("replace `let` with `let?` inside a failable context (`fn?`, `script`, or `test`)"),
+                            )
                         }
                         c.modules[m].pat_tys[pat_id.to_u64()] = ann_ty
                         c.bind(bname, ann_ty)
@@ -1573,7 +1584,11 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 }
                 .None => {}
             }
-            fail .Error(Diag.new(span, "unbound identifier `${vname}`"))
+            fail .Error(
+                Diag.new(span, "unbound identifier `${vname}`")
+                    .with_code("nash::resolve::unbound_identifier")
+                    .with_label("not found in this scope"),
+            )
         }
 
         .Path { segs, span } => {

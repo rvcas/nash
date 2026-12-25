@@ -67,7 +67,11 @@ priv fn Parser.expect(mut p: Parser, kind: u8) -> Token fails { CompileError } {
     let t = p.peek()
     if t.kind != kind {
         let msg = "expected ${token_kind_name(kind)}, found ${token_kind_name(t.kind)}"
-        fail .Error(Diag.new(t.span(p.file_id), msg))
+        fail .Error(
+            Diag.new(t.span(p.file_id), msg)
+                .with_code("nash::parse::expected_token")
+                .with_label("expected ${token_kind_name(kind)} here"),
+        )
     }
     p.advance()
 }

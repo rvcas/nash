@@ -24,10 +24,11 @@ pub struct TestRunResult {
     pub flat_bytes: u64,
 }
 
-/// Source module descriptor `(module_path, source_text)`.
+/// Source module descriptor `(module_path, source_text, optional display file_path)`.
 pub struct SourceUnit {
     pub module_path: str,
     pub src: str,
+    pub file_path: str = "",
 }
 
 /// Parse and typecheck a single Nash source string as root module `~`.

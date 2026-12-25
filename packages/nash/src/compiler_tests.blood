@@ -994,3 +994,132 @@ test \"Conway voting, certifying, rewarding, and proposing scripts\":
     assert(results[0].passed)
 }
 
+priv fn diag_contains(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len()
+    for i in 0..=limit {
+        let matched = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn collect_file_diag_plain(file_path: str, src: str) -> str {
+    let buf = biopsy.Sink.Buffer.new()
+    defer { biopsy.Sink.Buffer.close(move buf) }
+    let ns = named_source_for_file(file_path, src)
+    provide { biopsy.Sink.Collect(buf), biopsy.Sink.WithSource(move ns) } {
+        try {
+            let _ = check_source(src)?
+            ()
+        } catch {
+            CompileError.Error(d) => biopsy.emit(d)
+        }
+    }
+    let items = buf.snapshot()
+    assert(items.len() == 1u64)
+    provide { biopsy.Reporter.Plain } { biopsy.report(items[0]) }
+}
+
+test "biopsy_pretty_diagnostics_for_type_and_effect_errors" {
+    let bad_parse = "fn bad_parse(x: Int) -> Int\n    x\n"
+    let rendered_parse = collect_file_diag_plain("src/parse.nash", bad_parse)
+    assert(diag_contains(rendered_parse, "nash::parse::expected_token"))
+    assert(diag_contains(rendered_parse, "╭─[src/parse.nash:1:"))
+    assert(diag_contains(rendered_parse, "expected ':' here"))
+
+    let bad_ty = "fn bad(x: Int) -> Int:\n    let y: Int = \"oops\"\n    x + y\n"
+    let rendered_ty = collect_file_diag_plain("src/vault.nash", bad_ty)
+    assert(diag_contains(rendered_ty, "nash::type::mismatch"))
+    assert(diag_contains(rendered_ty, "╭─[src/vault.nash:2:"))
+    assert(diag_contains(rendered_ty, "let y: Int = \"oops\""))
+    assert(diag_contains(rendered_ty, "expected `Int`, found `String`"))
+
+    let bad_eff = "fn pure_fn(x: Int) -> Int:\n    assert x > 0\n    x\n"
+    let rendered_eff = collect_file_diag_plain("src/pure.nash", bad_eff)
+    assert(diag_contains(rendered_eff, "nash::effect::failable_in_total"))
+    assert(diag_contains(rendered_eff, "╭─[src/pure.nash:2:"))
+    assert(diag_contains(rendered_eff, "help: mark the enclosing function as `fn?`"))
+}
+
+test "biopsy_pretty_diagnostics_multi_module_with_highlighter" {
+    let units = Vec.new<SourceUnit>()
+    units.push(SourceUnit {
+        module_path: "~",
+        src: "pub fn ok(x: Int) -> Int:\n    x\n",
+        file_path: "src/mod.nash",
+    })
+    units.push(SourceUnit {
+        module_path: "~/sub",
+        src: "pub fn broken() -> Int:\n    unknown_sym\n",
+        file_path: "src/sub.nash",
+    })
+    let buf = biopsy.Sink.Buffer.new()
+    defer { biopsy.Sink.Buffer.close(move buf) }
+    let sm = source_map_for_units(units)
+    provide { biopsy.Sink.Collect(buf), biopsy.Sink.WithSources(move sm) } {
+        try {
+            let _ = check_sources(units)?
+            ()
+        } catch {
+            CompileError.Error(d) => biopsy.emit(d)
+        }
+    }
+    let items = buf.snapshot()
+    assert(items.len() == 1u64)
+    let colored = provide { NashHighlight, biopsy.Reporter.Graphical } { biopsy.report(items[0]) }
+    assert(diag_contains(colored, "nash::resolve::unbound_identifier"))
+    assert(diag_contains(colored, "src/sub.nash:2:5"))
+    assert(diag_contains(colored, "not found in this scope"))
+    // ANSI escapes present from biopsy + NashHighlight layer
+    assert(diag_contains(colored, "\x1b["))
+
+    let json = provide { biopsy.Reporter.Json } { biopsy.report(items[0]) }
+    assert(diag_contains(json, "\"code\":\"nash::resolve::unbound_identifier\""))
+    assert(diag_contains(json, "\"filename\":\"src/sub.nash\""))
+}
+
+test "cli_global_flags_before_and_after_subcommand" {
+    let before = cli.parse<NashCli>(["-q", "--format", "json", "check", "vault.nash"])?
+    assert(before.quiet)
+    assert(!before.verbose)
+    assert(before.format == .Json)
+    assert(before.cmd is .Check { path, .. } && path == "vault.nash")
+
+    let after = cli.parse<NashCli>(["build", "examples/escrow", "-v", "--format=plain", "--release"])?
+    assert(!after.quiet)
+    assert(after.verbose)
+    assert(after.format == .Plain)
+    assert(after.cmd is .Build { path, release, .. } && path == "examples/escrow" && release)
+}
+
+test "status_metrics_and_styled_lines" {
+    assert(format_bytes(842u64) == "842 B")
+    assert(format_bytes(1536u64) == "1.5 KiB")
+    assert(format_bytes(2_097_152u64) == "2.0 MiB")
+
+    assert(format_metric(950i64) == "950")
+    assert(format_metric(412_300i64) == "412.3k")
+    assert(format_metric(14_250_000i64) == "14.25M")
+    assert(format_metric(2_100_000_000i64) == "2.10B")
+
+    let chk = format_check_ok_line("src/vault.nash", 3u64, false)
+    assert(diag_contains(chk, "◆ check"))
+    assert(diag_contains(chk, "src/vault.nash"))
+    assert(diag_contains(chk, "3 modules"))
+
+    let sum = format_test_summary_line(4u64, 5u64, 2u64, 2u64, false)
+    assert(diag_contains(sum, "4 passed"))
+    assert(diag_contains(sum, "1 failed"))
+    assert(diag_contains(sum, "2 fuzz passed"))
+}
+
