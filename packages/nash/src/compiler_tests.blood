@@ -902,3 +902,95 @@ test \"cardano ScriptContext end-to-end\":
     assert(results.len() == 1u64)
     assert(results[0].passed)
 }
+
+test "typed Map<K, V> and Conway cardano/certificate + cardano/governance ScriptContext" {
+    let src = "
+import (
+    cardano/address.{Credential, PubKeyHash, ScriptHash},
+    cardano/certificate.{Certificate, DRep, DRepCredential, Delegatee},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/governance.{GovernanceAction, GovernanceActionId, ProposalProcedure, Vote, Voter},
+    cardano/mock,
+    cardano/transaction.{TxId},
+    data,
+    map,
+)
+
+script gov_guard(admin: PubKeyHash, expected_action: GovernanceActionId, ctx: ScriptContext):
+    let tx = ctx.tx
+    match ctx.info:
+        ScriptInfo::Voting(voter) ->
+            let? voter_votes = map.get(voter, tx.votes)
+            let? vote = map.get(expected_action, voter_votes)
+            match vote:
+                Vote::Yes ->
+                    assert admin in tx.signatories
+                Vote::Abstain ->
+                    assert admin in tx.signatories
+                Vote::No -> fail()
+        ScriptInfo::Certifying(_, cert) ->
+            match cert:
+                Certificate::DelegStaking(_, Delegatee::Vote(DRep::Registered(_))) ->
+                    assert admin in tx.signatories
+                _ -> fail()
+        ScriptInfo::Rewarding(cred) ->
+            let? amt = map.get(cred, tx.withdrawals)
+            assert amt > 0
+            assert admin in tx.signatories
+        ScriptInfo::Proposing(_, proposal) ->
+            match proposal.governance_action:
+                GovernanceAction::TreasuryWithdrawals(wdrls, _) ->
+                    assert not map.is_empty(wdrls)
+                    assert admin in tx.signatories
+                _ -> fail()
+        _ -> fail()
+
+@budget(cpu: 300_000_000, mem: 1_000_000)
+test \"Conway voting, certifying, rewarding, and proposing scripts\":
+    let admin = PubKeyHash(#aa01)
+    let other = PubKeyHash(#bb02)
+    let drep_cred = DRepCredential(Credential::Script(ScriptHash(#cc03)))
+    let voter = Voter::DRep(drep_cred)
+    let action_id = GovernanceActionId { tx_id: TxId(#deadbeef), action_index: 0 }
+
+    -- 1. Voting with nested Map<Voter, Map<GovernanceActionId, Vote>>
+    let inner_yes = map.insert(action_id, Vote::Yes, map.empty())
+    let inner_no = map.insert(action_id, Vote::No, map.empty())
+    let votes_yes = map.insert(voter, inner_yes, map.empty())
+    let votes_no = map.insert(voter, inner_no, map.empty())
+    let vote_tx = mock.tx() { votes: votes_yes, signatories: [admin] }
+    assert holds(gov_guard(admin, action_id, mock.vote_ctx(vote_tx, voter, data.int(0))))
+    let no_tx = vote_tx { votes: votes_no }
+    assert not holds(gov_guard(admin, action_id, mock.vote_ctx(no_tx, voter, data.int(0))))
+    let missing_tx = vote_tx { votes: map.empty() }
+    assert not holds(gov_guard(admin, action_id, mock.vote_ctx(missing_tx, voter, data.int(0))))
+
+    -- 2. Certifying with typed Certificate & Delegatee & DRep
+    let cred = Credential::PubKey(admin)
+    let deleg_cert = Certificate::DelegStaking(cred, Delegatee::Vote(DRep::Registered(drep_cred)))
+    let cert_tx = mock.tx() { certificates: [deleg_cert], signatories: [admin] }
+    assert holds(gov_guard(admin, action_id, mock.cert_ctx(cert_tx, 0, deleg_cert, data.int(0))))
+    let bad_cert = Certificate::UpdateDRep(drep_cred)
+    assert not holds(gov_guard(admin, action_id, mock.cert_ctx(cert_tx, 0, bad_cert, data.int(0))))
+
+    -- 3. Rewarding with typed Map<Credential, Int>
+    let wdrls = map.insert(cred, 5_000_000, map.empty())
+    let rew_tx = mock.tx() { withdrawals: wdrls, signatories: [admin] }
+    assert holds(gov_guard(admin, action_id, mock.reward_ctx(rew_tx, cred, data.int(0))))
+    let bad_sig_rew = rew_tx { signatories: [other] }
+    assert not holds(gov_guard(admin, action_id, mock.reward_ctx(bad_sig_rew, cred, data.int(0))))
+
+    -- 4. Proposing with typed ProposalProcedure & GovernanceAction::TreasuryWithdrawals
+    let prop = ProposalProcedure {
+        deposit: 100_000_000_000,
+        return_addr: cred,
+        governance_action: GovernanceAction::TreasuryWithdrawals(wdrls, Option::None),
+    }
+    let prop_tx = mock.tx() { proposal_procedures: [prop], signatories: [admin] }
+    assert holds(gov_guard(admin, action_id, mock.propose_ctx(prop_tx, 0, prop, data.int(0))))
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+

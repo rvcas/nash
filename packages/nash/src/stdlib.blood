@@ -43,10 +43,20 @@ pub const SP_VALUE_SUB: u16 = 24u16
 pub const SP_DEBUG_TRACE: u16 = 25u16
 pub const SP_DEBUG_TRACE_ALWAYS: u16 = 26u16
 pub const SP_DATA_TO_DATA: u16 = 27u16
+pub const SP_MAP_EMPTY: u16 = 28u16
+pub const SP_MAP_IS_EMPTY: u16 = 29u16
+pub const SP_MAP_INSERT: u16 = 30u16
+pub const SP_MAP_GET: u16 = 31u16
+pub const SP_MAP_HAS: u16 = 32u16
+pub const SP_MAP_LENGTH: u16 = 33u16
+pub const SP_MAP_KEYS: u16 = 34u16
+pub const SP_MAP_VALUES: u16 = 35u16
+pub const SP_MAP_TO_DATA: u16 = 36u16
+pub const SP_MAP_FROM_DATA: u16 = 37u16
 
 /// Simple descriptor for a bundled stdlib function signature.
 /// Type codes: 'I'=Int, 'B'=Bytes, 'b'=Bool, 'S'=String, 'D'=Data, 'U'=Unit, 'V'=Value,
-/// '1'=BlsG1, '2'=BlsG2, 'M'=BlsMlResult, 'L'=List<A>, 'A'=Array<A>, 'P'=Pair<A,B>,
+/// '1'=BlsG1, '2'=BlsG2, 'M'=BlsMlResult, 'L'=List<A>, 'A'=Array<A>, 'P'=Pair<A,B>, 'm'=Map<A,B>,
 /// 'a'=TyVar A, 'c'=TyVar B, 'i'=List<Int>, 'x'=List<Pair<Data,Data>>, 'd'=List<Data>,
 /// 'k'=List<Bytes>, 'f'=fn(A)->B, 'p'=fn(A)->Bool, 'g'=fn(B,A)->B, 'q'=List<B>, 'u'=Pair<Int,List<Data>>,
 /// 'G'=List<BlsG1>, 'H'=List<BlsG2>.
@@ -68,6 +78,7 @@ pub fn is_bundled_module(path: str) -> bool {
         || path == "list"
         || path == "array"
         || path == "pair"
+        || path == "map"
         || path == "value"
         || path == "data"
         || path == "crypto"
@@ -81,10 +92,12 @@ pub fn is_bundled_module(path: str) -> bool {
         || path == "cardano"
         || path == "cardano/address"
         || path == "cardano/assets"
-        || path == "cardano/interval"
-        || path == "cardano/transaction"
+        || path == "cardano/certificate"
         || path == "cardano/context"
+        || path == "cardano/governance"
+        || path == "cardano/interval"
         || path == "cardano/mock"
+        || path == "cardano/transaction"
 }
 
 priv fn sf(module: str, name: str, failable: bool, param_codes: str, ret_code: str, lower: StdLower) -> StdFnSpec {
@@ -167,6 +180,18 @@ pub fn bundled_stdlib_specs() -> Vec<StdFnSpec> {
     v.push(sf("pair", "fst", false, "P", "a", .Special(SP_PAIR_FST)))
     v.push(sf("pair", "snd", false, "P", "c", .Special(SP_PAIR_SND)))
     v.push(sf("pair", "swap", false, "P", "P", .Special(SP_PAIR_SWAP)))
+
+    // --- map (typed Plutus CBOR Data.Map associations, data-last) ---
+    v.push(sf("map", "empty", false, "", "m", .Special(SP_MAP_EMPTY)))
+    v.push(sf("map", "is_empty", false, "m", "b", .Special(SP_MAP_IS_EMPTY)))
+    v.push(sf("map", "insert", false, "acm", "m", .Special(SP_MAP_INSERT)))
+    v.push(sf("map", "get", true, "am", "c", .Special(SP_MAP_GET)))
+    v.push(sf("map", "has", false, "am", "b", .Special(SP_MAP_HAS)))
+    v.push(sf("map", "length", false, "m", "I", .Special(SP_MAP_LENGTH)))
+    v.push(sf("map", "keys", false, "m", "L", .Special(SP_MAP_KEYS)))
+    v.push(sf("map", "values", false, "m", "q", .Special(SP_MAP_VALUES)))
+    v.push(sf("map", "to_data", false, "m", "D", .Special(SP_MAP_TO_DATA)))
+    v.push(sf("map", "from_data", true, "D", "m", .Special(SP_MAP_FROM_DATA)))
 
     // --- value (UPLC 1.2 Batches 6 + 7 native Value builtins) ---
     v.push(sf("value", "empty", false, "", "V", .Special(SP_VALUE_EMPTY)))
@@ -358,9 +383,101 @@ pub fn between(lo: Int, hi: Int) -> Interval:
     }
 ")
     }
+    if path == "cardano/certificate" {
+        return .Some("import cardano/address.{Credential, PubKeyHash}
+
+pub type ColdCommitteeCredential = distinct Credential
+pub type HotCommitteeCredential = distinct Credential
+pub type DRepCredential = distinct Credential
+
+pub type DRep:
+    Registered(cred: DRepCredential)
+    AlwaysAbstain
+    AlwaysNoConfidence
+
+pub type Delegatee:
+    Stake(pool_id: PubKeyHash)
+    Vote(drep: DRep)
+    StakeVote(pool_id: PubKeyHash, drep: DRep)
+
+pub type Certificate:
+    RegStaking(cred: Credential, deposit: Option<Int>)
+    UnRegStaking(cred: Credential, refund: Option<Int>)
+    DelegStaking(cred: Credential, delegatee: Delegatee)
+    RegDeleg(cred: Credential, delegatee: Delegatee, deposit: Int)
+    RegDRep(cred: DRepCredential, deposit: Int)
+    UpdateDRep(cred: DRepCredential)
+    UnRegDRep(cred: DRepCredential, refund: Int)
+    PoolRegister(pool_id: PubKeyHash, pool_vrf: PubKeyHash)
+    PoolRetire(pool_id: PubKeyHash, epoch: Int)
+    AuthHotCommittee(cold: ColdCommitteeCredential, hot: HotCommitteeCredential)
+    ResignColdCommittee(cold: ColdCommitteeCredential)
+")
+    }
+    if path == "cardano/governance" {
+        return .Some("import (
+    cardano/address.{Credential, PubKeyHash, ScriptHash},
+    cardano/certificate.{ColdCommitteeCredential, DRepCredential, HotCommitteeCredential},
+    cardano/transaction.{TxId},
+)
+
+pub type Voter:
+    Committee(cred: HotCommitteeCredential)
+    DRep(cred: DRepCredential)
+    StakePool(pool_id: PubKeyHash)
+
+pub type Vote:
+    No
+    Yes
+    Abstain
+
+pub type GovernanceActionId:
+    tx_id: TxId
+    action_index: Int
+
+pub type Rational:
+    numerator: Int
+    denominator: Int
+
+pub type Committee:
+    members: Map<ColdCommitteeCredential, Int>
+    quorum: Rational
+
+pub type Constitution:
+    guard_script: Option<ScriptHash>
+
+pub type ProtocolVersion:
+    major: Int
+    minor: Int
+
+pub type ChangedParameters = distinct Data
+
+pub type GovernanceAction:
+    ParameterChange(prev_id: Option<GovernanceActionId>, params: ChangedParameters, guard_script: Option<ScriptHash>)
+    HardForkInitiation(prev_id: Option<GovernanceActionId>, version: ProtocolVersion)
+    TreasuryWithdrawals(withdrawals: Map<Credential, Int>, guard_script: Option<ScriptHash>)
+    NoConfidence(prev_id: Option<GovernanceActionId>)
+    UpdateCommittee(
+        prev_id: Option<GovernanceActionId>,
+        removed: List<ColdCommitteeCredential>,
+        added: Map<ColdCommitteeCredential, Int>,
+        quorum: Rational,
+    )
+    NewConstitution(prev_id: Option<GovernanceActionId>, constitution: Constitution)
+    InfoAction
+
+pub type ProposalProcedure:
+    deposit: Int
+    return_addr: Credential
+    governance_action: GovernanceAction
+")
+    }
     if path == "cardano/transaction" {
         return .Some("import (
-    cardano/address.{Address, PubKeyHash, ScriptHash},
+    cardano/address.{Address, Credential, PubKeyHash, ScriptHash},
+    cardano/assets.{PolicyId},
+    cardano/certificate.{Certificate},
+    cardano/governance.{GovernanceActionId, ProposalProcedure, Vote, Voter},
     cardano/interval.{Interval},
 )
 
@@ -386,6 +503,14 @@ pub type Input:
     out_ref: OutRef
     output: Output
 
+pub type ScriptPurpose:
+    Minting(policy_id: PolicyId)
+    Spending(out_ref: OutRef)
+    Rewarding(cred: Credential)
+    Certifying(index: Int, cert: Certificate)
+    Voting(voter: Voter)
+    Proposing(index: Int, proposal: ProposalProcedure)
+
 @trusted
 pub type Tx:
     inputs: List<Input>
@@ -393,15 +518,15 @@ pub type Tx:
     outputs: List<Output>
     fee: Int
     mint: Value
-    certificates: List<Data>
-    withdrawals: Data
+    certificates: List<Certificate>
+    withdrawals: Map<Credential, Int>
     valid_range: Interval
     signatories: List<PubKeyHash>
-    redeemers: Data
-    datums: Data
+    redeemers: Map<ScriptPurpose, Data>
+    datums: Map<DatumHash, Data>
     id: TxId
-    votes: Data
-    proposal_procedures: List<Data>
+    votes: Map<Voter, Map<GovernanceActionId, Vote>>
+    proposal_procedures: List<ProposalProcedure>
     current_treasury_amount: Option<Int>
     treasury_donation: Option<Int>
 ")
@@ -410,6 +535,8 @@ pub type Tx:
         return .Some("import (
     cardano/address.{Credential},
     cardano/assets.{PolicyId},
+    cardano/certificate.{Certificate},
+    cardano/governance.{ProposalProcedure, Voter},
     cardano/transaction.{OutRef, Tx},
 )
 
@@ -417,9 +544,9 @@ pub type ScriptInfo:
     Minting(policy_id: PolicyId)
     Spending(out_ref: OutRef, datum: Option<Data>)
     Rewarding(cred: Credential)
-    Certifying(index: Int, cert: Data)
-    Voting(voter: Data)
-    Proposing(index: Int, proposal: Data)
+    Certifying(index: Int, cert: Certificate)
+    Voting(voter: Voter)
+    Proposing(index: Int, proposal: ProposalProcedure)
 
 @trusted
 pub type ScriptContext:
@@ -430,12 +557,14 @@ pub type ScriptContext:
     }
     if path == "cardano/mock" {
         return .Some("import (
-    cardano/address.{Address},
+    cardano/address.{Address, Credential},
     cardano/assets.{PolicyId},
+    cardano/certificate.{Certificate},
     cardano/context.{ScriptContext, ScriptInfo},
+    cardano/governance.{ProposalProcedure, Voter},
     cardano/interval,
     cardano/transaction.{OutRef, Output, OutputDatum, Tx, TxId},
-    data,
+    map,
     value,
 )
 
@@ -459,7 +588,6 @@ pub fn inline_output(address: Address, val: Value, datum: Data) -> Output:
     }
 
 pub fn tx() -> Tx:
-    let empty_map = data.map([])
     Tx {
         inputs: [],
         reference_inputs: [],
@@ -467,13 +595,13 @@ pub fn tx() -> Tx:
         fee: 200_000,
         mint: value.empty(),
         certificates: [],
-        withdrawals: empty_map,
+        withdrawals: map.empty(),
         valid_range: interval.always(),
         signatories: [],
-        redeemers: empty_map,
-        datums: empty_map,
+        redeemers: map.empty(),
+        datums: map.empty(),
         id: TxId(#00),
-        votes: empty_map,
+        votes: map.empty(),
         proposal_procedures: [],
         current_treasury_amount: Option::None,
         treasury_donation: Option::None,
@@ -492,6 +620,34 @@ pub fn mint_ctx(tx: Tx, policy_id: PolicyId, redeemer: Data) -> ScriptContext:
         redeemer: redeemer,
         info: ScriptInfo::Minting(policy_id),
     }
+
+pub fn reward_ctx(tx: Tx, cred: Credential, redeemer: Data) -> ScriptContext:
+    ScriptContext {
+        tx: tx,
+        redeemer: redeemer,
+        info: ScriptInfo::Rewarding(cred),
+    }
+
+pub fn cert_ctx(tx: Tx, index: Int, cert: Certificate, redeemer: Data) -> ScriptContext:
+    ScriptContext {
+        tx: tx,
+        redeemer: redeemer,
+        info: ScriptInfo::Certifying(index, cert),
+    }
+
+pub fn vote_ctx(tx: Tx, voter: Voter, redeemer: Data) -> ScriptContext:
+    ScriptContext {
+        tx: tx,
+        redeemer: redeemer,
+        info: ScriptInfo::Voting(voter),
+    }
+
+pub fn propose_ctx(tx: Tx, index: Int, proposal: ProposalProcedure, redeemer: Data) -> ScriptContext:
+    ScriptContext {
+        tx: tx,
+        redeemer: redeemer,
+        info: ScriptInfo::Proposing(index, proposal),
+    }
 ")
     }
     if path == "cardano" {
@@ -500,12 +656,34 @@ pub fn mint_ctx(tx: Tx, policy_id: PolicyId, redeemer: Data) -> ScriptContext:
     cardano/address.{Address, Credential, PubKeyHash, ScriptHash, StakingCredential},
     cardano/assets,
     cardano/assets.{AssetName, PolicyId},
+    cardano/certificate,
+    cardano/certificate.{
+        Certificate,
+        ColdCommitteeCredential,
+        DRep,
+        DRepCredential,
+        Delegatee,
+        HotCommitteeCredential,
+    },
     cardano/context,
     cardano/context.{ScriptContext, ScriptInfo},
+    cardano/governance,
+    cardano/governance.{
+        ChangedParameters,
+        Committee,
+        Constitution,
+        GovernanceAction,
+        GovernanceActionId,
+        ProposalProcedure,
+        ProtocolVersion,
+        Rational,
+        Vote,
+        Voter,
+    },
     cardano/interval,
     cardano/interval.{Bound, Interval, IntervalBound, PosixTime},
     cardano/transaction,
-    cardano/transaction.{DatumHash, Input, OutRef, Output, OutputDatum, Tx, TxId},
+    cardano/transaction.{DatumHash, Input, OutRef, Output, OutputDatum, ScriptPurpose, Tx, TxId},
 )
 ")
     }

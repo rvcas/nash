@@ -15,6 +15,7 @@ pub enum Ty {
     List(u32),
     Array(u32),
     Pair(u32, u32),
+    Map(u32, u32),
     Option(u32),
     /// User-defined record, enum, or `distinct` newtype (indexed into `TypeEnv.defs`).
     Named(u32, Vec<u32>),
@@ -178,6 +179,10 @@ pub fn TypeArena.mk_pair(mut a: TypeArena, fst: u32, snd: u32) -> u32 {
     a.alloc(.Pair(fst, snd))
 }
 
+pub fn TypeArena.mk_map(mut a: TypeArena, key: u32, val: u32) -> u32 {
+    a.alloc(.Map(key, val))
+}
+
 pub fn TypeArena.mk_option(mut a: TypeArena, inner: u32) -> u32 {
     a.alloc(.Option(inner))
 }
@@ -238,6 +243,7 @@ pub fn TypeArena.format_ty(a: TypeArena, tid: u32) -> str {
         .List(e) => "List<${a.format_ty(e)}>"
         .Array(e) => "Array<${a.format_ty(e)}>"
         .Pair(x, y) => "Pair<${a.format_ty(x)}, ${a.format_ty(y)}>"
+        .Map(k, v) => "Map<${a.format_ty(k)}, ${a.format_ty(v)}>"
         .Option(e) => "Option<${a.format_ty(e)}>"
         .Named(did, _) => a.defs[did.to_u64()].name.clone()
         .Fn { params: _, ret, failable } => {
@@ -314,6 +320,14 @@ pub fn TypeArena.unify(mut a: TypeArena, t1: u32, t2: u32, span: Span) fails { C
             }
             _ => {}
         }
+        .Map(k1, v1) => match a.tys[r2.to_u64()] {
+            .Map(k2, v2) => {
+                a.unify(k1, k2, span)?
+                a.unify(v1, v2, span)?
+                return
+            }
+            _ => {}
+        }
         .Named(d1, args1) => match a.tys[r2.to_u64()] {
             .Named(d2, args2) => {
                 if d1 == d2 && args1.len() == args2.len() {
@@ -382,6 +396,11 @@ pub fn TypeArena.instantiate_ty(mut a: TypeArena, tid: u32, subst: Map<u32, u32>
             let ix = a.instantiate_ty(x, subst)
             let iy = a.instantiate_ty(y, subst)
             a.mk_pair(ix, iy)
+        }
+        .Map(k, v) => {
+            let ik = a.instantiate_ty(k, subst)
+            let iv = a.instantiate_ty(v, subst)
+            a.mk_map(ik, iv)
         }
         .Named(did, args) => {
             let n = args.len()

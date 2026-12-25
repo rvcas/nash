@@ -110,6 +110,7 @@ priv fn Checker.decode_std_ty(mut c: Checker, code: u8, tv_a: u32, tv_b: u32) ->
         113 => c.types.mk_list(tv_b)              // 'q' = List<B>
         65 => c.types.mk_array(tv_a)              // 'A' = Array<A>
         80 => c.types.mk_pair(tv_a, tv_b)         // 'P' = Pair<A, B>
+        109 => c.types.mk_map(tv_a, tv_b)         // 'm' = Map<A, B>
         105 => c.types.mk_list(TY_NASH_INT)       // 'i' = List<Int>
         107 => c.types.mk_list(TY_NASH_BYTES)     // 'k' = List<Bytes>
         100 => c.types.mk_list(TY_NASH_DATA)      // 'd' = List<Data>
@@ -363,6 +364,11 @@ priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_m
             let a = if r_args.len() >= 1u64 { r_args[0] } else { c.types.fresh_var() }
             let b = if r_args.len() >= 2u64 { r_args[1] } else { c.types.fresh_var() }
             return c.types.mk_pair(a, b)
+        }
+        if name == "Map" {
+            let k = if r_args.len() >= 1u64 { r_args[0] } else { c.types.fresh_var() }
+            let v = if r_args.len() >= 2u64 { r_args[1] } else { c.types.fresh_var() }
+            return c.types.mk_map(k, v)
         }
 
         // Local module type def

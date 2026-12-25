@@ -11,6 +11,9 @@ pub enum ValRepr {
     /// Native UPLC `List<Data>` whose elements are still untouched `RawData`!
     /// (Produced by `unListData` or `case` on a `Data` `Constr`.)
     DataElemList,
+    /// Native UPLC `List<Pair<Data, Data>>` whose keys and values are untouched `RawData`!
+    /// (Produced by `unMapData` or `map.empty` / `map.insert`.)
+    DataPairList,
 }
 
 /// Active lexical binding in the De Bruijn environment stack.
@@ -253,6 +256,10 @@ priv fn Codegen.nash_ty_to_uplc_ty(mut g: Codegen, ty: u32, elem_is_data: bool) 
             let ub = g.nash_ty_to_uplc_ty(b, false)
             g.arena.types.intern_pair(ua, ub)
         }
+        .Map(_, _) => {
+            let p = g.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
+            g.arena.types.intern_list(p)
+        }
         _ => uplc.TY_DATA
     }
 }
@@ -262,6 +269,7 @@ priv fn Codegen.ensure_native(mut g: Codegen, term: u32, ty: u32, repr: ValRepr)
     match repr {
         .Native => return (term, .Native)
         .DataElemList => return (term, .DataElemList)
+        .DataPairList => return (term, .DataPairList)
         .RawData => {}
     }
     let u = g.prog.types.underlying(ty)
@@ -285,6 +293,7 @@ priv fn Codegen.ensure_native(mut g: Codegen, term: u32, ty: u32, repr: ValRepr)
         }
         .Value => (g.emit_app1(uplc.BI_UN_VALUE_DATA, term), .Native)
         .List(_) => (g.emit_app1(uplc.BI_UN_LIST_DATA, term), .DataElemList)
+        .Map(_, _) => (g.emit_app1(uplc.BI_UN_MAP_DATA, term), .DataPairList)
         .Array(_) => {
             let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, term)
             (g.emit_app1(uplc.BI_LIST_TO_ARRAY, ls), .Native)
@@ -301,6 +310,7 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
     match repr {
         .RawData => return term
         .DataElemList => return g.emit_app1(uplc.BI_LIST_DATA, term)
+        .DataPairList => return g.emit_app1(uplc.BI_MAP_DATA, term)
         .Native => {}
     }
     let u = g.prog.types.underlying(ty)
@@ -323,12 +333,13 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
             let nil_d = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
             g.emit_app2(uplc.BI_CONSTR_DATA, g.emit_int(0i64), nil_d)
         }
+        .Map(_, _) => g.emit_app1(uplc.BI_MAP_DATA, term)
         .List(elem_ty) => {
-            // Lists whose elements are already CBOR Data (`Data`, Records, Enums, Option)
+            // Lists whose elements are already CBOR Data (`Data`, Records, Enums, Option, Map)
             // are already UPLC `List<Data>` at runtime — just wrap in `listData`.
             let eu = g.prog.types.underlying(elem_ty)
             let already_data_elems = match g.prog.types.tys[eu.to_u64()] {
-                .Data | .Named(_, _) | .Option(_) => true
+                .Data | .Named(_, _) | .Option(_) | .Map(_, _) => true
                 _ => false
             }
             if already_data_elems {
@@ -1821,7 +1832,127 @@ priv fn Codegen.emit_stdlib_special(
         let outer = g.ast.add_apply(g.ast.add_lam(g.ast.add_apply(fix, loop_fn)), step_fn)
         return (g.ast.add_apply(g.ast.add_apply(outer, init), xs), .Native)
     }
+    if sid == SP_MAP_EMPTY {
+        let pty = g.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
+        return (g.ast.add_const(g.arena.mk_nil_list(pty)), .DataPairList)
+    }
+    if sid == SP_MAP_IS_EMPTY {
+        let (ml, _) = g.ensure_native(terms[0], tys[0], reprs[0])
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(g.emit_bool(false)))
+        return (g.emit_case_list(ml, cons_lam, g.emit_bool(true)), .Native)
+    }
+    if sid == SP_MAP_INSERT {
+        let kd = g.ensure_data(terms[0], tys[0], reprs[0])?
+        let vd = g.ensure_data(terms[1], tys[1], reprs[1])?
+        let (ml, _) = g.ensure_native(terms[2], tys[2], reprs[2])
+        let pair = g.emit_app2(uplc.BI_MK_PAIR_DATA, kd, vd)
+        return (g.emit_app2(uplc.BI_MK_CONS, pair, ml), .DataPairList)
+    }
+    if sid == SP_MAP_HAS {
+        let kd = g.ensure_data(terms[0], tys[0], reprs[0])?
+        let (ml, _) = g.ensure_native(terms[1], tys[1], reprs[1])
+        // ((λ__k. (λf. f f) (λf xs. case xs [λhd tl. case hd [λpk pv. case (equalsData pk __k) [f f tl, true]], false])) kd) ml
+        // Inside pair_lam: __k(7), f(6), xs(5), hd(4), tl(3), pk(2), pv(1)
+        let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+        let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32)), g.ast.add_var(3u32))
+        let pair_body = g.emit_case_bool(eq, rec, g.emit_bool(true))
+        let cons_body = g.emit_case_pair(g.ast.add_var(2u32), g.ast.add_lam(g.ast.add_lam(pair_body)))
+        let loop_body = g.emit_case_list(g.ast.add_var(1u32), g.ast.add_lam(g.ast.add_lam(cons_body)), g.emit_bool(false))
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        let with_k = g.ast.add_apply(g.ast.add_lam(g.ast.add_apply(fix, loop_fn)), kd)
+        return (g.ast.add_apply(with_k, ml), .Native)
+    }
+    if sid == SP_MAP_GET {
+        let kd = g.ensure_data(terms[0], tys[0], reprs[0])?
+        let (ml, _) = g.ensure_native(terms[1], tys[1], reprs[1])
+        // ((λ__k. (λf. f f) (λf xs. case xs [λhd tl. case hd [λpk pv. case (equalsData pk __k) [f f tl, pv]], fail])) kd) ml
+        let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+        let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32)), g.ast.add_var(3u32))
+        let pair_body = g.emit_case_bool(eq, rec, g.ast.add_var(1u32))
+        let cons_body = g.emit_case_pair(g.ast.add_var(2u32), g.ast.add_lam(g.ast.add_lam(pair_body)))
+        let nil_fail = g.emit_fail("map.get: key not found")
+        let loop_body = g.emit_case_list(g.ast.add_var(1u32), g.ast.add_lam(g.ast.add_lam(cons_body)), nil_fail)
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        let with_k = g.ast.add_apply(g.ast.add_lam(g.ast.add_apply(fix, loop_fn)), kd)
+        return (g.ast.add_apply(with_k, ml), .RawData)
+    }
+    if sid == SP_MAP_LENGTH {
+        let (ml, _) = g.ensure_native(terms[0], tys[0], reprs[0])
+        // (λf. f f) (λf acc xs. case xs [λhd tl. f f (acc + 1) tl, acc]) 0 ml
+        let f_call = g.ast.add_apply(g.ast.add_var(5u32), g.ast.add_var(5u32))
+        let acc1 = g.emit_app2(uplc.BI_ADD_INTEGER, g.ast.add_var(4u32), g.emit_int(1i64))
+        let rec = g.ast.add_apply(g.ast.add_apply(f_call, acc1), g.ast.add_var(1u32))
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(rec))
+        let body = g.emit_case_list(g.ast.add_var(1u32), cons_lam, g.ast.add_var(2u32))
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(body)))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        return (g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(fix, loop_fn), g.emit_int(0i64)), ml), .Native)
+    }
+    if sid == SP_MAP_KEYS || sid == SP_MAP_VALUES {
+        let (ml, _) = g.ensure_native(terms[0], tys[0], reprs[0])
+        // Inside pair_lam: f(6), xs(5), hd(4), tl(3), pk(2), pv(1)
+        let pick = if sid == SP_MAP_KEYS { g.ast.add_var(2u32) } else { g.ast.add_var(1u32) }
+        let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32)), g.ast.add_var(3u32))
+        let pair_body = g.emit_app2(uplc.BI_MK_CONS, pick, rec)
+        let cons_body = g.emit_case_pair(g.ast.add_var(2u32), g.ast.add_lam(g.ast.add_lam(pair_body)))
+        let nil_d = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
+        let loop_body = g.emit_case_list(g.ast.add_var(1u32), g.ast.add_lam(g.ast.add_lam(cons_body)), nil_d)
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        return (g.ast.add_apply(g.ast.add_apply(fix, loop_fn), ml), .DataElemList)
+    }
+    if sid == SP_MAP_TO_DATA {
+        return (g.ensure_data(terms[0], tys[0], reprs[0])?, .RawData)
+    }
+    if sid == SP_MAP_FROM_DATA {
+        let (dn, _) = g.ensure_native(terms[0], TY_NASH_DATA, reprs[0])
+        return (g.emit_app1(uplc.BI_UN_MAP_DATA, dn), .DataPairList)
+    }
     (g.emit_unit(), .Native)
+}
+
+/// Emit `map.get(key, m)` in two-continuation CPS (`k_ok` / `k_fail`) so missing keys
+/// cleanly branch to `k_fail` inside `holds(...)`, `opt(...)`, and `else`!
+priv fn Codegen.emit_map_get_cps(
+    mut g: Codegen,
+    k_expr: u32,
+    m_expr: u32,
+    val_ty: u32,
+    k_ok: str,
+    k_fail: str,
+) -> u32 fails { CompileError } {
+    let m = g.mod_idx
+    let k_ty = g.prog.modules[m].expr_meta[k_expr.to_u64()].ty
+    let (kt, kr) = g.emit_expr(k_expr)?
+    let kd = g.ensure_data(kt, k_ty, kr)?
+    let m_ty = g.prog.modules[m].expr_meta[m_expr.to_u64()].ty
+    let (mt, mr) = g.emit_expr(m_expr)?
+    let (ml, _) = g.ensure_native(mt, m_ty, mr)
+    let ok_ref = match g.lookup_env(k_ok) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => g.ast.add_lam(g.ast.add_var(1u32))
+    }
+    let fail_ref = match g.lookup_env(k_fail) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => g.ast.add_delay(g.emit_fail("map.get: key not found"))
+    }
+    // ((((λ__ok. λ__fail. λ__k. (λf. f f) loop_fn) ok_ref) fail_ref) kd) ml
+    // Inside pair_lam: __ok(9), __fail(8), __k(7), f(6), xs(5), hd(4), tl(3), pk(2), pv(1)
+    let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+    let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32)), g.ast.add_var(3u32))
+    let (vn, _) = g.ensure_native(g.ast.add_var(1u32), val_ty, .RawData)
+    let ok_call = g.ast.add_apply(g.ast.add_var(9u32), vn)
+    let pair_body = g.emit_case_bool(eq, rec, ok_call)
+    let cons_body = g.emit_case_pair(g.ast.add_var(2u32), g.ast.add_lam(g.ast.add_lam(pair_body)))
+    // Inside loop_fn: __ok(5), __fail(4), __k(3), f(2), xs(1)
+    let nil_br = g.ast.add_force(g.ast.add_var(4u32))
+    let loop_body = g.emit_case_list(g.ast.add_var(1u32), g.ast.add_lam(g.ast.add_lam(cons_body)), nil_br)
+    let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+    let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+    let outer = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(g.ast.add_apply(fix, loop_fn))))
+    g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(outer, ok_ref), fail_ref), kd), ml)
 }
 
 /// Emit any Nash expression to UPLC 1.2 + its runtime representation (`Native` / `RawData` / `DataElemList`).
@@ -2107,7 +2238,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                 _ => TY_NASH_DATA
             }
             let elem_is_record_or_data = match g.prog.types.tys[g.prog.types.underlying(elem_ty).to_u64()] {
-                .Data | .Named(_, _) | .Option(_) => true
+                .Data | .Named(_, _) | .Option(_) | .Map(_, _) => true
                 _ => false
             }
             let uplc_elem_ty = g.nash_ty_to_uplc_ty(elem_ty, elem_is_record_or_data)
@@ -3006,6 +3137,7 @@ priv fn Codegen.after_ensure_native_repr(g: Codegen, ty: u32, repr: ValRepr) -> 
     match g.prog.types.tys[u.to_u64()] {
         .Int | .Bytes | .String | .Bool | .Value | .Array(_) | .Unit => .Native
         .List(_) => .DataElemList
+        .Map(_, _) => .DataPairList
         _ => .RawData
     }
 }
@@ -3271,6 +3403,15 @@ priv fn Codegen.emit_cps(
                     }
                     cur
                 }
+                .StdlibFn(si) => {
+                    let spec_lower = g.prog.stdlib[si.to_u64()].lower
+                    if spec_lower == .Special(SP_MAP_GET) && acopy.len() == 2u64 {
+                        return g.emit_map_get_cps(acopy[0], acopy[1], ty, k_ok, k_fail)?
+                    }
+                    let (t, r) = g.emit_expr(expr_id)?
+                    let (tn, _) = g.ensure_native(t, ty, r)
+                    g.emit_cps_ok(k_ok, tn)
+                }
                 _ => {
                     let (t, r) = g.emit_expr(expr_id)?
                     let (tn, _) = g.ensure_native(t, ty, r)
@@ -3441,6 +3582,17 @@ priv fn Codegen.infer_cps_val_repr(g: Codegen, expr_id: u32, ty: u32) -> ValRepr
                 .List(_) => {
                     let sr = g.infer_raw_repr(target)
                     if sr == .RawData || sr == .DataElemList {
+                        return g.after_ensure_native_repr(ty, .RawData)
+                    }
+                    .Native
+                }
+                _ => .Native
+            }
+        }
+        .Call { callee: _, args: _, span: _ } => {
+            match g.prog.modules[m].expr_meta[expr_id.to_u64()].target {
+                .StdlibFn(si) => {
+                    if g.prog.stdlib[si.to_u64()].lower == .Special(SP_MAP_GET) {
                         return g.after_ensure_native_repr(ty, .RawData)
                     }
                     .Native

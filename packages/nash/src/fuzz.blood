@@ -232,6 +232,17 @@ priv fn gen_fuzz_data(
             fs.push(gen_fuzz_data(types, b, mut rng, size, depth + 1u32))
             .Constr(0u64, fs)
         }
+        .Map(k, v) => {
+            let max_len = if depth >= 3u32 { 1u64 } else { size % 4u64 + 1u64 }
+            let n = if depth >= 4u32 { 0u64 } else { rng.next_range(max_len + 1u64) }
+            let entries = Vec.with_capacity<(FuzzData, FuzzData)>(n)
+            for _ in 0..n {
+                let kd = gen_fuzz_data(types, k, mut rng, size, depth + 1u32)
+                let vd = gen_fuzz_data(types, v, mut rng, size, depth + 1u32)
+                entries.push((kd, vd))
+            }
+            .Map(entries)
+        }
         .Named(did, _) => {
             let layout = types.defs[did.to_u64()].layout
             match types.defs[did.to_u64()].kind {
