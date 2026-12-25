@@ -1,4 +1,4 @@
-import cardano.{Address}
+import cardano/address.{Address}
 
 pub type PoolDatum:
     pool_addr: Address

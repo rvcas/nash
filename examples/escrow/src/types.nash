@@ -1,4 +1,4 @@
-import cardano.{Address, PubKeyHash}
+import cardano/address.{Address, PubKeyHash}
 
 pub type EscrowDatum:
     seller: Address

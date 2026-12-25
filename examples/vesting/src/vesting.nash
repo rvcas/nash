@@ -1,6 +1,9 @@
 import (
-    cardano,
-    cardano.{Bound, PubKeyHash, ScriptContext, ScriptInfo},
+    cardano/address.{PubKeyHash},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/interval,
+    cardano/interval.{Bound},
+    cardano/mock,
     data,
 )
 
@@ -36,30 +39,30 @@ test "vesting time-lock and nested ScriptInfo with real ScriptContext":
     let reclaim_r = data.to_data(VestingAction::Reclaim)
 
     -- Unlocked after lock_until
-    let unlocked_tx = cardano.mock_tx() {
-        valid_range: cardano.interval_after(1_700_000_000),
+    let unlocked_tx = mock.tx() {
+        valid_range: interval.after(1_700_000_000),
         signatories: [ben],
     }
-    assert holds(vesting(cardano.spend_ctx(unlocked_tx, d_data, claim_r)))
+    assert holds(vesting(mock.spend_ctx(unlocked_tx, d_data, claim_r)))
 
     -- Locked before lock_until
-    let early_tx = unlocked_tx { valid_range: cardano.interval_after(1_699_999_999) }
-    assert not holds(vesting(cardano.spend_ctx(early_tx, d_data, claim_r)))
+    let early_tx = unlocked_tx { valid_range: interval.after(1_699_999_999) }
+    assert not holds(vesting(mock.spend_ctx(early_tx, d_data, claim_r)))
 
     -- Unbounded lower bound (NegInf) rejected
-    let unbounded_tx = cardano.mock_tx() { signatories: [ben] }
-    assert not holds(vesting(cardano.spend_ctx(unbounded_tx, d_data, claim_r)))
+    let unbounded_tx = mock.tx() { signatories: [ben] }
+    assert not holds(vesting(mock.spend_ctx(unbounded_tx, d_data, claim_r)))
 
     -- Owner can reclaim regardless of time
-    let reclaim_tx = cardano.mock_tx() { signatories: [owner] }
-    assert holds(vesting(cardano.spend_ctx(reclaim_tx, d_data, reclaim_r)))
+    let reclaim_tx = mock.tx() { signatories: [owner] }
+    assert holds(vesting(mock.spend_ctx(reclaim_tx, d_data, reclaim_r)))
 
 fuzz "vesting claim succeeds whenever now >= lock_until"(lock_until: Int, delta: Int, ben_bs: Bytes):
     assume delta >= 0
     let ben = PubKeyHash(ben_bs)
     let d = VestingDatum { owner: PubKeyHash(#00), beneficiary: ben, lock_until: lock_until }
-    let tx = cardano.mock_tx() {
-        valid_range: cardano.interval_after(lock_until + delta),
+    let tx = mock.tx() {
+        valid_range: interval.after(lock_until + delta),
         signatories: [ben],
     }
-    assert holds(vesting(cardano.spend_ctx(tx, data.to_data(d), data.to_data(VestingAction::Claim))))
+    assert holds(vesting(mock.spend_ctx(tx, data.to_data(d), data.to_data(VestingAction::Claim))))

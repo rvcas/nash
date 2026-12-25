@@ -79,6 +79,12 @@ pub fn is_bundled_module(path: str) -> bool {
         || path == "option"
         || path == "debug"
         || path == "cardano"
+        || path == "cardano/address"
+        || path == "cardano/assets"
+        || path == "cardano/interval"
+        || path == "cardano/transaction"
+        || path == "cardano/context"
+        || path == "cardano/mock"
 }
 
 priv fn sf(module: str, name: str, failable: bool, param_codes: str, ret_code: str, lower: StdLower) -> StdFnSpec {
@@ -267,22 +273,14 @@ pub fn lookup_stdlib_fn(module: str, name: str) -> Option<StdFnSpec> {
     .None
 }
 
-/// Return the embedded Nash source for bundled stdlib modules written in Nash itself
-/// (currently `cardano`, providing Plutus V3/V4 ledger types & test builders).
+/// Return the embedded Nash source for bundled stdlib modules written in Nash itself.
+/// Provides granular Plutus V3/V4 Cardano modules (`cardano/address`, `cardano/assets`,
+/// `cardano/interval`, `cardano/transaction`, `cardano/context`, `cardano/mock`) plus
+/// the curated `cardano` umbrella module.
 pub fn bundled_stdlib_source(path: str) -> Option<str> {
-    if path == "cardano" {
-        return .Some("import (
-    data,
-    value,
-)
-
-pub type PubKeyHash = distinct Bytes
+    if path == "cardano/address" {
+        return .Some("pub type PubKeyHash = distinct Bytes
 pub type ScriptHash = distinct Bytes
-pub type PolicyId = distinct Bytes
-pub type AssetName = distinct Bytes
-pub type TxId = distinct Bytes
-pub type DatumHash = distinct Bytes
-pub type PosixTime = distinct Int
 
 pub type Credential:
     PubKey(hash: PubKeyHash)
@@ -295,6 +293,79 @@ pub type StakingCredential:
 pub type Address:
     payment: Credential
     staking: Option<StakingCredential>
+
+pub fn from_pub_key(pkh: PubKeyHash) -> Address:
+    Address { payment: Credential::PubKey(pkh), staking: Option::None }
+
+pub fn from_script(sh: ScriptHash) -> Address:
+    Address { payment: Credential::Script(sh), staking: Option::None }
+")
+    }
+    if path == "cardano/assets" {
+        return .Some("import value
+
+pub type PolicyId = distinct Bytes
+pub type AssetName = distinct Bytes
+
+pub const ADA_POLICY: Bytes = #\"\"
+pub const ADA_ASSET: Bytes = #\"\"
+
+pub fn lovelace_of(val: Value) -> Int:
+    val[#\"\", #\"\"]
+
+pub fn? lovelace(amount: Int) -> Value:
+    value.insert(#\"\", #\"\", amount, value.empty())
+")
+    }
+    if path == "cardano/interval" {
+        return .Some("pub type PosixTime = distinct Int
+
+pub type Bound:
+    NegInf
+    Finite(time: Int)
+    PosInf
+
+pub type IntervalBound:
+    bound: Bound
+    is_inclusive: Bool
+
+pub type Interval:
+    lower: IntervalBound
+    upper: IntervalBound
+
+pub fn always() -> Interval:
+    Interval {
+        lower: IntervalBound { bound: Bound::NegInf, is_inclusive: true },
+        upper: IntervalBound { bound: Bound::PosInf, is_inclusive: true },
+    }
+
+pub fn after(time: Int) -> Interval:
+    Interval {
+        lower: IntervalBound { bound: Bound::Finite(time), is_inclusive: true },
+        upper: IntervalBound { bound: Bound::PosInf, is_inclusive: true },
+    }
+
+pub fn before(time: Int) -> Interval:
+    Interval {
+        lower: IntervalBound { bound: Bound::NegInf, is_inclusive: true },
+        upper: IntervalBound { bound: Bound::Finite(time), is_inclusive: true },
+    }
+
+pub fn between(lo: Int, hi: Int) -> Interval:
+    Interval {
+        lower: IntervalBound { bound: Bound::Finite(lo), is_inclusive: true },
+        upper: IntervalBound { bound: Bound::Finite(hi), is_inclusive: true },
+    }
+")
+    }
+    if path == "cardano/transaction" {
+        return .Some("import (
+    cardano/address.{Address, PubKeyHash, ScriptHash},
+    cardano/interval.{Interval},
+)
+
+pub type TxId = distinct Bytes
+pub type DatumHash = distinct Bytes
 
 pub type OutRef:
     tx_id: TxId
@@ -315,27 +386,6 @@ pub type Input:
     out_ref: OutRef
     output: Output
 
-pub type Bound:
-    NegInf
-    Finite(time: Int)
-    PosInf
-
-pub type IntervalBound:
-    bound: Bound
-    is_inclusive: Bool
-
-pub type Interval:
-    lower: IntervalBound
-    upper: IntervalBound
-
-pub type ScriptInfo:
-    Minting(policy_id: PolicyId)
-    Spending(out_ref: OutRef, datum: Option<Data>)
-    Rewarding(cred: Credential)
-    Certifying(index: Int, cert: Data)
-    Voting(voter: Data)
-    Proposing(index: Int, proposal: Data)
-
 @trusted
 pub type Tx:
     inputs: List<Input>
@@ -354,35 +404,45 @@ pub type Tx:
     proposal_procedures: List<Data>
     current_treasury_amount: Option<Int>
     treasury_donation: Option<Int>
+")
+    }
+    if path == "cardano/context" {
+        return .Some("import (
+    cardano/address.{Credential},
+    cardano/assets.{PolicyId},
+    cardano/transaction.{OutRef, Tx},
+)
+
+pub type ScriptInfo:
+    Minting(policy_id: PolicyId)
+    Spending(out_ref: OutRef, datum: Option<Data>)
+    Rewarding(cred: Credential)
+    Certifying(index: Int, cert: Data)
+    Voting(voter: Data)
+    Proposing(index: Int, proposal: Data)
 
 @trusted
 pub type ScriptContext:
     tx: Tx
     redeemer: Data
     info: ScriptInfo
-
-pub fn pub_key_address(pkh: PubKeyHash) -> Address:
-    Address { payment: Credential::PubKey(pkh), staking: Option::None }
-
-pub fn script_address(sh: ScriptHash) -> Address:
-    Address { payment: Credential::Script(sh), staking: Option::None }
-
-pub fn always_interval() -> Interval:
-    Interval {
-        lower: IntervalBound { bound: Bound::NegInf, is_inclusive: true },
-        upper: IntervalBound { bound: Bound::PosInf, is_inclusive: true },
+")
     }
+    if path == "cardano/mock" {
+        return .Some("import (
+    cardano/address.{Address},
+    cardano/assets.{PolicyId},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/interval,
+    cardano/transaction.{OutRef, Output, OutputDatum, Tx, TxId},
+    data,
+    value,
+)
 
-pub fn interval_after(time: Int) -> Interval:
-    Interval {
-        lower: IntervalBound { bound: Bound::Finite(time), is_inclusive: true },
-        upper: IntervalBound { bound: Bound::PosInf, is_inclusive: true },
-    }
-
-pub fn mock_out_ref() -> OutRef:
+pub fn out_ref() -> OutRef:
     OutRef { tx_id: TxId(#00), output_index: 0 }
 
-pub fn mock_output(address: Address, val: Value) -> Output:
+pub fn output(address: Address, val: Value) -> Output:
     Output {
         address: address,
         value: val,
@@ -390,7 +450,7 @@ pub fn mock_output(address: Address, val: Value) -> Output:
         reference_script: Option::None,
     }
 
-pub fn mock_inline_output(address: Address, val: Value, datum: Data) -> Output:
+pub fn inline_output(address: Address, val: Value, datum: Data) -> Output:
     Output {
         address: address,
         value: val,
@@ -398,7 +458,7 @@ pub fn mock_inline_output(address: Address, val: Value, datum: Data) -> Output:
         reference_script: Option::None,
     }
 
-pub fn mock_tx() -> Tx:
+pub fn tx() -> Tx:
     let empty_map = data.map([])
     Tx {
         inputs: [],
@@ -408,7 +468,7 @@ pub fn mock_tx() -> Tx:
         mint: value.empty(),
         certificates: [],
         withdrawals: empty_map,
-        valid_range: always_interval(),
+        valid_range: interval.always(),
         signatories: [],
         redeemers: empty_map,
         datums: empty_map,
@@ -423,7 +483,7 @@ pub fn spend_ctx(tx: Tx, datum: Data, redeemer: Data) -> ScriptContext:
     ScriptContext {
         tx: tx,
         redeemer: redeemer,
-        info: ScriptInfo::Spending(mock_out_ref(), Option::Some(datum)),
+        info: ScriptInfo::Spending(out_ref(), Option::Some(datum)),
     }
 
 pub fn mint_ctx(tx: Tx, policy_id: PolicyId, redeemer: Data) -> ScriptContext:
@@ -432,6 +492,21 @@ pub fn mint_ctx(tx: Tx, policy_id: PolicyId, redeemer: Data) -> ScriptContext:
         redeemer: redeemer,
         info: ScriptInfo::Minting(policy_id),
     }
+")
+    }
+    if path == "cardano" {
+        return .Some("pub import (
+    cardano/address,
+    cardano/address.{Address, Credential, PubKeyHash, ScriptHash, StakingCredential},
+    cardano/assets,
+    cardano/assets.{AssetName, PolicyId},
+    cardano/context,
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/interval,
+    cardano/interval.{Bound, Interval, IntervalBound, PosixTime},
+    cardano/transaction,
+    cardano/transaction.{DatumHash, Input, OutRef, Output, OutputDatum, Tx, TxId},
+)
 ")
     }
     .None

@@ -1,7 +1,10 @@
 import (
     bytes,
-    cardano,
-    cardano.{PolicyId, ScriptContext, ScriptHash, ScriptInfo},
+    cardano/address,
+    cardano/address.{ScriptHash},
+    cardano/assets.{PolicyId},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/mock,
     crypto/hash,
     data,
     value,
@@ -16,7 +19,7 @@ pub const POOL_SCRIPT_HASH: Bytes = hash.blake2b_224(#03 ++ script_bytes(pool.po
 script lp_mint(ctx: ScriptContext):
     let? ScriptInfo::Minting(pid) = ctx.info
     let tx = ctx.tx
-    let pool_addr = cardano.script_address(ScriptHash(POOL_SCRIPT_HASH))
+    let pool_addr = address.from_script(ScriptHash(POOL_SCRIPT_HASH))
     assert some out in tx.outputs where
         out.address == pool_addr and
         out.value[pid, #"LP"] > 0
@@ -26,13 +29,13 @@ test "compile-time script_bytes hash folds to 28-byte literal and verifies minti
     assert bytes.length(POOL_SCRIPT_HASH) == 28
     let pid_bs = #c0ffee
     let pid = PolicyId(pid_bs)
-    let pool_addr = cardano.script_address(ScriptHash(POOL_SCRIPT_HASH))
-    let wrong_addr = cardano.script_address(ScriptHash(#0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000))
+    let pool_addr = address.from_script(ScriptHash(POOL_SCRIPT_HASH))
+    let wrong_addr = address.from_script(ScriptHash(#0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000))
     let lp_val = value.insert(pid_bs, #"LP", 100, value.empty())
 
-    let ok_tx = cardano.mock_tx() { outputs: [cardano.mock_output(pool_addr, lp_val)] }
-    assert holds(lp_mint(cardano.mint_ctx(ok_tx, pid, data.int(0))))
+    let ok_tx = mock.tx() { outputs: [mock.output(pool_addr, lp_val)] }
+    assert holds(lp_mint(mock.mint_ctx(ok_tx, pid, data.int(0))))
 
     -- Output to wrong script hash fails
-    let bad_tx = cardano.mock_tx() { outputs: [cardano.mock_output(wrong_addr, lp_val)] }
-    assert not holds(lp_mint(cardano.mint_ctx(bad_tx, pid, data.int(0))))
+    let bad_tx = mock.tx() { outputs: [mock.output(wrong_addr, lp_val)] }
+    assert not holds(lp_mint(mock.mint_ctx(bad_tx, pid, data.int(0))))

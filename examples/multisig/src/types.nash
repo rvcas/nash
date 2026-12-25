@@ -1,4 +1,4 @@
-import cardano.{PubKeyHash}
+import cardano/address.{PubKeyHash}
 
 pub type MultisigConfig:
     signers: List<PubKeyHash>

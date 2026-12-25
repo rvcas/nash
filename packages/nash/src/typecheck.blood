@@ -560,6 +560,18 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
                         }
                     }
                 }
+                match c.resolve_pub_type_in_module(fp, var_name) {
+                    .Some(did) => match c.types.defs[did.to_u64()].kind {
+                        .Distinct(base) => {
+                            let fs = Vec.new<u32>()
+                            fs.push(base)
+                            let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+                            return (.DistinctWrap(did), fs, rty)
+                        }
+                        _ => {}
+                    }
+                    .None => {}
+                }
             }
             .None => {}
         }

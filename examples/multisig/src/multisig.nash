@@ -1,6 +1,7 @@
 import (
-    cardano,
-    cardano.{PubKeyHash, ScriptContext},
+    cardano/address.{PubKeyHash},
+    cardano/context.{ScriptContext},
+    cardano/mock,
     data,
 
     ~/types.*,
@@ -31,25 +32,25 @@ test "2-of-3 threshold multisig with real ScriptContext":
     assert has_at_least_one([1, 2, 3])
     assert not has_at_least_one([])
 
-    let tx_2 = cardano.mock_tx() { signatories: [k1, k3] }
-    let tx_3 = cardano.mock_tx() { signatories: [k1, k2, k3] }
-    let tx_1 = cardano.mock_tx() { signatories: [k1, k4] }
+    let tx_2 = mock.tx() { signatories: [k1, k3] }
+    let tx_3 = mock.tx() { signatories: [k1, k2, k3] }
+    let tx_1 = mock.tx() { signatories: [k1, k4] }
     let unit_d = data.int(0)
 
     -- 2 valid signers pass
-    assert holds(multisig(cfg, cardano.spend_ctx(tx_2, unit_d, unit_d)))
+    assert holds(multisig(cfg, mock.spend_ctx(tx_2, unit_d, unit_d)))
     -- 3 valid signers pass
-    assert holds(multisig(cfg, cardano.spend_ctx(tx_3, unit_d, unit_d)))
+    assert holds(multisig(cfg, mock.spend_ctx(tx_3, unit_d, unit_d)))
     -- Only 1 valid signer fails
-    assert not holds(multisig(cfg, cardano.spend_ctx(tx_1, unit_d, unit_d)))
+    assert not holds(multisig(cfg, mock.spend_ctx(tx_1, unit_d, unit_d)))
     -- Updating threshold to 3 rejects 2 signers
     let strict_cfg = cfg { threshold: 3 }
-    assert not holds(multisig(strict_cfg, cardano.spend_ctx(tx_2, unit_d, unit_d)))
-    assert holds(multisig(strict_cfg, cardano.spend_ctx(tx_3, unit_d, unit_d)))
+    assert not holds(multisig(strict_cfg, mock.spend_ctx(tx_2, unit_d, unit_d)))
+    assert holds(multisig(strict_cfg, mock.spend_ctx(tx_3, unit_d, unit_d)))
 
 fuzz "multisig with threshold 1 passes when head signer signs"(k1_bs: Bytes, k2_bs: Bytes):
     let k1 = PubKeyHash(k1_bs)
     let k2 = PubKeyHash(k2_bs)
     let cfg = MultisigConfig { signers: [k1, k2], threshold: 1 }
-    let tx = cardano.mock_tx() { signatories: [k1] }
-    assert holds(multisig(cfg, cardano.spend_ctx(tx, data.int(0), data.int(0))))
+    let tx = mock.tx() { signatories: [k1] }
+    assert holds(multisig(cfg, mock.spend_ctx(tx, data.int(0), data.int(0))))
