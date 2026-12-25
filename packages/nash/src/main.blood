@@ -95,46 +95,6 @@ priv fn make_opts(release: bool, no_opt: bool, profile_opt: Option<OptimizeProfi
     opts
 }
 
-/// Load a project directory containing `nash.json` + `<src>/*.nash` modules.
-priv fn load_project_dir(dir: str) -> (NashConfig, Vec<SourceUnit>) needs { std.sys.Fs } fails { CompileError } {
-    let cfg_path = std.path.join(dir, "nash.json")
-    let cfg_text = std.sys.Fs.read_text(cfg_path) catch {
-        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${cfg_path}").with_code("nash::io::read_failed").with_help("ensure `nash.json` exists in `${dir}` or pass a `.nash` file path directly"))
-        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${cfg_path}").with_code("nash::io::invalid_utf8"))
-    }
-    let cfg = NashConfig.from_json(cfg_text)?
-    let src_dir = std.path.join(dir, cfg.src)
-    let units = Vec.new<SourceUnit>()
-    collect_nash_files(src_dir, "~", mut units)?
-    (cfg, units)
-}
-
-priv fn collect_nash_files(dir: str, mod_prefix: str, mut units: Vec<SourceUnit>) needs { std.sys.Fs } fails { CompileError } {
-    let entries = std.sys.Fs.list(dir) catch {
-        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory ${dir}").with_code("nash::io::list_failed"))
-    }
-    for i in 0..entries.len() {
-        let name = entries[i].name.clone()
-        let full = std.path.join(dir, name)
-        if entries[i].kind == .Dir {
-            collect_nash_files(full, "${mod_prefix}/${name}", mut units)?
-        } else if name.ends_with(".nash") {
-            let src = std.sys.Fs.read_text(full) catch {
-                std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${full}").with_code("nash::io::read_failed"))
-                std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${full}").with_code("nash::io::invalid_utf8"))
-            }
-            let mod_path = if name == "mod.nash" {
-                mod_prefix.clone()
-            } else {
-                let stem_len = name.len() - 5u64
-                let stem = name[0..stem_len].clone()
-                "${mod_prefix}/${stem}"
-            }
-            units.push(SourceUnit { module_path: mod_path, src, file_path: full })
-        }
-    }
-}
-
 priv fn open_project_store(dir: str, in_memory: bool) -> ContentStore needs { std.sys.Fs } fails { CompileError } {
     if in_memory {
         return ContentStore.open_memory()?

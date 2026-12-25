@@ -2503,3 +2503,290 @@ test \"option module native and raw\":
     assert(results[0].passed)
 }
 
+test "generic user types: records, enums, layouts, Data codecs, let*, data.is_valid, and fuzzing" {
+    // 1. Type argument arity and mismatch diagnostics
+    let bad_arity_1 = "type Box<A>:\n    val: A\nfn f(b: Box) -> Int:\n    1\n"
+    let bad_arity_2 = "type Box<A>:\n    val: A\nfn f(b: Box<Int, Bytes>) -> Int:\n    1\n"
+    let bad_mismatch = "type Box<A>:\n    val: A\nfn f(b: Box<Int>) -> Box<Bytes>:\n    b\n"
+    let arity_cases = Vec.with_capacity<str>(2)
+    arity_cases.push(bad_arity_1)
+    arity_cases.push(bad_arity_2)
+    for i in 0..arity_cases.len() {
+        let code = ""
+        let _ = check_source(arity_cases[i]) catch {
+            CompileError.Error(d) => {
+                match d.code { .Some(c) => { code = c }, .None => {} }
+                CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+            }
+        }
+        assert(code == "nash::type::type_arg_arity")
+    }
+    let mm_code = ""
+    let _ = check_source(bad_mismatch) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { mm_code = c }, .None => {} }
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    assert(mm_code == "nash::type::mismatch")
+
+    // 2. End-to-end generic records, enums, layouts, recursive generics, distinct generics, let*, and data.is_valid
+    let src = "import data
+
+type Box<A>:
+    val: A
+
+type Result<A, E>:
+    Ok(val: A)
+    Err(err: E)
+
+@list
+type PairBox<A, B>:
+    fst: A
+    snd: B
+
+@map
+type Tagged<A>:
+    tag: Bytes
+    payload: A
+
+@transparent
+type Wrap<A>:
+    inner: A
+
+type Tree<A>:
+    Leaf(v: A)
+    Branch(left: Tree<A>, right: Tree<A>)
+
+fn unbox<A>(b: Box<A>) -> A:
+    b.val
+
+fn result_or<A, E>(r: Result<A, E>, fallback: A) -> A:
+    match r:
+        Result::Ok(v) -> v
+        Result::Err(_) -> fallback
+
+fn? strict_box_int(raw: Data) -> Int:
+    let* b: Box<Int> = raw
+    b.val
+
+fn? strict_result(raw: Data) -> Int:
+    let* r: Result<Int, Bytes> = raw
+    result_or(r, -1)
+
+fn? strict_tree(raw: Data) -> Tree<Int>:
+    let* t: Tree<Int> = raw
+    t
+
+test \"generic user types runtime, codecs, and validation\":
+    -- Generic record: literal, field access, update, polymorphic fn, Data roundtrip
+    let bi: Box<Int> = Box { val: 41 }
+    let bs: Box<Bytes> = Box { val: #cafe }
+    assert bi.val == 41
+    assert unbox(bi) == 41
+    assert unbox(bs) == #cafe
+    let bi2 = bi { val: 42 }
+    assert bi2.val == 42
+    let bi_d = data.to_data(bi2)
+    assert bi_d == data.constr(0, [data.int(42)])
+    let* bi_dec: Box<Int> = bi_d
+    assert bi_dec.val == 42
+    assert bi_dec == bi2
+    assert bi_dec { val: 99 }.val == 99
+
+    -- Generic 2-param enum: constructors, match, let?, Data roundtrip, strict validation
+    let r_ok: Result<Int, Bytes> = Result::Ok(7)
+    let r_err: Result<Int, Bytes> = Result::Err(#dead)
+    assert result_or(r_ok, 0) == 7
+    assert result_or(r_err, 9) == 9
+    let? Result::Ok(v7) = r_ok
+    assert v7 == 7
+    let r_ok_d = data.to_data(r_ok)
+    let r_err_d = data.to_data(r_err)
+    assert r_ok_d == data.constr(0, [data.int(7)])
+    assert r_err_d == data.constr(1, [data.bytes(#dead)])
+    assert holds(strict_result(r_ok_d))
+    assert holds(strict_result(r_err_d))
+    -- Corrupted payload types inside generic Result<Int, Bytes> rejected by let*
+    assert not holds(strict_result(data.constr(0, [data.bytes(#00)])))
+    assert not holds(strict_result(data.constr(1, [data.int(5)])))
+    assert not holds(strict_box_int(data.constr(0, [data.bytes(#00)])))
+
+    -- Generic @list, @map, @transparent layouts
+    let pb: PairBox<Int, Bytes> = PairBox { fst: 3, snd: #aa }
+    let pb_d = data.to_data(pb)
+    assert pb_d == data.list([data.int(3), data.bytes(#aa)])
+    let* pb_dec: PairBox<Int, Bytes> = pb_d
+    assert pb_dec.fst == 3
+    assert pb_dec.snd == #aa
+    assert pb_dec { fst: 8 } == PairBox { fst: 8, snd: #aa }
+
+    let tg: Tagged<Int> = Tagged { tag: #bb, payload: 12 }
+    let tg_d = data.to_data(tg)
+    let* tg_dec: Tagged<Int> = tg_d
+    assert tg_dec.tag == #bb
+    assert tg_dec.payload == 12
+    assert data.is_valid(tg_dec)
+    let! tg_bad: Tagged<Int> = data.map([(data.bytes(#746167), data.bytes(#bb)), (data.bytes(#7061796c6f6164), data.bytes(#ff))])
+    assert not data.is_valid(tg_bad)
+
+    let wr: Wrap<Int> = Wrap { inner: 55 }
+    assert data.to_data(wr) == data.int(55)
+    let* wr_dec: Wrap<Int> = data.int(55)
+    assert wr_dec.inner == 55
+
+    -- Recursive generic Tree<Int> deep validation catches corruption 2 levels deep!
+    let good_tree = data.constr(1, [data.constr(0, [data.int(1)]), data.constr(0, [data.int(2)])])
+    let bad_tree = data.constr(1, [data.constr(0, [data.int(1)]), data.constr(0, [data.bytes(#ff)])])
+    assert holds(strict_tree(good_tree))
+    assert not holds(strict_tree(bad_tree))
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+
+    // 3. Fuzzing + shrinking on generic user types
+    let fuzz_src = "import data
+
+type Box<A>:
+    val: A
+
+type Result<A, E>:
+    Ok(val: A)
+    Err(err: E)
+
+@map
+type Tagged<A>:
+    tag: Bytes
+    payload: A
+
+fuzz \"generic types generate valid CBOR Data\"(b: Box<Int>, r: Result<Int, Bytes>, t: Tagged<Int>):
+    assert data.is_valid(b)
+    assert data.is_valid(r)
+    assert data.is_valid(t)
+    assert b { val: b.val + 1 }.val == b.val + 1
+
+fuzz \"generic Box shrinks counterexample\"(b: Box<Int>):
+    assume b.val >= 0
+    assert b.val < 5
+"
+    let fcfg = FuzzConfig { runs: 60u32, seed: 42u64, max_discards: 600u32 }
+    let fresults = run_source_fuzzes(fuzz_src, CodegenOpts.release_balanced(), fcfg)?
+    assert(fresults.len() == 2u64)
+    assert(fresults[0].passed)
+    assert(fresults[0].runs_completed == 60u32)
+    assert(!fresults[1].passed)
+    assert(fresults[1].counterexample == "b = Box { val: 5 }")
+}
+
+test "external @author/package loading from nash.json on disk with transitive deps, package-local ~/, and nash.lock" {
+    provide { std.sys.Host } {
+    let td = std.test.TempDir.new_in("/tmp", "nash_ext_pkg_")?
+    defer { td.close_quiet() }
+    let root = td.path()
+
+    // Create 3 packages on disk:
+    //   @acme/core  (uses internal ~/internal + pub import ~/internal.*, includes its own test that must NOT run)
+    //   @acme/math  (depends on @acme/core via relative path, defines generic pub type Vec2<A>, uses ~/ops)
+    //   @local/app  (depends on @acme/math via object spec AND @acme/core directly for diamond dedup)
+    let core_dir = std.path.join(root, "acme-core")
+    let math_dir = std.path.join(root, "acme-math")
+    let app_dir = std.path.join(root, "app")
+    std.sys.Fs.make_dir_all(std.path.join(core_dir, "src"))?
+    std.sys.Fs.make_dir_all(std.path.join(math_dir, "src"))?
+    std.sys.Fs.make_dir_all(std.path.join(app_dir, "src"))?
+
+    std.sys.Fs.write(std.path.join(core_dir, "nash.json"), std.bytes.of_str("{\n  \"name\": \"@acme/core\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\"\n}\n"))?
+    let core_internal = "pub const SCALE: Int = 10\n\npub fn scale_up(x: Int) -> Int:\n    x * SCALE\n\ntest \"dep internal test should not run in consumer\":\n    assert false\n"
+    let core_mod = "pub import ~/internal.*\n"
+    std.sys.Fs.write(std.path.join(core_dir, "src/internal.nash"), std.bytes.of_str(core_internal))?
+    std.sys.Fs.write(std.path.join(core_dir, "src/mod.nash"), std.bytes.of_str(core_mod))?
+
+    std.sys.Fs.write(std.path.join(math_dir, "nash.json"), std.bytes.of_str("{\n  \"name\": \"@acme/math\",\n  \"version\": \"0.2.0\",\n  \"src\": \"src\",\n  \"dependencies\": {\n    \"@acme/core\": \"../acme-core\"\n  }\n}\n"))?
+    let math_ops = "import @acme/core.{scale_up}\n\npub type Vec2<A>:\n    x: A\n    y: A\n\npub fn add_scaled(v: Vec2<Int>) -> Int:\n    scale_up(v.x + v.y)\n"
+    let math_mod = "pub import ~/ops.*\n"
+    std.sys.Fs.write(std.path.join(math_dir, "src/ops.nash"), std.bytes.of_str(math_ops))?
+    std.sys.Fs.write(std.path.join(math_dir, "src/mod.nash"), std.bytes.of_str(math_mod))?
+
+    std.sys.Fs.write(std.path.join(app_dir, "nash.json"), std.bytes.of_str("{\n  \"name\": \"@local/app\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\",\n  \"dependencies\": {\n    \"@acme/math\": { \"path\": \"../acme-math\" },\n    \"@acme/core\": \"../acme-core\"\n  }\n}\n"))?
+    let app_src = "import (\n    data,\n\n    @acme/core.{SCALE},\n    @acme/math.{Vec2, add_scaled},\n)\n\nscript check_vec(raw: Data):\n    let* v: Vec2<Int> = raw\n    assert add_scaled(v) == 50\n\ntest \"external transitive packages work end-to-end\":\n    let v: Vec2<Int> = Vec2 { x: 2, y: 3 }\n    assert SCALE == 10\n    assert add_scaled(v) == 50\n    assert holds(check_vec(data.to_data(v)))\n    assert not holds(check_vec(data.to_data(Vec2 { x: 1, y: 1 })))\n"
+    std.sys.Fs.write(std.path.join(app_dir, "src/main.nash"), std.bytes.of_str(app_src))?
+
+    // 1. Load, compile, and run tests without lockfile
+    let (cfg, units) = load_project_dir(app_dir)?
+    assert(cfg.name == "@local/app")
+    assert(cfg.dep_entries.len() == 2u64)
+    let arts = compile_sources_scripts(units, CodegenOpts.release_balanced())?
+    assert(arts.len() == 1u64)
+    assert(arts[0].name == "check_vec")
+    let t_res = run_sources_tests(units, CodegenOpts.release_balanced())?
+    // Only root package's test runs — @acme/core's failing internal test is skipped!
+    assert(t_res.len() == 1u64)
+    assert(t_res[0].passed)
+
+    // 2. Compute exact package hash and verify valid `nash.lock` passes, tampered `nash.lock` fails
+    let core_units = Vec.new<SourceUnit>()
+    collect_nash_files(std.path.join(core_dir, "src"), "@acme/core", mut core_units)?
+    let core_hash = compute_package_source_hash(core_units)
+    let good_lock = "{\n  \"packages\": {\n    \"@acme/core\": { \"version\": \"0.1.0\", \"hash\": \"${core_hash}\" }\n  }\n}\n"
+    std.sys.Fs.write(std.path.join(app_dir, "nash.lock"), std.bytes.of_str(good_lock))?
+    let (_, locked_units) = load_project_dir(app_dir)?
+    let locked_res = run_sources_tests(locked_units, CodegenOpts.release_balanced())?
+    assert(locked_res.len() == 1u64)
+    assert(locked_res[0].passed)
+
+    let bad_lock = "{\n  \"packages\": {\n    \"@acme/core\": \"0000000000000000000000000000000000000000000000000000000000000000\"\n  }\n}\n"
+    std.sys.Fs.write(std.path.join(app_dir, "nash.lock"), std.bytes.of_str(bad_lock))?
+    let lock_err = ""
+    let _ = load_project_dir(app_dir) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { lock_err = c }, .None => {} }
+            (NashConfig.default(), Vec.new<SourceUnit>())
+        }
+    }
+    assert(lock_err == "nash::pkg::lock_hash_mismatch")
+
+    // 3. Cyclic package dependency detection (`@cyc/a` -> `@cyc/b` -> `@cyc/a`)
+    let cyc_a = std.path.join(root, "cyc-a")
+    let cyc_b = std.path.join(root, "cyc-b")
+    std.sys.Fs.make_dir_all(std.path.join(cyc_a, "src"))?
+    std.sys.Fs.make_dir_all(std.path.join(cyc_b, "src"))?
+    std.sys.Fs.write(std.path.join(cyc_a, "nash.json"), std.bytes.of_str("{\"name\":\"@cyc/a\",\"dependencies\":{\"@cyc/b\":\"../cyc-b\"}}"))?
+    std.sys.Fs.write(std.path.join(cyc_b, "nash.json"), std.bytes.of_str("{\"name\":\"@cyc/b\",\"dependencies\":{\"@cyc/a\":\"../cyc-a\"}}"))?
+    std.sys.Fs.write(std.path.join(cyc_a, "src/mod.nash"), std.bytes.of_str("pub const A: Int = 1\n"))?
+    std.sys.Fs.write(std.path.join(cyc_b, "src/mod.nash"), std.bytes.of_str("pub const B: Int = 2\n"))?
+    let cyc_err = ""
+    let _ = load_project_dir(cyc_a) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { cyc_err = c }, .None => {} }
+            (NashConfig.default(), Vec.new<SourceUnit>())
+        }
+    }
+    assert(cyc_err == "nash::pkg::dependency_cycle")
+
+    // 4. Invalid dependency name & missing dependency errors
+    let inv_err = ""
+    let _ = NashConfig.from_json("{\"name\":\"@local/x\",\"dependencies\":{\"not_a_pkg\":\"../foo\"}}") catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { inv_err = c }, .None => {} }
+            NashConfig.default()
+        }
+    }
+    assert(inv_err == "nash::config::invalid_dependency")
+
+    let miss_dir = std.path.join(root, "miss-app")
+    std.sys.Fs.make_dir_all(std.path.join(miss_dir, "src"))?
+    std.sys.Fs.write(std.path.join(miss_dir, "nash.json"), std.bytes.of_str("{\"name\":\"@local/m\",\"dependencies\":{\"@acme/ghost\":\"../does-not-exist\"}}"))?
+    std.sys.Fs.write(std.path.join(miss_dir, "src/mod.nash"), std.bytes.of_str("pub const X: Int = 1\n"))?
+    let miss_err = ""
+    let _ = load_project_dir(miss_dir) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { miss_err = c }, .None => {} }
+            (NashConfig.default(), Vec.new<SourceUnit>())
+        }
+    }
+    assert(miss_err == "nash::pkg::missing_dependency")
+    }
+}
+
+

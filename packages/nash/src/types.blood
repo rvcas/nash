@@ -57,6 +57,7 @@ pub struct ResolvedTypeDef {
     pub is_pub: bool,
     pub layout: DataLayout,
     pub type_params: Vec<str>,
+    pub type_param_vars: Vec<u32>,
     pub kind: ResolvedTypeKind,
 }
 
@@ -207,20 +208,89 @@ pub fn TypeArena.resolve(a: TypeArena, tid: u32) -> u32 {
     }
 }
 
+/// Build a type-variable substitution map `type_param_vars[i] -> args[i]` for a generic `Named(did, args)`.
+pub fn TypeArena.def_subst(a: TypeArena, did: u32, args: [u32]) -> Map<u32, u32> {
+    let subst = Map.new<u32, u32>()
+    let n_tp = a.defs[did.to_u64()].type_param_vars.len()
+    let n = if n_tp < args.len() { n_tp } else { args.len() }
+    for i in 0..n {
+        subst.insert(a.defs[did.to_u64()].type_param_vars[i], args[i])
+    }
+    subst
+}
+
+/// Substitute `did`'s declared type parameters with `args` inside field/variant type `tid`.
+pub fn TypeArena.subst_def_ty(mut a: TypeArena, did: u32, args: [u32], tid: u32) -> u32 {
+    if args.is_empty() || a.defs[did.to_u64()].type_param_vars.is_empty() {
+        return tid
+    }
+    let subst = a.def_subst(did, args)
+    a.instantiate_ty(tid, subst)
+}
+
 /// Unwrap `distinct` newtypes down to their underlying runtime representation type.
+/// Note: for generic `distinct` newtypes wrapping compound types, prefer `underlying_mut`.
 pub fn TypeArena.underlying(a: TypeArena, tid: u32) -> u32 {
     let cur = a.resolve(tid)
     loop {
         match a.tys[cur.to_u64()] {
-            .Named(did, _) => {
+            .Named(did, args) => {
                 match a.defs[did.to_u64()].kind {
                     .Distinct(base) => {
-                        cur = a.resolve(base)
+                        let br = a.resolve(base)
+                        if !args.is_empty() && !a.defs[did.to_u64()].type_param_vars.is_empty() {
+                            match a.tys[br.to_u64()] {
+                                .Var(vid) => {
+                                    let mapped: Option<u32> = for k in 0..a.defs[did.to_u64()].type_param_vars.len() {
+                                        if k < args.len() && a.defs[did.to_u64()].type_param_vars[k] == vid {
+                                            break .Some(a.resolve(args[k]))
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                    match mapped {
+                                        .Some(mty) => {
+                                            cur = mty
+                                            continue
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        cur = br
                     }
                     _ => return cur,
                 }
             }
             _ => return cur,
+        }
+    }
+}
+
+/// Unwrap `distinct` newtypes with full generic type-argument substitution (handles e.g. `type Tagged<A> = distinct Pair<Bytes, A>`).
+pub fn TypeArena.underlying_mut(mut a: TypeArena, tid: u32) -> u32 {
+    let cur = a.resolve(tid)
+    loop {
+        let next_opt: Option<u32> = match a.tys[cur.to_u64()] {
+            .Named(did, args) => match a.defs[did.to_u64()].kind {
+                .Distinct(base) => {
+                    if args.is_empty() || a.defs[did.to_u64()].type_param_vars.is_empty() {
+                        .Some(a.resolve(base))
+                    } else {
+                        let ac = Vec.with_capacity<u32>(args.len())
+                        for i in 0..args.len() { ac.push(args[i]) }
+                        .Some(a.resolve(a.subst_def_ty(did, ac.view_of(), base)))
+                    }
+                }
+                _ => .None
+            }
+            _ => .None
+        }
+        match next_opt {
+            .Some(nxt) => { cur = nxt }
+            .None => return cur,
         }
     }
 }
@@ -244,7 +314,19 @@ pub fn TypeArena.format_ty(a: TypeArena, tid: u32) -> str {
         .Pair(x, y) => "Pair<${a.format_ty(x)}, ${a.format_ty(y)}>"
         .Map(k, v) => "Map<${a.format_ty(k)}, ${a.format_ty(v)}>"
         .Option(e) => "Option<${a.format_ty(e)}>"
-        .Named(did, _) => a.defs[did.to_u64()].name.clone()
+        .Named(did, args) => {
+            let base = a.defs[did.to_u64()].name.clone()
+            if args.is_empty() {
+                base
+            } else {
+                let s = "${base}<"
+                for i in 0..args.len() {
+                    if i > 0u64 { s = "${s}, " }
+                    s = "${s}${a.format_ty(args[i])}"
+                }
+                "${s}>"
+            }
+        }
         .Fn { params: _, ret, failable } => {
             if failable {
                 "fn?(...) -> ${a.format_ty(ret)}"

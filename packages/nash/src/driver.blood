@@ -296,13 +296,13 @@ pub fn run_sources_tests_cached(
 }
 
 priv fn execute_compiled_fuzzes(
-    types: TypeArena,
+    mut types: TypeArena,
     compiled: [CompiledFuzz],
     cfg: FuzzConfig,
 ) -> Vec<FuzzRunResult> {
     let out = Vec.with_capacity<FuzzRunResult>(compiled.len())
     for i in 0..compiled.len() {
-        out.push(run_compiled_fuzz(compiled[i], types, cfg))
+        out.push(run_compiled_fuzz(compiled[i], mut types, cfg))
     }
     out
 }
@@ -315,7 +315,7 @@ pub fn run_source_fuzzes(
 ) -> Vec<FuzzRunResult> fails { CompileError } {
     let prog = check_source(src)?
     let (types, compiled) = compile_all_fuzzes(move prog, opts)?
-    execute_compiled_fuzzes(types, compiled, cfg)
+    execute_compiled_fuzzes(mut types, compiled, cfg)
 }
 
 /// Compile and run all `fuzz` properties across multiple Nash modules.
@@ -326,6 +326,319 @@ pub fn run_sources_fuzzes(
 ) -> Vec<FuzzRunResult> fails { CompileError } {
     let prog = check_sources(units)?
     let (types, compiled) = compile_all_fuzzes(move prog, opts)?
-    execute_compiled_fuzzes(types, compiled, cfg)
+    execute_compiled_fuzzes(mut types, compiled, cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Project & External `@author/package` Disk Loader + `nash.lock` Verification
+// ---------------------------------------------------------------------------
+
+priv fn normalize_disk_path(p: str) -> str {
+    std.path.OsPath.from_str(p).normalize().to_str_lossy()
+}
+
+priv fn cmp_str_asc(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+    }
+    if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
+}
+
+/// Compute a deterministic BLAKE2b-256 content hash over all source modules in a package
+/// (sorted lexicographically by canonical module path, independent of filesystem directory order).
+pub fn compute_package_source_hash(pkg_units: [SourceUnit]) -> str {
+    let n = pkg_units.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    // Insertion sort by module_path
+    let i: u64 = 1u64
+    while i < n {
+        let key = order[i]
+        let j = i
+        while j > 0u64 && cmp_str_asc(pkg_units[order[j - 1u64]].module_path, pkg_units[key].module_path) > 0i32 {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+        i += 1u64
+    }
+    let buf = Vec.new<u8>()
+    let hdr = std.bytes.of_str("nash-pkg-v1")
+    for k in 0..hdr.len() { buf.push(hdr[k]) }
+    buf.push(0u8)
+    for idx in 0..n {
+        let u_idx = order[idx]
+        let mp = std.bytes.of_str(pkg_units[u_idx].module_path)
+        let sb = std.bytes.of_str(pkg_units[u_idx].src)
+        for k in 0..mp.len() { buf.push(mp[k]) }
+        buf.push(0u8)
+        for k in 0..sb.len() { buf.push(sb[k]) }
+        buf.push(0u8)
+    }
+    blake2b_256_hex(buf)
+}
+
+/// Recursively collect `.nash` source files under `dir` using canonical `mod_prefix` (`~` or `@author/pkg`).
+pub fn collect_nash_files(dir: str, mod_prefix: str, mut units: Vec<SourceUnit>) needs { std.sys.Fs } fails { CompileError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory ${dir}").with_code("nash::io::list_failed"))
+    }
+    // Sort directory entries deterministically so module discovery order is reproducible across OSes.
+    let order = Vec.with_capacity<u64>(entries.len())
+    for i in 0..entries.len() { order.push(i) }
+    let si: u64 = 1u64
+    while si < entries.len() {
+        let key = order[si]
+        let j = si
+        while j > 0u64 && cmp_str_asc(entries[order[j - 1u64]].name, entries[key].name) > 0i32 {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+        si += 1u64
+    }
+    for oi in 0..order.len() {
+        let ei = order[oi]
+        let name = entries[ei].name.clone()
+        let full = std.path.join(dir, name)
+        if entries[ei].kind == .Dir {
+            collect_nash_files(full, "${mod_prefix}/${name}", mut units)?
+        } else if name.ends_with(".nash") {
+            let src = std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${full}").with_code("nash::io::read_failed"))
+                std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${full}").with_code("nash::io::invalid_utf8"))
+            }
+            let mod_path = if name == "mod.nash" {
+                mod_prefix.clone()
+            } else {
+                let stem_len = name.len() - 5u64
+                let stem = name[0..stem_len].clone()
+                "${mod_prefix}/${stem}"
+            }
+            units.push(SourceUnit { module_path: mod_path, src, file_path: full })
+        }
+    }
+}
+
+priv fn pkg_subpath(pkg_name: str) -> str {
+    // Strip leading `@` from `@author/pkg` -> `author/pkg`
+    if pkg_name.starts_with("@") {
+        return pkg_name[1..pkg_name.len()].clone()
+    }
+    pkg_name.clone()
+}
+
+priv fn dir_has_manifest(dir: str) -> bool needs { std.sys.Fs } {
+    let mp = std.path.join(dir, "nash.json")
+    std.sys.Fs.exists(mp) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn resolve_dep_dir(
+    root_dir: str,
+    owner_dir: str,
+    dep: DepEntry,
+    lock_opt: Option<NashLock>,
+) -> str needs { std.sys.Fs } fails { CompileError } {
+    // 1. Explicit `path` in `nash.json`
+    if dep.path != "" {
+        let candidate = if std.path.is_abs(dep.path) {
+            dep.path.clone()
+        } else {
+            std.path.join(owner_dir, dep.path)
+        }
+        let norm = normalize_disk_path(candidate)
+        if dir_has_manifest(norm) {
+            return norm
+        }
+        // Also allow version-only string specs (e.g. `"@acme/math": "0.1.0"`) to probe local package dirs
+        let sub = pkg_subpath(dep.name)
+        let p1 = normalize_disk_path(std.path.join(std.path.join(root_dir, ".nash/packages"), sub))
+        if dir_has_manifest(p1) { return p1 }
+        let p2 = normalize_disk_path(std.path.join(std.path.join(root_dir, "packages"), sub))
+        if dir_has_manifest(p2) { return p2 }
+        fail .Error(
+            Diag.new(Span.empty(), "external package `${dep.name}` not found at `${norm}`")
+                .with_code("nash::pkg::missing_dependency")
+                .with_help("ensure `${norm}/nash.json` exists or place the package under `.nash/packages/${sub}`"),
+        )
+    }
+    // 2. Lockfile `path` if present
+    match lock_opt {
+        .Some(lk) => {
+            let lp_path = {
+                let lp = lk.packages.get(dep.name) catch { NotFound => LockPackage { name: "", version: "", hash: "", path: "" } }
+                lp.path.clone()
+            }
+            if lp_path != "" {
+                let candidate = if std.path.is_abs(lp_path) {
+                    lp_path
+                } else {
+                    std.path.join(root_dir, lp_path)
+                }
+                let norm = normalize_disk_path(candidate)
+                if dir_has_manifest(norm) { return norm }
+            }
+        }
+        .None => {}
+    }
+    // 3. Local package cache directories `.nash/packages/<author>/<pkg>` and `packages/<author>/<pkg>`
+    let sub = pkg_subpath(dep.name)
+    let p1 = normalize_disk_path(std.path.join(std.path.join(root_dir, ".nash/packages"), sub))
+    if dir_has_manifest(p1) { return p1 }
+    let p2 = normalize_disk_path(std.path.join(std.path.join(root_dir, "packages"), sub))
+    if dir_has_manifest(p2) { return p2 }
+    fail .Error(
+        Diag.new(Span.empty(), "cannot locate external package `${dep.name}` on disk")
+            .with_code("nash::pkg::missing_dependency")
+            .with_help("specify a `\"path\"` for `${dep.name}` in `nash.json` or vendor it under `.nash/packages/${sub}` or `packages/${sub}`"),
+    )
+}
+
+priv fn load_dependencies_recursive(
+    root_dir: str,
+    owner_dir: str,
+    deps: [DepEntry],
+    lock_opt: Option<NashLock>,
+    mut loaded_pkgs: Map<str, str>,
+    mut loading_stack: Vec<str>,
+    mut units: Vec<SourceUnit>,
+) needs { std.sys.Fs } fails { CompileError } {
+    for di in 0..deps.len() {
+        let pkg_name = deps[di].name.clone()
+        // Static cycle detection across package dependency graph
+        for si in 0..loading_stack.len() {
+            if loading_stack[si] == pkg_name {
+                fail .Error(
+                    Diag.new(Span.empty(), "cyclic package dependency involving `${pkg_name}`")
+                        .with_code("nash::pkg::dependency_cycle")
+                        .with_help("break the circular dependency in `nash.json`"),
+                )
+            }
+        }
+        let dep_dir = resolve_dep_dir(root_dir, owner_dir, deps[di], lock_opt)?
+        match loaded_pkgs.get_view(pkg_name) {
+            .Some(prev_dir) => {
+                if prev_dir != dep_dir {
+                    fail .Error(
+                        Diag.new(Span.empty(), "conflicting paths for external package `${pkg_name}`: `${prev_dir}` vs `${dep_dir}`")
+                            .with_code("nash::pkg::conflicting_dependency")
+                            .with_help("point all references to `${pkg_name}` to the same package directory"),
+                    )
+                }
+                continue
+            }
+            .None => {}
+        }
+
+        let dep_cfg_path = std.path.join(dep_dir, "nash.json")
+        let dep_cfg_text = std.sys.Fs.read_text(dep_cfg_path) catch {
+            std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${dep_cfg_path}").with_code("nash::pkg::missing_dependency"))
+            std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${dep_cfg_path}").with_code("nash::io::invalid_utf8"))
+        }
+        let dep_cfg = NashConfig.from_json(dep_cfg_text)?
+        let dep_src_dir = std.path.join(dep_dir, dep_cfg.src)
+        let pkg_units = Vec.new<SourceUnit>()
+        collect_nash_files(dep_src_dir, pkg_name, mut pkg_units)?
+
+        // Verify optional content hash against `nash.json` and `nash.lock`
+        let actual_hash = compute_package_source_hash(pkg_units)
+        if deps[di].hash != "" && deps[di].hash != actual_hash {
+            fail .Error(
+                Diag.new(Span.empty(), "content hash mismatch for `${pkg_name}`: `nash.json` pins `${deps[di].hash}`, found `${actual_hash}`")
+                    .with_code("nash::pkg::lock_hash_mismatch")
+                    .with_help("update the pinned hash or restore the expected package sources"),
+            )
+        }
+        match lock_opt {
+            .Some(lk) => {
+                let pinned = {
+                    let lp = lk.packages.get(pkg_name) catch { NotFound => LockPackage { name: "", version: "", hash: "", path: "" } }
+                    lp.hash.clone()
+                }
+                if pinned != "" && pinned != actual_hash {
+                    fail .Error(
+                        Diag.new(Span.empty(), "content hash mismatch for `${pkg_name}`: `nash.lock` pins `${pinned}`, found `${actual_hash}`")
+                            .with_code("nash::pkg::lock_hash_mismatch")
+                            .with_help("update `nash.lock` or restore the expected package sources"),
+                    )
+                }
+            }
+            .None => {}
+        }
+
+        loaded_pkgs.insert(pkg_name.clone(), dep_dir.clone())
+        for ui in 0..pkg_units.len() {
+            units.push(SourceUnit {
+                module_path: pkg_units[ui].module_path.clone(),
+                src: pkg_units[ui].src.clone(),
+                file_path: pkg_units[ui].file_path.clone(),
+            })
+        }
+
+        loading_stack.push(pkg_name)
+        load_dependencies_recursive(
+            root_dir,
+            dep_dir,
+            dep_cfg.dep_entries.view_of(),
+            lock_opt,
+            mut loaded_pkgs,
+            mut loading_stack,
+            mut units,
+        )?
+        if !loading_stack.is_empty() {
+            loading_stack.truncate(loading_stack.len() - 1u64)
+        }
+    }
+}
+
+/// Load a Nash project directory containing `nash.json`, optional `nash.lock`,
+/// all `<src>/**/*.nash` root modules (`~`), and all transitive external `@author/package`
+/// dependencies declared in `nash.json`.
+pub fn load_project_dir(dir: str) -> (NashConfig, Vec<SourceUnit>) needs { std.sys.Fs } fails { CompileError } {
+    let norm_root = normalize_disk_path(dir)
+    let cfg_path = std.path.join(norm_root, "nash.json")
+    let cfg_text = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${cfg_path}").with_code("nash::io::read_failed").with_help("ensure `nash.json` exists in `${dir}` or pass a `.nash` file path directly"))
+        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${cfg_path}").with_code("nash::io::invalid_utf8"))
+    }
+    let cfg = NashConfig.from_json(cfg_text)?
+
+    // Parse optional `nash.lock` if present in project root
+    let lock_path = std.path.join(norm_root, "nash.lock")
+    let lock_exists = std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false }
+    let lock_opt: Option<NashLock> = if lock_exists {
+        let lock_text = std.sys.Fs.read_text(lock_path) catch {
+            std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${lock_path}").with_code("nash::io::read_failed"))
+            std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${lock_path}").with_code("nash::io::invalid_utf8"))
+        }
+        .Some(NashLock.from_json(lock_text)?)
+    } else {
+        .None
+    }
+
+    let src_dir = std.path.join(norm_root, cfg.src)
+    let units = Vec.new<SourceUnit>()
+    collect_nash_files(src_dir, "~", mut units)?
+
+    let loaded_pkgs = Map.new<str, str>()
+    let loading_stack = Vec.new<str>()
+    if is_valid_pkg_name(cfg.name) {
+        loading_stack.push(cfg.name.clone())
+    }
+    load_dependencies_recursive(
+        norm_root,
+        norm_root,
+        cfg.dep_entries.view_of(),
+        lock_opt,
+        mut loaded_pkgs,
+        mut loading_stack,
+        mut units,
+    )?
+
+    (cfg, units)
 }
 

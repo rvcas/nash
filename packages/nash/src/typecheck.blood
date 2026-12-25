@@ -382,14 +382,20 @@ priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_m
         // Local module type def
         let cur_path = c.modules[mod_idx].parsed.module_path.clone()
         match c.find_type_def(cur_path, name) {
-            .Some(did) => return c.types.alloc(.Named(did, r_args))
+            .Some(did) => {
+                c.check_type_arg_arity(did, r_args.len(), span)?
+                return c.types.alloc(.Named(did, r_args))
+            }
             .None => {}
         }
         // Explicitly imported type
         match c.find_imported_sym(mod_idx, name) {
             .Some((_, src_mod, orig)) => {
                 match c.find_type_def(src_mod, orig) {
-                    .Some(did) => return c.types.alloc(.Named(did, r_args))
+                    .Some(did) => {
+                        c.check_type_arg_arity(did, r_args.len(), span)?
+                        return c.types.alloc(.Named(did, r_args))
+                    }
                     .None => {}
                 }
             }
@@ -408,12 +414,59 @@ priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_m
             if full_path == "crypto/bls12_381/g2" && tname == "G2" { return TY_NASH_BLS_G2 }
             if full_path == "crypto/bls12_381" && tname == "MlResult" { return TY_NASH_BLS_ML }
             match c.resolve_pub_type_in_module(full_path, tname) {
-                .Some(did) => return c.types.alloc(.Named(did, r_args))
+                .Some(did) => {
+                    c.check_type_arg_arity(did, r_args.len(), span)?
+                    return c.types.alloc(.Named(did, r_args))
+                }
                 .None => fail diag_err(span, "nash::resolve::unknown_type", "type `${tname}` not found or private in `${full_path}`", "type not found or private in `${full_path}`").with_help("check the type name or mark it `pub type` in `${full_path}`")
             }
         }
         .None => fail diag_err(span, "nash::resolve::unknown_namespace", "unknown module namespace `${ns_segs[0]}`", "namespace `${ns_segs[0]}` is not imported")
     }
+}
+
+priv fn Checker.check_type_arg_arity(c: Checker, did: u32, got: u64, span: Span) fails { CompileError } {
+    let expected = c.types.defs[did.to_u64()].type_params.len()
+    if got != expected {
+        let tname = c.types.defs[did.to_u64()].name.clone()
+        fail diag_err(
+            span,
+            "nash::type::type_arg_arity",
+            "type `${tname}` expects ${std.text.show(expected)} type argument(s), found ${std.text.show(got)}",
+            "expected ${std.text.show(expected)} type argument(s)",
+        )
+    }
+}
+
+/// Allocate fresh type variables for `did`'s declared type parameters and return
+/// `(Named(did, fresh_args), subst_map)`.
+priv fn Checker.instantiate_def_fresh(mut c: Checker, did: u32) -> (u32, Map<u32, u32>) {
+    let ntp = c.types.defs[did.to_u64()].type_param_vars.len()
+    let subst = Map.new<u32, u32>()
+    let fresh_args = Vec.with_capacity<u32>(ntp)
+    for k in 0..ntp {
+        let vid = c.types.defs[did.to_u64()].type_param_vars[k]
+        let fv = c.types.fresh_var()
+        subst.insert(vid, fv)
+        fresh_args.push(fv)
+    }
+    let rty = c.types.alloc(.Named(did, fresh_args))
+    (rty, subst)
+}
+
+/// Instantiate a constructor's field types and result type with fresh type variables for `did`.
+priv fn Checker.instantiate_ctor(mut c: Checker, did: u32, raw_ftys: [u32]) -> (Vec<u32>, u32) {
+    let (rty, subst) = c.instantiate_def_fresh(did)
+    if c.types.defs[did.to_u64()].type_param_vars.is_empty() {
+        let out = Vec.with_capacity<u32>(raw_ftys.len())
+        for i in 0..raw_ftys.len() { out.push(raw_ftys[i]) }
+        return (out, rty)
+    }
+    let out = Vec.with_capacity<u32>(raw_ftys.len())
+    for i in 0..raw_ftys.len() {
+        out.push(c.types.instantiate_ty(raw_ftys[i], subst))
+    }
+    (out, rty)
 }
 
 /// Resolve constructor `(def_id, variant_tag, field_tys, result_ty)` from a `::` path.
@@ -454,15 +507,15 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
             .Some(did) => {
                 match c.types.defs[did.to_u64()].kind {
                     .Distinct(base) => {
-                        let fs = Vec.new<u32>()
-                        fs.push(base)
-                        let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+                        let raw_fs = Vec.with_capacity<u32>(1)
+                        raw_fs.push(base)
+                        let (fs, rty) = c.instantiate_ctor(did, raw_fs.view_of())
                         return (.DistinctWrap(did), fs, rty)
                     }
                     .Record(fields) => {
-                        let fs = Vec.with_capacity<u32>(fields.len())
-                        for i in 0..fields.len() { fs.push(fields[i].ty) }
-                        let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+                        let raw_fs = Vec.with_capacity<u32>(fields.len())
+                        for i in 0..fields.len() { raw_fs.push(fields[i].ty) }
+                        let (fs, rty) = c.instantiate_ctor(did, raw_fs.view_of())
                         return (.Ctor(did, 0u64), fs, rty)
                     }
                     .Enum(_) => {}
@@ -477,12 +530,12 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
                     .Enum(vars) => {
                         for v in 0..vars.len() {
                             if vars[v].name == cname {
-                                let fs = Vec.with_capacity<u32>(vars[v].fields.len())
+                                let raw_fs = Vec.with_capacity<u32>(vars[v].fields.len())
                                 for fi in 0..vars[v].fields.len() {
-                                    fs.push(vars[v].fields[fi].ty)
+                                    raw_fs.push(vars[v].fields[fi].ty)
                                 }
                                 let tag = vars[v].tag
-                                let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                let (fs, rty) = c.instantiate_ctor(d.to_u32(), raw_fs.view_of())
                                 return (.Ctor(d.to_u32(), tag), fs, rty)
                             }
                         }
@@ -499,21 +552,21 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
                         match c.types.defs[d].kind {
                             .Distinct(base) => {
                                 if c.types.defs[d].name == orig {
-                                    let fs = Vec.new<u32>()
-                                    fs.push(base)
-                                    let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                    let raw_fs = Vec.with_capacity<u32>(1)
+                                    raw_fs.push(base)
+                                    let (fs, rty) = c.instantiate_ctor(d.to_u32(), raw_fs.view_of())
                                     return (.DistinctWrap(d.to_u32()), fs, rty)
                                 }
                             }
                             .Enum(vars) => {
                                 for v in 0..vars.len() {
                                     if vars[v].name == orig {
-                                        let fs = Vec.with_capacity<u32>(vars[v].fields.len())
+                                        let raw_fs = Vec.with_capacity<u32>(vars[v].fields.len())
                                         for fi in 0..vars[v].fields.len() {
-                                            fs.push(vars[v].fields[fi].ty)
+                                            raw_fs.push(vars[v].fields[fi].ty)
                                         }
                                         let tag = vars[v].tag
-                                        let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                        let (fs, rty) = c.instantiate_ctor(d.to_u32(), raw_fs.view_of())
                                         return (.Ctor(d.to_u32(), tag), fs, rty)
                                     }
                                 }
@@ -551,21 +604,21 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
                         match c.types.defs[d].kind {
                             .Distinct(base) => {
                                 if c.types.defs[d].name == var_name {
-                                    let fs = Vec.new<u32>()
-                                    fs.push(base)
-                                    let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                    let raw_fs = Vec.with_capacity<u32>(1)
+                                    raw_fs.push(base)
+                                    let (fs, rty) = c.instantiate_ctor(d.to_u32(), raw_fs.view_of())
                                     return (.DistinctWrap(d.to_u32()), fs, rty)
                                 }
                             }
                             .Enum(vars) => {
                                 for v in 0..vars.len() {
                                     if vars[v].name == var_name {
-                                        let fs = Vec.with_capacity<u32>(vars[v].fields.len())
+                                        let raw_fs = Vec.with_capacity<u32>(vars[v].fields.len())
                                         for fi in 0..vars[v].fields.len() {
-                                            fs.push(vars[v].fields[fi].ty)
+                                            raw_fs.push(vars[v].fields[fi].ty)
                                         }
                                         let tag = vars[v].tag
-                                        let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                        let (fs, rty) = c.instantiate_ctor(d.to_u32(), raw_fs.view_of())
                                         return (.Ctor(d.to_u32(), tag), fs, rty)
                                     }
                                 }
@@ -577,9 +630,9 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
                 match c.resolve_pub_type_in_module(fp, var_name) {
                     .Some(did) => match c.types.defs[did.to_u64()].kind {
                         .Distinct(base) => {
-                            let fs = Vec.new<u32>()
-                            fs.push(base)
-                            let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+                            let raw_fs = Vec.with_capacity<u32>(1)
+                            raw_fs.push(base)
+                            let (fs, rty) = c.instantiate_ctor(did, raw_fs.view_of())
                             return (.DistinctWrap(did), fs, rty)
                         }
                         _ => {}
@@ -610,12 +663,12 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
                 .Enum(vars) => {
                     for v in 0..vars.len() {
                         if vars[v].name == var_name {
-                            let fs = Vec.with_capacity<u32>(vars[v].fields.len())
+                            let raw_fs = Vec.with_capacity<u32>(vars[v].fields.len())
                             for fi in 0..vars[v].fields.len() {
-                                fs.push(vars[v].fields[fi].ty)
+                                raw_fs.push(vars[v].fields[fi].ty)
                             }
                             let tag = vars[v].tag
-                            let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
+                            let (fs, rty) = c.instantiate_ctor(did, raw_fs.view_of())
                             return (.Ctor(did, tag), fs, rty)
                         }
                     }
@@ -697,14 +750,57 @@ pub fn check_modules(move parsed_mods: Vec<ParsedModule>) -> CheckedProgram fail
     }
 }
 
+/// Compute the package root prefix for `mod_path`:
+/// - `"~"` or `"~/..."` -> `"~"`
+/// - `"@author/pkg"` or `"@author/pkg/..."` -> `"@author/pkg"`
+priv fn package_root_of(mod_path: str) -> str {
+    if !mod_path.starts_with("@") {
+        return "~"
+    }
+    let bs = std.bytes.of_str(mod_path)
+    let slashes: u32 = 0u32
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 {
+            slashes += 1u32
+            if slashes == 2u32 {
+                return mod_path[0..i].clone()
+            }
+        }
+    }
+    mod_path.clone()
+}
+
+/// Resolve an import's `(root, raw_path)` relative to the importing module's package root.
+/// Inside an external package `@acme/math`, `import ~/vec` resolves to `@acme/math/vec`
+/// and `import ~` resolves to `@acme/math`.
+priv fn resolve_import_path(importer_mod_path: str, root: ImportRoot, raw_path: str) -> (ImportRoot, str) {
+    if root != .Local {
+        return (root, raw_path.clone())
+    }
+    let pkg_root = package_root_of(importer_mod_path)
+    if pkg_root == "~" {
+        return (.Local, raw_path.clone())
+    }
+    if raw_path == "~" {
+        return (.External, pkg_root)
+    }
+    if raw_path.starts_with("~/") {
+        let rest = raw_path[1..raw_path.len()].clone()
+        return (.External, "${pkg_root}${rest}")
+    }
+    (.Local, raw_path.clone())
+}
+
 priv fn Checker.resolve_all_imports(mut c: Checker) fails { CompileError } {
     // Pass A: Validate roots and register direct namespaces (`.Module`, `.Alias`) with `is_pub`.
     for m in 0..c.modules.len() {
+        let importer_path = c.modules[m].parsed.module_path.clone()
         let n_imp = c.modules[m].parsed.imports.len()
         for ii in 0..n_imp {
             let is_pub = c.modules[m].parsed.imports[ii].is_pub
-            let root = c.modules[m].parsed.imports[ii].root
-            let path = c.modules[m].parsed.imports[ii].path.clone()
+            let raw_root = c.modules[m].parsed.imports[ii].root
+            let raw_path = c.modules[m].parsed.imports[ii].path.clone()
+            let (root, path) = resolve_import_path(importer_path, raw_root, raw_path)
             let kind = c.modules[m].parsed.imports[ii].kind
             let alias = c.modules[m].parsed.imports[ii].alias.clone()
             let sp = c.modules[m].parsed.imports[ii].span
@@ -744,11 +840,13 @@ priv fn Checker.resolve_all_imports(mut c: Checker) fails { CompileError } {
         let changed = false
         let is_final = round + 1u64 == max_rounds
         for m in 0..c.modules.len() {
+            let importer_path = c.modules[m].parsed.module_path.clone()
             let n_imp = c.modules[m].parsed.imports.len()
             for ii in 0..n_imp {
                 let is_pub = c.modules[m].parsed.imports[ii].is_pub
-                let root = c.modules[m].parsed.imports[ii].root
-                let path = c.modules[m].parsed.imports[ii].path.clone()
+                let raw_root = c.modules[m].parsed.imports[ii].root
+                let raw_path = c.modules[m].parsed.imports[ii].path.clone()
+                let (root, path) = resolve_import_path(importer_path, raw_root, raw_path)
                 let kind = c.modules[m].parsed.imports[ii].kind
                 let sp = c.modules[m].parsed.imports[ii].span
 
@@ -975,6 +1073,7 @@ priv fn Checker.register_type_headers(mut c: Checker) {
                 is_pub,
                 layout,
                 type_params: tps,
+                type_param_vars: Vec.new<u32>(),
                 kind: .Record(Vec.new<ResolvedField>()),
             })
         }
@@ -988,11 +1087,17 @@ priv fn Checker.resolve_type_bodies(mut c: Checker) fails { CompileError } {
         for ti in 0..nt {
             let tp_map = Map.new<str, u32>()
             let ntp = c.modules[m].parsed.types[ti].type_params.len()
+            let tp_vars = Vec.with_capacity<u32>(ntp)
             for k in 0..ntp {
                 let tp_name = c.modules[m].parsed.types[ti].type_params[k].clone()
                 let tv = c.types.fresh_var()
+                match c.types.tys[tv.to_u64()] {
+                    .Var(vid) => tp_vars.push(vid)
+                    _ => {}
+                }
                 tp_map.insert(move tp_name, tv)
             }
+            c.types.defs[did].type_param_vars = tp_vars
 
             let kind = match c.modules[m].parsed.types[ti].body {
                 .Distinct(base_te) => {
@@ -1817,24 +1922,33 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
 
             // Record field access
             let (tty, tfail) = c.check_expr(target)?
-            let ur = c.types.underlying(tty)
+            let ur = c.types.underlying_mut(tty)
             match c.types.tys[ur.to_u64()] {
-                .Named(did, _) => {
-                    match c.types.defs[did.to_u64()].kind {
+                .Named(did, args) => {
+                    let ac = Vec.with_capacity<u32>(args.len())
+                    for ai in 0..args.len() { ac.push(args[ai]) }
+                    let found_field: Option<(u64, u32)> = match c.types.defs[did.to_u64()].kind {
                         .Record(fields) => {
                             for fi in 0..fields.len() {
                                 if fields[fi].name == fname {
-                                    let fty = fields[fi].ty
-                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                    c.modules[m].expr_meta[expr_id.to_u64()].failable = tfail
-                                    c.modules[m].expr_meta[expr_id.to_u64()].field_idx = fi.to_u32()
-                                    c.modules[m].expr_meta[expr_id.to_u64()].owner_def = did
-                                    return (fty, tfail)
+                                    break .Some((fi, fields[fi].ty))
                                 }
+                            } else {
+                                .None
                             }
-                            fail diag_err(span, "nash::type::unknown_field", "record `${c.types.defs[did.to_u64()].name}` has no field `${fname}`", "unknown field `${fname}`")
                         }
                         _ => fail diag_err(span, "nash::type::not_a_record", "cannot access field `${fname}` on non-record type `${c.types.format_ty(tty)}`", "not a record type")
+                    }
+                    match found_field {
+                        .Some((fi, raw_fty)) => {
+                            let fty = c.types.subst_def_ty(did, ac.view_of(), raw_fty)
+                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                            c.modules[m].expr_meta[expr_id.to_u64()].failable = tfail
+                            c.modules[m].expr_meta[expr_id.to_u64()].field_idx = fi.to_u32()
+                            c.modules[m].expr_meta[expr_id.to_u64()].owner_def = did
+                            return (fty, tfail)
+                        }
+                        .None => fail diag_err(span, "nash::type::unknown_field", "record `${c.types.defs[did.to_u64()].name}` has no field `${fname}`", "unknown field `${fname}`")
                     }
                 }
                 _ => fail diag_err(span, "nash::type::no_field_access", "cannot access field `${fname}` on type `${c.types.format_ty(tty)}`", "field access is not supported on this type")
@@ -2091,11 +2205,18 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             if fnames.len() != def_fields.len() {
                 fail diag_err(span, "nash::type::record_field_count", "record `${tname}` expects ${std.text.show(def_fields.len())} field(s), got ${std.text.show(fnames.len())}", "expected ${std.text.show(def_fields.len())} field(s)")
             }
+            let (rty, subst) = c.instantiate_def_fresh(did)
+            let has_tp = !c.types.defs[did.to_u64()].type_param_vars.is_empty()
             for i in 0..fnames.len() {
                 let found = for j in 0..def_fields.len() {
                     if def_fields[j].name == fnames[i] {
                         let (vty, vf) = c.check_expr(fvals[i])?
-                        c.types.unify(def_fields[j].ty, vty, span)?
+                        let expected_fty = if has_tp {
+                            c.types.instantiate_ty(def_fields[j].ty, subst)
+                        } else {
+                            def_fields[j].ty
+                        }
+                        c.types.unify(expected_fty, vty, span)?
                         if vf { any_fail = true }
                         break true
                     }
@@ -2106,7 +2227,6 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     fail diag_err(span, "nash::type::unknown_field", "unknown field `${fnames[i]}` on record `${tname}`", "no such field on `${tname}`")
                 }
             }
-            let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
             c.modules[m].expr_meta[expr_id.to_u64()].ty = rty
             c.modules[m].expr_meta[expr_id.to_u64()].failable = any_fail
             c.modules[m].expr_meta[expr_id.to_u64()].owner_def = did
@@ -2121,9 +2241,13 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 fvals.push(fields[i].value)
             }
             let (tty, tfail) = c.check_expr(target)?
-            let ur = c.types.underlying(tty)
-            let did = match c.types.tys[ur.to_u64()] {
-                .Named(d, _) => d
+            let ur = c.types.underlying_mut(tty)
+            let (did, targs) = match c.types.tys[ur.to_u64()] {
+                .Named(d, args) => {
+                    let ac = Vec.with_capacity<u32>(args.len())
+                    for ai in 0..args.len() { ac.push(args[ai]) }
+                    (d, ac)
+                }
                 _ => fail diag_err(span, "nash::type::not_a_record", "cannot apply record update to non-record type `${c.types.format_ty(tty)}`", "expected a record value here")
             }
             let tname = c.types.defs[did.to_u64()].name.clone()
@@ -2142,7 +2266,8 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 let found = for j in 0..def_fields.len() {
                     if def_fields[j].name == fnames[i] {
                         let (vty, vf) = c.check_expr(fvals[i])?
-                        c.types.unify(def_fields[j].ty, vty, span)?
+                        let expected_fty = c.types.subst_def_ty(did, targs.view_of(), def_fields[j].ty)
+                        c.types.unify(expected_fty, vty, span)?
                         if vf { any_fail = true }
                         break true
                     }

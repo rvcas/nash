@@ -188,13 +188,13 @@ priv fn gen_value_data(mut rng: SplitMix64, size: u64) -> FuzzData {
 }
 
 priv fn gen_fuzz_data(
-    types: TypeArena,
+    mut types: TypeArena,
     ty: u32,
     mut rng: SplitMix64,
     size: u64,
     depth: u32,
 ) -> FuzzData {
-    let u = types.underlying(ty)
+    let u = types.underlying_mut(ty)
     match types.tys[u.to_u64()] {
         .Int => .I(gen_int_val(mut rng, size))
         .Bytes => .B(gen_bytes_val(mut rng, size))
@@ -213,7 +213,7 @@ priv fn gen_fuzz_data(
             let len = rng.next_range(max_len + 1u64)
             let elems = Vec.with_capacity<FuzzData>(len)
             for _ in 0..len {
-                elems.push(gen_fuzz_data(types, elem_ty, mut rng, size, depth + 1u32))
+                elems.push(gen_fuzz_data(mut types, elem_ty, mut rng, size, depth + 1u32))
             }
             .List(elems)
         }
@@ -222,14 +222,14 @@ priv fn gen_fuzz_data(
                 .Constr(1u64, Vec.new<FuzzData>())
             } else {
                 let fs = Vec.with_capacity<FuzzData>(1)
-                fs.push(gen_fuzz_data(types, inner_ty, mut rng, size, depth + 1u32))
+                fs.push(gen_fuzz_data(mut types, inner_ty, mut rng, size, depth + 1u32))
                 .Constr(0u64, fs)
             }
         }
         .Pair(a, b) => {
             let fs = Vec.with_capacity<FuzzData>(2)
-            fs.push(gen_fuzz_data(types, a, mut rng, size, depth + 1u32))
-            fs.push(gen_fuzz_data(types, b, mut rng, size, depth + 1u32))
+            fs.push(gen_fuzz_data(mut types, a, mut rng, size, depth + 1u32))
+            fs.push(gen_fuzz_data(mut types, b, mut rng, size, depth + 1u32))
             .Constr(0u64, fs)
         }
         .Map(k, v) => {
@@ -237,60 +237,94 @@ priv fn gen_fuzz_data(
             let n = if depth >= 4u32 { 0u64 } else { rng.next_range(max_len + 1u64) }
             let entries = Vec.with_capacity<(FuzzData, FuzzData)>(n)
             for _ in 0..n {
-                let kd = gen_fuzz_data(types, k, mut rng, size, depth + 1u32)
-                let vd = gen_fuzz_data(types, v, mut rng, size, depth + 1u32)
+                let kd = gen_fuzz_data(mut types, k, mut rng, size, depth + 1u32)
+                let vd = gen_fuzz_data(mut types, v, mut rng, size, depth + 1u32)
                 entries.push((kd, vd))
             }
             .Map(entries)
         }
-        .Named(did, _) => {
+        .Named(did, args) => {
+            let targs = Vec.with_capacity<u32>(args.len())
+            for ai in 0..args.len() { targs.push(args[ai]) }
             let layout = types.defs[did.to_u64()].layout
-            match types.defs[did.to_u64()].kind {
-                .Distinct(base) => gen_fuzz_data(types, base, mut rng, size, depth)
-                .Record(fields) => {
-                    if layout == .Transparent && !fields.is_empty() {
-                        return gen_fuzz_data(types, fields[0].ty, mut rng, size, depth + 1u32)
-                    }
-                    if layout == .MapLayout {
-                        let entries = Vec.with_capacity<(FuzzData, FuzzData)>(fields.len())
-                        for fi in 0..fields.len() {
-                            let kf = FuzzData.B(std.bytes.of_str(fields[fi].name))
-                            let vf = gen_fuzz_data(types, fields[fi].ty, mut rng, size, depth + 1u32)
-                            entries.push((kf, vf))
-                        }
-                        return .Map(entries)
-                    }
-                    let fs = Vec.with_capacity<FuzzData>(fields.len())
-                    for fi in 0..fields.len() {
-                        fs.push(gen_fuzz_data(types, fields[fi].ty, mut rng, size, depth + 1u32))
-                    }
-                    if layout == .ListLayout {
-                        .List(fs)
-                    } else {
-                        .Constr(0u64, fs)
-                    }
+            let kind_tag: u8 = match types.defs[did.to_u64()].kind {
+                .Distinct(_) => 0u8
+                .Record(_) => 1u8
+                .Enum(_) => 2u8
+            }
+            if kind_tag == 0u8 {
+                let raw_base = match types.defs[did.to_u64()].kind {
+                    .Distinct(b) => b
+                    _ => TY_NASH_DATA
                 }
+                let sub_base = types.subst_def_ty(did, targs.view_of(), raw_base)
+                return gen_fuzz_data(mut types, sub_base, mut rng, size, depth)
+            }
+            if kind_tag == 1u8 {
+                let (fnames, raw_ftys) = match types.defs[did.to_u64()].kind {
+                    .Record(fields) => {
+                        let ns = Vec.with_capacity<str>(fields.len())
+                        let ts = Vec.with_capacity<u32>(fields.len())
+                        for fi in 0..fields.len() {
+                            ns.push(fields[fi].name.clone())
+                            ts.push(fields[fi].ty)
+                        }
+                        (ns, ts)
+                    }
+                    _ => (Vec.new<str>(), Vec.new<u32>())
+                }
+                let ftys = Vec.with_capacity<u32>(raw_ftys.len())
+                for fi in 0..raw_ftys.len() {
+                    ftys.push(types.subst_def_ty(did, targs.view_of(), raw_ftys[fi]))
+                }
+                if layout == .Transparent && !ftys.is_empty() {
+                    return gen_fuzz_data(mut types, ftys[0], mut rng, size, depth + 1u32)
+                }
+                if layout == .MapLayout {
+                    let entries = Vec.with_capacity<(FuzzData, FuzzData)>(ftys.len())
+                    for fi in 0..ftys.len() {
+                        let kf = FuzzData.B(std.bytes.of_str(fnames[fi]))
+                        let vf = gen_fuzz_data(mut types, ftys[fi], mut rng, size, depth + 1u32)
+                        entries.push((kf, vf))
+                    }
+                    return .Map(entries)
+                }
+                let fs = Vec.with_capacity<FuzzData>(ftys.len())
+                for fi in 0..ftys.len() {
+                    fs.push(gen_fuzz_data(mut types, ftys[fi], mut rng, size, depth + 1u32))
+                }
+                if layout == .ListLayout {
+                    return .List(fs)
+                }
+                return .Constr(0u64, fs)
+            }
+            let (chosen, raw_ftys) = match types.defs[did.to_u64()].kind {
                 .Enum(vars) => {
                     if vars.is_empty() {
                         return .Constr(0u64, Vec.new<FuzzData>())
                     }
-                    let chosen = rng.next_range(vars.len())
+                    let ch = rng.next_range(vars.len())
                     if depth >= 4u32 {
                         for vi in 0..vars.len() {
                             if vars[vi].fields.is_empty() {
-                                chosen = vi
+                                ch = vi
                                 break
                             }
                         }
                     }
-                    let nf = vars[chosen].fields.len()
-                    let fs = Vec.with_capacity<FuzzData>(nf)
-                    for fi in 0..nf {
-                        fs.push(gen_fuzz_data(types, vars[chosen].fields[fi].ty, mut rng, size, depth + 1u32))
-                    }
-                    .Constr(chosen, fs)
+                    let nf = vars[ch].fields.len()
+                    let ts = Vec.with_capacity<u32>(nf)
+                    for fi in 0..nf { ts.push(vars[ch].fields[fi].ty) }
+                    (ch, ts)
                 }
+                _ => (0u64, Vec.new<u32>())
             }
+            let fs = Vec.with_capacity<FuzzData>(raw_ftys.len())
+            for fi in 0..raw_ftys.len() {
+                let fty = types.subst_def_ty(did, targs.view_of(), raw_ftys[fi])
+                fs.push(gen_fuzz_data(mut types, fty, mut rng, size, depth + 1u32))
+            }
+            .Constr(chosen, fs)
         }
         .Data => {
             let k = if depth >= 3u32 { rng.next_range(2u64) } else { rng.next_range(4u64) }
@@ -301,13 +335,13 @@ priv fn gen_fuzz_data(
             } else if k == 2u64 {
                 let len = rng.next_range(3u64)
                 let xs = Vec.with_capacity<FuzzData>(len)
-                for _ in 0..len { xs.push(gen_fuzz_data(types, TY_NASH_DATA, mut rng, size, depth + 1u32)) }
+                for _ in 0..len { xs.push(gen_fuzz_data(mut types, TY_NASH_DATA, mut rng, size, depth + 1u32)) }
                 .List(xs)
             } else {
                 let tag = rng.next_range(3u64)
                 let len = rng.next_range(3u64)
                 let fs = Vec.with_capacity<FuzzData>(len)
-                for _ in 0..len { fs.push(gen_fuzz_data(types, TY_NASH_DATA, mut rng, size, depth + 1u32)) }
+                for _ in 0..len { fs.push(gen_fuzz_data(mut types, TY_NASH_DATA, mut rng, size, depth + 1u32)) }
                 .Constr(tag, fs)
             }
         }
@@ -319,19 +353,33 @@ priv fn gen_fuzz_data(
 // Type-Preserving Counterexample Shrinking
 // ---------------------------------------------------------------------------
 
-priv fn shrink_data_candidates(d: FuzzData, types: TypeArena, ty: u32) -> Vec<FuzzData> {
+priv fn shrink_data_candidates(d: FuzzData, mut types: TypeArena, ty: u32) -> Vec<FuzzData> {
     let cands = Vec.new<FuzzData>()
-    let u = types.underlying(ty)
-    match types.tys[u.to_u64()] {
-        .Named(did, _) => {
+    let u = types.underlying_mut(ty)
+    let trans_inner: Option<u32> = match types.tys[u.to_u64()] {
+        .Named(did, args) => {
             if types.defs[did.to_u64()].layout == .Transparent {
-                match types.defs[did.to_u64()].kind {
-                    .Record(fs) if !fs.is_empty() => return shrink_data_candidates(d, types, fs[0].ty)
-                    _ => {}
+                let raw_inner: Option<u32> = match types.defs[did.to_u64()].kind {
+                    .Record(fs) if !fs.is_empty() => .Some(fs[0].ty)
+                    _ => .None
                 }
+                match raw_inner {
+                    .Some(ri) => {
+                        let ac = Vec.with_capacity<u32>(args.len())
+                        for ai in 0..args.len() { ac.push(args[ai]) }
+                        .Some(types.subst_def_ty(did, ac.view_of(), ri))
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
             }
         }
-        _ => {}
+        _ => .None
+    }
+    match trans_inner {
+        .Some(inner_ty) => return shrink_data_candidates(d, mut types, inner_ty)
+        .None => {}
     }
 
     // Value maps must remain valid canonical Value CBOR maps when shrunk
@@ -398,7 +446,7 @@ priv fn shrink_data_candidates(d: FuzzData, types: TypeArena, ty: u32) -> Vec<Fu
                         }
                     }
                     for i in 0..xs.len() {
-                        let ecands = shrink_data_candidates(xs[i], types, elem_ty)
+                        let ecands = shrink_data_candidates(xs[i], mut types, elem_ty)
                         for ci in 0..ecands.len() {
                             let next = Vec.with_capacity<FuzzData>(xs.len())
                             for j in 0..xs.len() {
@@ -410,10 +458,10 @@ priv fn shrink_data_candidates(d: FuzzData, types: TypeArena, ty: u32) -> Vec<Fu
                 }
                 .None => {
                     // Fixed-arity @list record: only shrink fields in place
-                    let ftys = record_field_tys(types, u)
+                    let ftys = record_field_tys(mut types, u)
                     for i in 0..xs.len() {
                         let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
-                        let fcands = shrink_data_candidates(xs[i], types, fty)
+                        let fcands = shrink_data_candidates(xs[i], mut types, fty)
                         for ci in 0..fcands.len() {
                             let next = Vec.with_capacity<FuzzData>(xs.len())
                             for j in 0..xs.len() {
@@ -432,11 +480,11 @@ priv fn shrink_data_candidates(d: FuzzData, types: TypeArena, ty: u32) -> Vec<Fu
                 _ => false
             }
             if is_map_record {
-                let ftys = record_field_tys(types, u)
+                let ftys = record_field_tys(mut types, u)
                 for i in 0..kvs.len() {
                     let (_, val) = kvs[i]
                     let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
-                    let vcands = shrink_data_candidates(val, types, fty)
+                    let vcands = shrink_data_candidates(val, mut types, fty)
                     for ci in 0..vcands.len() {
                         let next = Vec.with_capacity<(FuzzData, FuzzData)>(kvs.len())
                         for j in 0..kvs.len() {
@@ -518,7 +566,7 @@ priv fn shrink_data_candidates(d: FuzzData, types: TypeArena, ty: u32) -> Vec<Fu
                 .Option(inner_ty) => {
                     if tag == 0u64 && !fs.is_empty() {
                         cands.push(.Constr(1u64, Vec.new<FuzzData>()))
-                        let icands = shrink_data_candidates(fs[0], types, inner_ty)
+                        let icands = shrink_data_candidates(fs[0], mut types, inner_ty)
                         for ci in 0..icands.len() {
                             let nfs = Vec.with_capacity<FuzzData>(1)
                             nfs.push(clone_fuzz_data(icands[ci]))
@@ -529,10 +577,10 @@ priv fn shrink_data_candidates(d: FuzzData, types: TypeArena, ty: u32) -> Vec<Fu
                 }
                 _ => {}
             }
-            let ftys = constr_field_tys(types, u, tag)
+            let ftys = constr_field_tys(mut types, u, tag)
             for i in 0..fs.len() {
                 let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
-                let fcands = shrink_data_candidates(fs[i], types, fty)
+                let fcands = shrink_data_candidates(fs[i], mut types, fty)
                 for ci in 0..fcands.len() {
                     let nfs = Vec.with_capacity<FuzzData>(fs.len())
                     for j in 0..fs.len() {
@@ -546,68 +594,115 @@ priv fn shrink_data_candidates(d: FuzzData, types: TypeArena, ty: u32) -> Vec<Fu
     cands
 }
 
-priv fn record_field_tys(types: TypeArena, u: u32) -> Vec<u32> {
-    match types.tys[u.to_u64()] {
-        .Named(did, _) => match types.defs[did.to_u64()].kind {
-            .Record(fs) => {
-                let out = Vec.with_capacity<u32>(fs.len())
-                for i in 0..fs.len() { out.push(fs[i].ty) }
-                out
+priv fn record_field_tys(mut types: TypeArena, u: u32) -> Vec<u32> {
+    let raw_opt: Option<(u32, Vec<u32>, Vec<u32>)> = match types.tys[u.to_u64()] {
+        .Named(did, args) => {
+            let ac = Vec.with_capacity<u32>(args.len())
+            for ai in 0..args.len() { ac.push(args[ai]) }
+            match types.defs[did.to_u64()].kind {
+                .Record(fs) => {
+                    let out = Vec.with_capacity<u32>(fs.len())
+                    for i in 0..fs.len() { out.push(fs[i].ty) }
+                    .Some((did, ac, out))
+                }
+                _ => .None
             }
-            _ => Vec.new<u32>()
         }
-        _ => Vec.new<u32>()
+        _ => .None
+    }
+    match raw_opt {
+        .Some((did, ac, raw_fs)) => {
+            let out = Vec.with_capacity<u32>(raw_fs.len())
+            for i in 0..raw_fs.len() {
+                out.push(types.subst_def_ty(did, ac.view_of(), raw_fs[i]))
+            }
+            out
+        }
+        .None => Vec.new<u32>()
     }
 }
 
-priv fn constr_field_tys(types: TypeArena, u: u32, tag: u64) -> Vec<u32> {
+priv fn constr_field_tys(mut types: TypeArena, u: u32, tag: u64) -> Vec<u32> {
     match types.tys[u.to_u64()] {
         .Pair(a, b) => {
             let out = Vec.with_capacity<u32>(2)
             out.push(a)
             out.push(b)
-            out
+            return out
         }
-        .Named(did, _) => match types.defs[did.to_u64()].kind {
-            .Record(fs) => {
-                let out = Vec.with_capacity<u32>(fs.len())
-                for i in 0..fs.len() { out.push(fs[i].ty) }
-                out
-            }
-            .Enum(vars) => {
-                if tag < vars.len() {
-                    let fs = vars[tag].fields.view_of()
+        .Named(did, args) => {
+            let ac = Vec.with_capacity<u32>(args.len())
+            for ai in 0..args.len() { ac.push(args[ai]) }
+            let raw_opt: Option<Vec<u32>> = match types.defs[did.to_u64()].kind {
+                .Record(fs) => {
                     let out = Vec.with_capacity<u32>(fs.len())
                     for i in 0..fs.len() { out.push(fs[i].ty) }
+                    .Some(out)
+                }
+                .Enum(vars) => {
+                    if tag < vars.len() {
+                        let fs = vars[tag].fields.view_of()
+                        let out = Vec.with_capacity<u32>(fs.len())
+                        for i in 0..fs.len() { out.push(fs[i].ty) }
+                        .Some(out)
+                    } else {
+                        .None
+                    }
+                }
+                .Distinct(base) => {
+                    let sb = types.subst_def_ty(did, ac.view_of(), base)
+                    let su = types.underlying_mut(sb)
+                    return constr_field_tys(mut types, su, tag)
+                }
+            }
+            match raw_opt {
+                .Some(raw_fs) => {
+                    let out = Vec.with_capacity<u32>(raw_fs.len())
+                    for i in 0..raw_fs.len() {
+                        out.push(types.subst_def_ty(did, ac.view_of(), raw_fs[i]))
+                    }
                     return out
                 }
-                Vec.new<u32>()
+                .None => return Vec.new<u32>()
             }
-            .Distinct(base) => constr_field_tys(types, types.underlying(base), tag)
         }
-        _ => Vec.new<u32>()
+        _ => {}
     }
+    Vec.new<u32>()
 }
 
 // ---------------------------------------------------------------------------
 // Counterexample Pretty-Printer
 // ---------------------------------------------------------------------------
 
-priv fn format_fuzz_data(d: FuzzData, types: TypeArena, ty: u32) -> str {
-    let u = types.underlying(ty)
-    match types.tys[u.to_u64()] {
-        .Named(did, _) => {
+priv fn format_fuzz_data(d: FuzzData, mut types: TypeArena, ty: u32) -> str {
+    let u = types.underlying_mut(ty)
+    let trans_opt: Option<(str, str, u32)> = match types.tys[u.to_u64()] {
+        .Named(did, args) => {
             if types.defs[did.to_u64()].layout == .Transparent {
-                match types.defs[did.to_u64()].kind {
+                let raw_opt: Option<(str, str, u32)> = match types.defs[did.to_u64()].kind {
                     .Record(rfs) if !rfs.is_empty() => {
-                        let tname = types.defs[did.to_u64()].name.clone()
-                        return "${tname} { ${rfs[0].name}: ${format_fuzz_data(d, types, rfs[0].ty)} }"
+                        .Some((types.defs[did.to_u64()].name.clone(), rfs[0].name.clone(), rfs[0].ty))
                     }
-                    _ => {}
+                    _ => .None
                 }
+                match raw_opt {
+                    .Some((tname, fname, raw_fty)) => {
+                        let ac = Vec.with_capacity<u32>(args.len())
+                        for ai in 0..args.len() { ac.push(args[ai]) }
+                        .Some((tname, fname, types.subst_def_ty(did, ac.view_of(), raw_fty)))
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
             }
         }
-        _ => {}
+        _ => .None
+    }
+    match trans_opt {
+        .Some((tname, fname, fty)) => return "${tname} { ${fname}: ${format_fuzz_data(d, mut types, fty)} }"
+        .None => {}
     }
     match d {
         .I(n) => std.text.show(n)
@@ -619,22 +714,30 @@ priv fn format_fuzz_data(d: FuzzData, types: TypeArena, ty: u32) -> str {
             _ => "#${bytes_to_hex(bs)}"
         }
         .List(xs) => {
-            match types.tys[u.to_u64()] {
+            let rec_info: Option<(str, Vec<str>)> = match types.tys[u.to_u64()] {
                 .Named(did, _) => match types.defs[did.to_u64()].kind {
                     .Record(rfs) => {
-                        let tname = types.defs[did.to_u64()].name.clone()
-                        let out = "${tname} { "
-                        for i in 0..xs.len() {
-                            if i > 0u64 { out = "${out}, " }
-                            let fname = if i < rfs.len() { rfs[i].name.clone() } else { "f${std.text.show(i)}" }
-                            let fty = if i < rfs.len() { rfs[i].ty } else { TY_NASH_DATA }
-                            out = "${out}${fname}: ${format_fuzz_data(xs[i], types, fty)}"
-                        }
-                        return "${out} }"
+                        let ns = Vec.with_capacity<str>(rfs.len())
+                        for i in 0..rfs.len() { ns.push(rfs[i].name.clone()) }
+                        .Some((types.defs[did.to_u64()].name.clone(), ns))
                     }
-                    _ => {}
+                    _ => .None
                 }
-                _ => {}
+                _ => .None
+            }
+            match rec_info {
+                .Some((tname, rnames)) => {
+                    let ftys = record_field_tys(mut types, u)
+                    let out = "${tname} { "
+                    for i in 0..xs.len() {
+                        if i > 0u64 { out = "${out}, " }
+                        let fname = if i < rnames.len() { rnames[i].clone() } else { "f${std.text.show(i)}" }
+                        let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
+                        out = "${out}${fname}: ${format_fuzz_data(xs[i], mut types, fty)}"
+                    }
+                    return "${out} }"
+                }
+                .None => {}
             }
             let elem_ty = match types.tys[u.to_u64()] {
                 .List(e) | .Array(e) => e
@@ -643,34 +746,42 @@ priv fn format_fuzz_data(d: FuzzData, types: TypeArena, ty: u32) -> str {
             let out = "["
             for i in 0..xs.len() {
                 if i > 0u64 { out = "${out}, " }
-                out = "${out}${format_fuzz_data(xs[i], types, elem_ty)}"
+                out = "${out}${format_fuzz_data(xs[i], mut types, elem_ty)}"
             }
             "${out}]"
         }
         .Map(kvs) => {
-            match types.tys[u.to_u64()] {
+            let rec_info: Option<(str, Vec<str>)> = match types.tys[u.to_u64()] {
                 .Named(did, _) => match types.defs[did.to_u64()].kind {
                     .Record(rfs) => {
-                        let tname = types.defs[did.to_u64()].name.clone()
-                        let out = "${tname} { "
-                        for i in 0..kvs.len() {
-                            if i > 0u64 { out = "${out}, " }
-                            let (_, v) = kvs[i]
-                            let fname = if i < rfs.len() { rfs[i].name.clone() } else { "f${std.text.show(i)}" }
-                            let fty = if i < rfs.len() { rfs[i].ty } else { TY_NASH_DATA }
-                            out = "${out}${fname}: ${format_fuzz_data(v, types, fty)}"
-                        }
-                        return "${out} }"
+                        let ns = Vec.with_capacity<str>(rfs.len())
+                        for i in 0..rfs.len() { ns.push(rfs[i].name.clone()) }
+                        .Some((types.defs[did.to_u64()].name.clone(), ns))
                     }
-                    _ => {}
+                    _ => .None
                 }
-                _ => {}
+                _ => .None
+            }
+            match rec_info {
+                .Some((tname, rnames)) => {
+                    let ftys = record_field_tys(mut types, u)
+                    let out = "${tname} { "
+                    for i in 0..kvs.len() {
+                        if i > 0u64 { out = "${out}, " }
+                        let (_, v) = kvs[i]
+                        let fname = if i < rnames.len() { rnames[i].clone() } else { "f${std.text.show(i)}" }
+                        let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
+                        out = "${out}${fname}: ${format_fuzz_data(v, mut types, fty)}"
+                    }
+                    return "${out} }"
+                }
+                .None => {}
             }
             let out = "{"
             for i in 0..kvs.len() {
                 if i > 0u64 { out = "${out}, " }
                 let (k, v) = kvs[i]
-                out = "${out}${format_fuzz_data(k, types, TY_NASH_BYTES)}: ${format_fuzz_data(v, types, TY_NASH_DATA)}"
+                out = "${out}${format_fuzz_data(k, mut types, TY_NASH_BYTES)}: ${format_fuzz_data(v, mut types, TY_NASH_DATA)}"
             }
             "${out}}"
         }
@@ -678,49 +789,63 @@ priv fn format_fuzz_data(d: FuzzData, types: TypeArena, ty: u32) -> str {
             .Bool => if tag == 1u64 { "true" } else { "false" }
             .Unit => "()"
             .Option(inner_ty) => if tag == 0u64 && !fs.is_empty() {
-                "Option::Some(${format_fuzz_data(fs[0], types, inner_ty)})"
+                "Option::Some(${format_fuzz_data(fs[0], mut types, inner_ty)})"
             } else {
                 "Option::None"
             }
             .Named(did, _) => {
                 let tname = types.defs[did.to_u64()].name.clone()
-                match types.defs[did.to_u64()].kind {
-                    .Record(rfs) => {
-                        let out = "${tname} { "
+                let kind_tag: u8 = match types.defs[did.to_u64()].kind {
+                    .Record(_) => 0u8
+                    .Enum(_) => 1u8
+                    .Distinct(_) => 2u8
+                }
+                if kind_tag == 0u8 {
+                    let rnames = match types.defs[did.to_u64()].kind {
+                        .Record(rfs) => {
+                            let ns = Vec.with_capacity<str>(rfs.len())
+                            for i in 0..rfs.len() { ns.push(rfs[i].name.clone()) }
+                            ns
+                        }
+                        _ => Vec.new<str>()
+                    }
+                    let ftys = constr_field_tys(mut types, u, tag)
+                    let out = "${tname} { "
+                    for i in 0..fs.len() {
+                        if i > 0u64 { out = "${out}, " }
+                        let fname = if i < rnames.len() { rnames[i].clone() } else { "f${std.text.show(i)}" }
+                        let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
+                        out = "${out}${fname}: ${format_fuzz_data(fs[i], mut types, fty)}"
+                    }
+                    "${out} }"
+                } else if kind_tag == 1u8 {
+                    let vname = match types.defs[did.to_u64()].kind {
+                        .Enum(vars) => if tag < vars.len() { vars[tag].name.clone() } else { "Tag${std.text.show(tag)}" }
+                        _ => "Tag${std.text.show(tag)}"
+                    }
+                    if fs.is_empty() {
+                        "${tname}::${vname}"
+                    } else {
+                        let ftys = constr_field_tys(mut types, u, tag)
+                        let out = "${tname}::${vname}("
                         for i in 0..fs.len() {
                             if i > 0u64 { out = "${out}, " }
-                            let fname = if i < rfs.len() { rfs[i].name.clone() } else { "f${std.text.show(i)}" }
-                            let fty = if i < rfs.len() { rfs[i].ty } else { TY_NASH_DATA }
-                            out = "${out}${fname}: ${format_fuzz_data(fs[i], types, fty)}"
+                            let fty = if i < ftys.len() { ftys[i] } else { TY_NASH_DATA }
+                            out = "${out}${format_fuzz_data(fs[i], mut types, fty)}"
                         }
-                        "${out} }"
+                        "${out})"
                     }
-                    .Enum(vars) => {
-                        let vname = if tag < vars.len() { vars[tag].name.clone() } else { "Tag${std.text.show(tag)}" }
-                        if fs.is_empty() {
-                            "${tname}::${vname}"
-                        } else {
-                            let out = "${tname}::${vname}("
-                            for i in 0..fs.len() {
-                                if i > 0u64 { out = "${out}, " }
-                                let fty = if tag < vars.len() && i < vars[tag].fields.len() {
-                                    vars[tag].fields[i].ty
-                                } else {
-                                    TY_NASH_DATA
-                                }
-                                out = "${out}${format_fuzz_data(fs[i], types, fty)}"
-                            }
-                            "${out})"
-                        }
-                    }
-                    .Distinct(base) => format_fuzz_data(d, types, base)
+                } else {
+                    let ftys = constr_field_tys(mut types, u, tag)
+                    let base = if !ftys.is_empty() { ftys[0] } else { TY_NASH_DATA }
+                    format_fuzz_data(d, mut types, base)
                 }
             }
             _ => {
                 let out = "Constr(${std.text.show(tag)}, ["
                 for i in 0..fs.len() {
                     if i > 0u64 { out = "${out}, " }
-                    out = "${out}${format_fuzz_data(fs[i], types, TY_NASH_DATA)}"
+                    out = "${out}${format_fuzz_data(fs[i], mut types, TY_NASH_DATA)}"
                 }
                 "${out}])"
             }
@@ -732,14 +857,14 @@ priv fn format_counterexample(
     param_names: [str],
     param_tys: [u32],
     args: [FuzzData],
-    types: TypeArena,
+    mut types: TypeArena,
 ) -> str {
     let out = ""
     for i in 0..args.len() {
         if i > 0u64 { out = "${out}, " }
         let pname = if i < param_names.len() { param_names[i].clone() } else { "arg${std.text.show(i)}" }
         let pty = if i < param_tys.len() { param_tys[i] } else { TY_NASH_DATA }
-        out = "${out}${pname} = ${format_fuzz_data(args[i], types, pty)}"
+        out = "${out}${pname} = ${format_fuzz_data(args[i], mut types, pty)}"
     }
     out
 }
@@ -824,7 +949,7 @@ priv fn eval_fuzz_trial(
 /// and automatic type-preserving counterexample shrinking.
 pub fn run_compiled_fuzz(
     cf: CompiledFuzz,
-    types: TypeArena,
+    mut types: TypeArena,
     cfg: FuzzConfig,
 ) -> FuzzRunResult {
     let fname = cf.artifact.name.clone()
@@ -874,7 +999,7 @@ pub fn run_compiled_fuzz(
         let size = (completed.to_u64() / 4u64) + 1u64
         let trial_args = Vec.with_capacity<FuzzData>(np)
         for pi in 0..np {
-            trial_args.push(gen_fuzz_data(types, cf.param_tys[pi], mut rng, size, 0u32))
+            trial_args.push(gen_fuzz_data(mut types, cf.param_tys[pi], mut rng, size, 0u32))
         }
         let (outcome, cpu, err_msg) = eval_fuzz_trial(
             mut base_ast,
@@ -904,7 +1029,7 @@ pub fn run_compiled_fuzz(
                 while round < max_shrink_rounds {
                     let improved = false
                     for pi in 0..np {
-                        let cands = shrink_data_candidates(best[pi], types, cf.param_tys[pi])
+                        let cands = shrink_data_candidates(best[pi], mut types, cf.param_tys[pi])
                         for ci in 0..cands.len() {
                             let next_args = clone_fuzz_args(best)
                             next_args[pi] = clone_fuzz_data(cands[ci])
@@ -932,7 +1057,7 @@ pub fn run_compiled_fuzz(
                     if !improved { break }
                     round += 1u32
                 }
-                let ce_str = format_counterexample(cf.param_names, cf.param_tys, best, types)
+                let ce_str = format_counterexample(cf.param_names, cf.param_tys, best, mut types)
                 return FuzzRunResult {
                     name: fname,
                     passed: false,

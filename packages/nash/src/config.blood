@@ -8,6 +8,27 @@ pub enum OptimizeProfile {
     Size,
 }
 
+/// External `@author/package` dependency entry declared in `nash.json`.
+pub struct DepEntry {
+    pub name: str,
+    pub path: str,
+    pub version: str,
+    pub hash: str,
+}
+
+/// Pinned external package entry in `nash.lock`.
+pub struct LockPackage {
+    pub name: str,
+    pub version: str,
+    pub hash: str,
+    pub path: str,
+}
+
+/// Parsed `nash.lock` dependency lockfile.
+pub struct NashLock {
+    pub packages: Map<str, LockPackage>,
+}
+
 /// Parsed root `nash.json` project configuration.
 pub struct NashConfig {
     pub name: str,
@@ -15,6 +36,7 @@ pub struct NashConfig {
     pub src: str,
     pub optimize: OptimizeProfile,
     pub dependencies: Map<str, str>,
+    pub dep_entries: Vec<DepEntry>,
 }
 
 pub fn NashConfig.default() -> NashConfig {
@@ -24,7 +46,33 @@ pub fn NashConfig.default() -> NashConfig {
         src: "src",
         optimize: .Balanced,
         dependencies: Map.new<str, str>(),
+        dep_entries: Vec.new<DepEntry>(),
     }
+}
+
+/// Validate canonical `@author/package` dependency name format.
+pub fn is_valid_pkg_name(name: str) -> bool {
+    let bs = std.bytes.of_str(name)
+    if bs.len() < 4u64 || bs[0] != 64u8 {
+        return false
+    }
+    let slash_idx: u64 = 0u64
+    let slash_count: u64 = 0u64
+    for i in 1..bs.len() {
+        let b = bs[i]
+        if b == 47u8 {
+            slash_idx = i
+            slash_count += 1u64
+        } else {
+            let is_lower = b >= 97u8 && b <= 122u8
+            let is_digit = b >= 48u8 && b <= 57u8
+            let is_sep = b == 95u8 || b == 45u8
+            if !is_lower && !is_digit && !is_sep {
+                return false
+            }
+        }
+    }
+    slash_count == 1u64 && slash_idx > 1u64 && slash_idx + 1u64 < bs.len()
 }
 
 pub fn parse_optimize_profile(s: str) -> OptimizeProfile fails { CompileError } {
@@ -50,7 +98,7 @@ priv fn read_opt_json_str(cur: std.json.Cursor, key: str) -> Option<str> {
     .Some(val)
 }
 
-/// Parse a `nash.json` string into a `NashConfig`.
+/// Parse a `nash.json` string into a `NashConfig` (including external `@author/package` dependencies).
 pub fn NashConfig.from_json(json_text: str) -> NashConfig fails { CompileError } {
     let raw = std.bytes.of_str(json_text)
     let cur = std.json.Cursor.new(raw)
@@ -72,11 +120,149 @@ pub fn NashConfig.from_json(json_text: str) -> NashConfig fails { CompileError }
         .None => OptimizeProfile.Balanced
     }
 
-    NashConfig {
-        name,
-        version,
-        src,
-        optimize,
-        dependencies: Map.new<str, str>(),
+    let dependencies = Map.new<str, str>()
+    let dep_entries = Vec.new<DepEntry>()
+    let deps_opt: Option<std.json.Cursor> = try { cur.opt_field("dependencies")? } catch {
+        std.json.Bad { .. } => fail .Error(
+            Diag.new(Span.empty(), "malformed JSON in `nash.json`")
+                .with_code("nash::config::invalid_json")
+                .with_help("check JSON syntax in `nash.json`"),
+        )
     }
+    match deps_opt {
+        .Some(deps_cur) => {
+            let dc = deps_cur
+            let dkind = dc.kind() catch {
+                std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid `dependencies` field in `nash.json`").with_code("nash::config::invalid_dependency"))
+            }
+            if dkind != .Object {
+                fail .Error(
+                    Diag.new(Span.empty(), "`dependencies` in `nash.json` must be a JSON object mapping `@author/package` to a path or object")
+                        .with_code("nash::config::invalid_dependency"),
+                )
+            }
+            loop {
+                let next_f = dc.next_field() catch {
+                    std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "malformed entry in `dependencies` in `nash.json`").with_code("nash::config::invalid_dependency"))
+                }
+                match next_f {
+                    .None => break
+                    .Some(f) => {
+                        let pkg_name = f.key_str() catch {
+                            std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid dependency key in `nash.json`").with_code("nash::config::invalid_dependency"))
+                        }
+                        if !is_valid_pkg_name(pkg_name) {
+                            fail .Error(
+                                Diag.new(Span.empty(), "invalid package name `${pkg_name}` in `nash.json` dependencies")
+                                    .with_code("nash::config::invalid_dependency")
+                                    .with_help("external package names must have `@author/package` lowercase format (e.g. `@acme/math`)"),
+                            )
+                        }
+                        let vcur = f.value
+                        let vkind = vcur.kind() catch {
+                            std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid dependency value for `${pkg_name}` in `nash.json`").with_code("nash::config::invalid_dependency"))
+                        }
+                        if vkind == .Str {
+                            let spec = vcur.as_str() catch {
+                                std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid dependency string for `${pkg_name}`").with_code("nash::config::invalid_dependency"))
+                            }
+                            dependencies.insert(pkg_name.clone(), spec.clone())
+                            dep_entries.push(DepEntry {
+                                name: pkg_name,
+                                path: spec,
+                                version: "",
+                                hash: "",
+                            })
+                        } else if vkind == .Object {
+                            let dpath = match read_opt_json_str(vcur, "path") { .Some(v) => v, .None => "" }
+                            let dver = match read_opt_json_str(vcur, "version") { .Some(v) => v, .None => "" }
+                            let dhash = match read_opt_json_str(vcur, "hash") { .Some(v) => v, .None => "" }
+                            if dpath == "" && dver == "" && dhash == "" {
+                                fail .Error(
+                                    Diag.new(Span.empty(), "dependency `${pkg_name}` object must specify `path`, `version`, or `hash`")
+                                        .with_code("nash::config::invalid_dependency"),
+                                )
+                            }
+                            let summary = if dpath != "" { dpath.clone() } else if dver != "" { dver.clone() } else { dhash.clone() }
+                            dependencies.insert(pkg_name.clone(), summary)
+                            dep_entries.push(DepEntry {
+                                name: pkg_name,
+                                path: dpath,
+                                version: dver,
+                                hash: dhash,
+                            })
+                        } else {
+                            fail .Error(
+                                Diag.new(Span.empty(), "dependency `${pkg_name}` in `nash.json` must be a path string or `{ \"path\": ..., \"hash\": ... }` object")
+                                    .with_code("nash::config::invalid_dependency"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let cfg = NashConfig.default()
+    cfg.name = name
+    cfg.version = version
+    cfg.src = src
+    cfg.optimize = optimize
+    cfg.dependencies = dependencies
+    cfg.dep_entries = dep_entries
+    cfg
+}
+
+/// Parse a `nash.lock` JSON file pinning external `@author/package` content hashes.
+pub fn NashLock.from_json(json_text: str) -> NashLock fails { CompileError } {
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw)
+    let packages = Map.new<str, LockPackage>()
+    let pkgs_opt: Option<std.json.Cursor> = try { cur.opt_field("packages")? } catch {
+        std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "malformed JSON in `nash.lock`").with_code("nash::config::invalid_lockfile"))
+    }
+    match pkgs_opt {
+        .Some(pcur) => {
+            let pc = pcur
+            let pkind = pc.kind() catch {
+                std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid `packages` field in `nash.lock`").with_code("nash::config::invalid_lockfile"))
+            }
+            if pkind != .Object {
+                fail .Error(Diag.new(Span.empty(), "`packages` in `nash.lock` must be a JSON object").with_code("nash::config::invalid_lockfile"))
+            }
+            loop {
+                let next_f = pc.next_field() catch {
+                    std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "malformed entry in `nash.lock`").with_code("nash::config::invalid_lockfile"))
+                }
+                match next_f {
+                    .None => break
+                    .Some(f) => {
+                        let pkg_name = f.key_str() catch {
+                            std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid package key in `nash.lock`").with_code("nash::config::invalid_lockfile"))
+                        }
+                        let vcur = f.value
+                        let vkind = vcur.kind() catch {
+                            std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid lock entry for `${pkg_name}` in `nash.lock`").with_code("nash::config::invalid_lockfile"))
+                        }
+                        if vkind == .Str {
+                            let h = vcur.as_str() catch {
+                                std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid lock hash for `${pkg_name}`").with_code("nash::config::invalid_lockfile"))
+                            }
+                            packages.insert(pkg_name.clone(), LockPackage { name: pkg_name, version: "", hash: h, path: "" })
+                        } else if vkind == .Object {
+                            let ver = match read_opt_json_str(vcur, "version") { .Some(v) => v, .None => "" }
+                            let h = match read_opt_json_str(vcur, "hash") { .Some(v) => v, .None => "" }
+                            let p = match read_opt_json_str(vcur, "path") { .Some(v) => v, .None => "" }
+                            packages.insert(pkg_name.clone(), LockPackage { name: pkg_name, version: ver, hash: h, path: p })
+                        } else {
+                            fail .Error(Diag.new(Span.empty(), "invalid lock entry for `${pkg_name}` in `nash.lock`").with_code("nash::config::invalid_lockfile"))
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    NashLock { packages }
 }

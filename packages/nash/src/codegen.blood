@@ -817,23 +817,39 @@ priv fn Codegen.emit_check_data_shape_bool(
         }
         .List(_) => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(true), g.emit_bool(false), g.emit_bool(false)))
         .Map(_, _) => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(true), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false)))
-        .Named(did, _) => {
+        .Named(did, args) => {
             if visited_contains(visited, did) {
                 return .None
             }
+            let targs = Vec.with_capacity<u32>(args.len())
+            for ai in 0..args.len() { targs.push(args[ai]) }
             let layout = g.prog.types.defs[did.to_u64()].layout
-            match g.prog.types.defs[did.to_u64()].kind {
+            let kind_opt: Option<u32> = match g.prog.types.defs[did.to_u64()].kind {
                 .Record(fields) => {
                     if layout == .Transparent {
                         if fields.is_empty() {
                             return .None
                         }
-                        let inner_ty = fields[0].ty
-                        visited.push(did)
-                        let res = g.emit_check_data_shape_bool(d_name, inner_ty, is_cps, mut visited)
-                        let _ = visited.pop() catch { NotFound => 0u32 }
-                        return res
+                        .Some(fields[0].ty)
+                    } else {
+                        .None
                     }
+                }
+                .Distinct(base) => .Some(base)
+                .Enum(_) => .None
+            }
+            match kind_opt {
+                .Some(raw_inner) => {
+                    let inner_ty = g.prog.types.subst_def_ty(did, targs.view_of(), raw_inner)
+                    visited.push(did)
+                    let res = g.emit_check_data_shape_bool(d_name, inner_ty, is_cps, mut visited)
+                    let _ = visited.pop() catch { NotFound => 0u32 }
+                    return res
+                }
+                .None => {}
+            }
+            match g.prog.types.defs[did.to_u64()].kind {
+                .Record(fields) => {
                     let nf = fields.len()
                     if layout == .ListLayout {
                         if is_cps {
@@ -861,12 +877,7 @@ priv fn Codegen.emit_check_data_shape_bool(
                     }
                     .Some(g.emit_check_constr_arities_bool(d_name, arities, is_cps))
                 }
-                .Distinct(base) => {
-                    visited.push(did)
-                    let res = g.emit_check_data_shape_bool(d_name, base, is_cps, mut visited)
-                    let _ = visited.pop() catch { NotFound => 0u32 }
-                    res
-                }
+                .Distinct(_) => .None
             }
         }
         _ => .None
@@ -1115,87 +1126,119 @@ priv fn Codegen.emit_validate_named_def_bool(
     mut g: Codegen,
     d_name: str,
     did: u32,
+    type_args: [u32],
     mut rec_fns: Vec<ValidateRec>,
     use_cps: bool,
 ) -> u32 {
     let dv = g.env_var(d_name)
     let layout = g.prog.types.defs[did.to_u64()].layout
-    match g.prog.types.defs[did.to_u64()].kind {
-        .Distinct(base) => g.emit_validate_data_bool(d_name, base, mut rec_fns, use_cps)
-        .Record(fields) => {
-            let fnames = Vec.with_capacity<str>(fields.len())
-            let ftys = Vec.with_capacity<u32>(fields.len())
-            for i in 0..fields.len() {
-                fnames.push(fields[i].name.clone())
-                ftys.push(fields[i].ty)
-            }
-            if layout == .Transparent {
-                if ftys.is_empty() {
-                    g.emit_bool(true)
-                } else {
-                    g.emit_validate_data_bool(d_name, ftys[0], mut rec_fns, use_cps)
-                }
-            } else if layout == .ListLayout {
-                let lvl = std.text.show(g.env.len())
-                let lname = "__vrl_${lvl}"
-                g.push_var(lname, TY_NASH_DATA, .DataElemList)
-                let body = g.emit_validate_data_fields_bool(lname, ftys, 0u64, mut rec_fns, use_cps)
-                g.pop_vars(1u64)
-                let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, dv)
-                let l_br = g.ast.add_apply(g.ast.add_lam(body), ls)
-                let dv2 = g.env_var(d_name)
-                g.emit_choose_data(dv2, g.emit_bool(false), g.emit_bool(false), l_br, g.emit_bool(false), g.emit_bool(false))
-            } else if layout == .MapLayout {
-                g.emit_validate_map_record_bool(d_name, fnames, ftys, mut rec_fns, use_cps)
-            } else {
-                let lvl = std.text.show(g.env.len())
-                let tname = "__vrt_${lvl}"
-                let fname = "__vrf_${lvl}"
-                g.push_var(tname, TY_NASH_INT, .Native)
-                g.push_var(fname, TY_NASH_DATA, .DataElemList)
-                let tag_ok = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.ast.add_var(2u32), g.emit_int(0i64))
-                let fs_ok = g.emit_validate_data_fields_bool(fname, ftys, 0u64, mut rec_fns, use_cps)
-                let body = g.emit_and_bool(tag_ok, fs_ok)
-                g.pop_vars(2u64)
-                let pair_lam = g.ast.add_lam(g.ast.add_lam(body))
-                let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
-                let dv2 = g.env_var(d_name)
-                g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
-            }
+    let kind_tag: u8 = match g.prog.types.defs[did.to_u64()].kind {
+        .Distinct(_) => 0u8
+        .Record(_) => 1u8
+        .Enum(_) => 2u8
+    }
+    if kind_tag == 0u8 {
+        let raw_base = match g.prog.types.defs[did.to_u64()].kind {
+            .Distinct(b) => b
+            _ => TY_NASH_DATA
         }
-        .Enum(vars) => {
-            let nv = vars.len()
-            if nv == 0u64 {
-                g.emit_bool(false)
-            } else {
-                let vftys = Vec.with_capacity<Vec<u32>>(nv)
-                for vi in 0..nv {
-                    let ft = Vec.with_capacity<u32>(vars[vi].fields.len())
-                    for fi in 0..vars[vi].fields.len() { ft.push(vars[vi].fields[fi].ty) }
-                    vftys.push(ft)
+        let sub_base = g.prog.types.subst_def_ty(did, type_args, raw_base)
+        return g.emit_validate_data_bool(d_name, sub_base, mut rec_fns, use_cps)
+    }
+    if kind_tag == 1u8 {
+        let (fnames, raw_ftys) = match g.prog.types.defs[did.to_u64()].kind {
+            .Record(fields) => {
+                let ns = Vec.with_capacity<str>(fields.len())
+                let ts = Vec.with_capacity<u32>(fields.len())
+                for i in 0..fields.len() {
+                    ns.push(fields[i].name.clone())
+                    ts.push(fields[i].ty)
                 }
-                let lvl = std.text.show(g.env.len())
-                let tname = "__vet_${lvl}"
-                let fname = "__vef_${lvl}"
-                g.push_var(tname, TY_NASH_INT, .Native)
-                g.push_var(fname, TY_NASH_DATA, .DataElemList)
-                let chain = g.emit_bool(false)
-                let vi = nv
-                while vi > 0u64 {
-                    vi -= 1u64
-                    let tv = g.env_var(tname)
-                    let eq = g.emit_app2(uplc.BI_EQUALS_INTEGER, tv, g.emit_int(vi.to_i64()))
-                    let fs_ok = g.emit_validate_data_fields_bool(fname, vftys[vi], 0u64, mut rec_fns, use_cps)
-                    chain = g.emit_case_bool(eq, chain, fs_ok)
-                }
-                g.pop_vars(2u64)
-                let pair_lam = g.ast.add_lam(g.ast.add_lam(chain))
-                let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
-                let dv2 = g.env_var(d_name)
-                g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+                (ns, ts)
             }
+            _ => (Vec.new<str>(), Vec.new<u32>())
+        }
+        let ftys = Vec.with_capacity<u32>(raw_ftys.len())
+        for i in 0..raw_ftys.len() {
+            ftys.push(g.prog.types.subst_def_ty(did, type_args, raw_ftys[i]))
+        }
+        if layout == .Transparent {
+            if ftys.is_empty() {
+                return g.emit_bool(true)
+            } else {
+                return g.emit_validate_data_bool(d_name, ftys[0], mut rec_fns, use_cps)
+            }
+        } else if layout == .ListLayout {
+            let lvl = std.text.show(g.env.len())
+            let lname = "__vrl_${lvl}"
+            g.push_var(lname, TY_NASH_DATA, .DataElemList)
+            let body = g.emit_validate_data_fields_bool(lname, ftys, 0u64, mut rec_fns, use_cps)
+            g.pop_vars(1u64)
+            let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, dv)
+            let l_br = g.ast.add_apply(g.ast.add_lam(body), ls)
+            let dv2 = g.env_var(d_name)
+            return g.emit_choose_data(dv2, g.emit_bool(false), g.emit_bool(false), l_br, g.emit_bool(false), g.emit_bool(false))
+        } else if layout == .MapLayout {
+            return g.emit_validate_map_record_bool(d_name, fnames, ftys, mut rec_fns, use_cps)
+        } else {
+            let lvl = std.text.show(g.env.len())
+            let tname = "__vrt_${lvl}"
+            let fname = "__vrf_${lvl}"
+            g.push_var(tname, TY_NASH_INT, .Native)
+            g.push_var(fname, TY_NASH_DATA, .DataElemList)
+            let tag_ok = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.ast.add_var(2u32), g.emit_int(0i64))
+            let fs_ok = g.emit_validate_data_fields_bool(fname, ftys, 0u64, mut rec_fns, use_cps)
+            let body = g.emit_and_bool(tag_ok, fs_ok)
+            g.pop_vars(2u64)
+            let pair_lam = g.ast.add_lam(g.ast.add_lam(body))
+            let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
+            let dv2 = g.env_var(d_name)
+            return g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
         }
     }
+    let raw_vftys = match g.prog.types.defs[did.to_u64()].kind {
+        .Enum(vars) => {
+            let out = Vec.with_capacity<Vec<u32>>(vars.len())
+            for vi in 0..vars.len() {
+                let ft = Vec.with_capacity<u32>(vars[vi].fields.len())
+                for fi in 0..vars[vi].fields.len() { ft.push(vars[vi].fields[fi].ty) }
+                out.push(ft)
+            }
+            out
+        }
+        _ => Vec.new<Vec<u32>>()
+    }
+    let nv = raw_vftys.len()
+    if nv == 0u64 {
+        return g.emit_bool(false)
+    }
+    let vftys = Vec.with_capacity<Vec<u32>>(nv)
+    for vi in 0..nv {
+        let ft = Vec.with_capacity<u32>(raw_vftys[vi].len())
+        for fi in 0..raw_vftys[vi].len() {
+            ft.push(g.prog.types.subst_def_ty(did, type_args, raw_vftys[vi][fi]))
+        }
+        vftys.push(ft)
+    }
+    let lvl = std.text.show(g.env.len())
+    let tname = "__vet_${lvl}"
+    let fname = "__vef_${lvl}"
+    g.push_var(tname, TY_NASH_INT, .Native)
+    g.push_var(fname, TY_NASH_DATA, .DataElemList)
+    let chain = g.emit_bool(false)
+    let vi = nv
+    while vi > 0u64 {
+        vi -= 1u64
+        let tv = g.env_var(tname)
+        let eq = g.emit_app2(uplc.BI_EQUALS_INTEGER, tv, g.emit_int(vi.to_i64()))
+        let fs_ok = g.emit_validate_data_fields_bool(fname, vftys[vi], 0u64, mut rec_fns, use_cps)
+        chain = g.emit_case_bool(eq, chain, fs_ok)
+    }
+    g.pop_vars(2u64)
+    let pair_lam = g.ast.add_lam(g.ast.add_lam(chain))
+    let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
+    let dv2 = g.env_var(d_name)
+    g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
 }
 
 /// Real recursive CBOR `Data` validator returning UPLC `Bool` for `let*` and `data.is_valid(d)`.
@@ -1308,7 +1351,9 @@ priv fn Codegen.emit_validate_data_bool(
             let dv2 = g.env_var(d_name)
             g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
         }
-        .Named(did, _) => {
+        .Named(did, args) => {
+            let targs = Vec.with_capacity<u32>(args.len())
+            for ai in 0..args.len() { targs.push(args[ai]) }
             match find_validate_rec(rec_fns, did) {
                 .Some(fn_name) => {
                     let f1 = g.env_var(fn_name)
@@ -1326,14 +1371,14 @@ priv fn Codegen.emit_validate_data_bool(
                 g.push_var(f_name, TY_NASH_UNIT, .Native)
                 g.push_var(a_name, ty, .RawData)
                 rec_fns.push(ValidateRec { did, fn_name: f_name })
-                let body = g.emit_validate_named_def_bool(a_name, did, mut rec_fns, use_cps)
+                let body = g.emit_validate_named_def_bool(a_name, did, targs.view_of(), mut rec_fns, use_cps)
                 let _ = rec_fns.pop() catch { NotFound => ValidateRec { did: 0u32, fn_name: "" } }
                 g.pop_vars(2u64)
                 let loop_fn = g.ast.add_lam(g.ast.add_lam(body))
                 let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
                 return g.ast.add_apply(g.ast.add_apply(fix, loop_fn), dv)
             }
-            g.emit_validate_named_def_bool(d_name, did, mut rec_fns, use_cps)
+            g.emit_validate_named_def_bool(d_name, did, targs.view_of(), mut rec_fns, use_cps)
         }
         _ => g.emit_bool(true)
     }
@@ -1458,7 +1503,7 @@ priv fn Codegen.ensure_native(mut g: Codegen, term: u32, ty: u32, repr: ValRepr)
         .DataPairList => return (term, .DataPairList)
         .RawData => {}
     }
-    let u = g.prog.types.underlying(ty)
+    let u = g.prog.types.underlying_mut(ty)
     match g.prog.types.tys[u.to_u64()] {
         .Int => (g.emit_app1(uplc.BI_UN_I_DATA, term), .Native)
         .Bytes => (g.emit_app1(uplc.BI_UN_B_DATA, term), .Native)
@@ -1499,7 +1544,7 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
         .DataPairList => return g.emit_app1(uplc.BI_MAP_DATA, term)
         .Native => {}
     }
-    let u = g.prog.types.underlying(ty)
+    let u = g.prog.types.underlying_mut(ty)
     match g.prog.types.tys[u.to_u64()] {
         .Int => g.emit_app1(uplc.BI_I_DATA, term)
         .Bytes => g.emit_app1(uplc.BI_B_DATA, term)
@@ -1546,87 +1591,121 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
             let mapped = g.ast.add_apply(g.ast.add_apply(self_app, loop_fn), term)
             g.emit_app1(uplc.BI_LIST_DATA, mapped)
         }
-        .Named(did, _) => {
+        .Named(did, args) => {
             // Convert Native SOP constr into CBOR Data respecting `@list`, `@map`, `@transparent`, or `Constr(0, ...)`
+            let targs = Vec.with_capacity<u32>(args.len())
+            for ai in 0..args.len() { targs.push(args[ai]) }
             let def_layout = g.prog.types.defs[did.to_u64()].layout
-            match g.prog.types.defs[did.to_u64()].kind {
-                .Record(fields) => {
-                    let nf = fields.len()
-                    let fnames = Vec.with_capacity<str>(nf)
+            let kind_tag: u8 = match g.prog.types.defs[did.to_u64()].kind {
+                .Record(_) => 0u8
+                .Enum(_) => 1u8
+                .Distinct(_) => 2u8
+            }
+            if kind_tag == 0u8 {
+                let (fnames, raw_ftys) = match g.prog.types.defs[did.to_u64()].kind {
+                    .Record(fields) => {
+                        let ns = Vec.with_capacity<str>(fields.len())
+                        let ts = Vec.with_capacity<u32>(fields.len())
+                        for i in 0..fields.len() {
+                            ns.push(fields[i].name.clone())
+                            ts.push(fields[i].ty)
+                        }
+                        (ns, ts)
+                    }
+                    _ => (Vec.new<str>(), Vec.new<u32>())
+                }
+                let nf = raw_ftys.len()
+                let ftys = Vec.with_capacity<u32>(nf)
+                for i in 0..nf {
+                    ftys.push(g.prog.types.subst_def_ty(did, targs.view_of(), raw_ftys[i]))
+                }
+                for i in 0..nf {
+                    g.push_var("__rf", ftys[i], .Native)
+                }
+                let body = if def_layout == .Transparent && nf == 1u64 {
+                    g.ensure_data(g.ast.add_var(1u32), ftys[0], .Native)?
+                } else if def_layout == .MapLayout {
+                    let pair_ty = g.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
+                    let plist = g.ast.add_const(g.arena.mk_nil_list(pair_ty))
+                    let fi = nf
+                    while fi > 0u64 {
+                        fi -= 1u64
+                        let db = (nf - fi).to_u32()
+                        let fv = g.ast.add_var(db)
+                        let fd = g.ensure_data(fv, ftys[fi], .Native)?
+                        let kd = g.emit_data_bytes_const(fnames[fi])
+                        let kv = g.emit_app2(uplc.BI_MK_PAIR_DATA, kd, fd)
+                        plist = g.emit_app2(uplc.BI_MK_CONS, kv, plist)
+                    }
+                    g.emit_app1(uplc.BI_MAP_DATA, plist)
+                } else {
+                    let dlist = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
+                    let fi = nf
+                    while fi > 0u64 {
+                        fi -= 1u64
+                        let db = (nf - fi).to_u32()
+                        let fv = g.ast.add_var(db)
+                        let fd = g.ensure_data(fv, ftys[fi], .Native)?
+                        dlist = g.emit_app2(uplc.BI_MK_CONS, fd, dlist)
+                    }
+                    if def_layout == .ListLayout {
+                        g.emit_app1(uplc.BI_LIST_DATA, dlist)
+                    } else {
+                        let ctag = g.emit_int(0i64)
+                        g.emit_app2(uplc.BI_CONSTR_DATA, ctag, dlist)
+                    }
+                }
+                g.pop_vars(nf)
+                for _ in 0..nf {
+                    body = g.ast.add_lam(body)
+                }
+                let brs = Vec.with_capacity<u32>(1)
+                brs.push(body)
+                g.ast.add_case(term, brs)
+            } else if kind_tag == 1u8 {
+                let raw_vftys = match g.prog.types.defs[did.to_u64()].kind {
+                    .Enum(vars) => {
+                        let out = Vec.with_capacity<Vec<u32>>(vars.len())
+                        for vi in 0..vars.len() {
+                            let ft = Vec.with_capacity<u32>(vars[vi].fields.len())
+                            for i in 0..vars[vi].fields.len() { ft.push(vars[vi].fields[i].ty) }
+                            out.push(ft)
+                        }
+                        out
+                    }
+                    _ => Vec.new<Vec<u32>>()
+                }
+                let nv = raw_vftys.len()
+                let brs = Vec.with_capacity<u32>(nv)
+                for vi in 0..nv {
+                    let nf = raw_vftys[vi].len()
                     let ftys = Vec.with_capacity<u32>(nf)
                     for i in 0..nf {
-                        fnames.push(fields[i].name.clone())
-                        ftys.push(fields[i].ty)
+                        ftys.push(g.prog.types.subst_def_ty(did, targs.view_of(), raw_vftys[vi][i]))
                     }
-                    for i in 0..nf {
-                        g.push_var("__rf", ftys[i], .Native)
+                    for i in 0..nf { g.push_var("__ef", ftys[i], .Native) }
+                    let dlist = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
+                    let fi = nf
+                    while fi > 0u64 {
+                        fi -= 1u64
+                        let db = (nf - fi).to_u32()
+                        let fv = g.ast.add_var(db)
+                        let fd = g.ensure_data(fv, ftys[fi], .Native)?
+                        dlist = g.emit_app2(uplc.BI_MK_CONS, fd, dlist)
                     }
-                    let body = if def_layout == .Transparent && nf == 1u64 {
-                        g.ensure_data(g.ast.add_var(1u32), ftys[0], .Native)?
-                    } else if def_layout == .MapLayout {
-                        let pair_ty = g.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
-                        let plist = g.ast.add_const(g.arena.mk_nil_list(pair_ty))
-                        let fi = nf
-                        while fi > 0u64 {
-                            fi -= 1u64
-                            let db = (nf - fi).to_u32()
-                            let fv = g.ast.add_var(db)
-                            let fd = g.ensure_data(fv, ftys[fi], .Native)?
-                            let kd = g.emit_data_bytes_const(fnames[fi])
-                            let kv = g.emit_app2(uplc.BI_MK_PAIR_DATA, kd, fd)
-                            plist = g.emit_app2(uplc.BI_MK_CONS, kv, plist)
-                        }
-                        g.emit_app1(uplc.BI_MAP_DATA, plist)
-                    } else {
-                        let dlist = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
-                        let fi = nf
-                        while fi > 0u64 {
-                            fi -= 1u64
-                            let db = (nf - fi).to_u32()
-                            let fv = g.ast.add_var(db)
-                            let fd = g.ensure_data(fv, ftys[fi], .Native)?
-                            dlist = g.emit_app2(uplc.BI_MK_CONS, fd, dlist)
-                        }
-                        if def_layout == .ListLayout {
-                            g.emit_app1(uplc.BI_LIST_DATA, dlist)
-                        } else {
-                            let ctag = g.emit_int(0i64)
-                            g.emit_app2(uplc.BI_CONSTR_DATA, ctag, dlist)
-                        }
-                    }
+                    let body = g.emit_app2(uplc.BI_CONSTR_DATA, g.emit_int(vi.to_i64()), dlist)
                     g.pop_vars(nf)
-                    for _ in 0..nf {
-                        body = g.ast.add_lam(body)
-                    }
-                    let brs = Vec.with_capacity<u32>(1)
+                    for _ in 0..nf { body = g.ast.add_lam(body) }
                     brs.push(body)
-                    g.ast.add_case(term, brs)
                 }
-                .Enum(vars) => {
-                    let nv = vars.len()
-                    let brs = Vec.with_capacity<u32>(nv)
-                    for vi in 0..nv {
-                        let nf = vars[vi].fields.len()
-                        let ftys = Vec.with_capacity<u32>(nf)
-                        for i in 0..nf { ftys.push(vars[vi].fields[i].ty) }
-                        for i in 0..nf { g.push_var("__ef", ftys[i], .Native) }
-                        let dlist = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
-                        let fi = nf
-                        while fi > 0u64 {
-                            fi -= 1u64
-                            let db = (nf - fi).to_u32()
-                            let fv = g.ast.add_var(db)
-                            let fd = g.ensure_data(fv, ftys[fi], .Native)?
-                            dlist = g.emit_app2(uplc.BI_MK_CONS, fd, dlist)
-                        }
-                        let body = g.emit_app2(uplc.BI_CONSTR_DATA, g.emit_int(vi.to_i64()), dlist)
-                        g.pop_vars(nf)
-                        for _ in 0..nf { body = g.ast.add_lam(body) }
-                        brs.push(body)
-                    }
-                    g.ast.add_case(term, brs)
+                g.ast.add_case(term, brs)
+            } else {
+                let raw_base = match g.prog.types.defs[did.to_u64()].kind {
+                    .Distinct(b) => b
+                    _ => TY_NASH_DATA
                 }
-                .Distinct(base) => g.ensure_data(term, base, .Native)?
+                let sub_base = g.prog.types.subst_def_ty(did, targs.view_of(), raw_base)
+                g.ensure_data(term, sub_base, .Native)?
             }
         }
         .Option(inner_ty) => {
@@ -2767,9 +2846,9 @@ priv fn Codegen.emit_bind_sop_field_pats(
 }
 
 /// Resolve constructor `(tag, total_variants, field_tys)` for `Option` or Enum `ty`.
-priv fn Codegen.resolve_ctor_layout(g: Codegen, path: [str], ty: u32) -> (u64, u64, Vec<u32>) {
+priv fn Codegen.resolve_ctor_layout(mut g: Codegen, path: [str], ty: u32) -> (u64, u64, Vec<u32>) {
     let cname = path[path.len() - 1u64].clone()
-    let u = g.prog.types.underlying(ty)
+    let u = g.prog.types.underlying_mut(ty)
     match g.prog.types.tys[u.to_u64()] {
         .Option(inner) => {
             if cname == "Some" {
@@ -2779,28 +2858,42 @@ priv fn Codegen.resolve_ctor_layout(g: Codegen, path: [str], ty: u32) -> (u64, u
             }
             return (1u64, 2u64, Vec.new<u32>())
         }
-        .Named(did, _) => {
-            match g.prog.types.defs[did.to_u64()].kind {
+        .Named(did, args) => {
+            let targs = Vec.with_capacity<u32>(args.len())
+            for ai in 0..args.len() { targs.push(args[ai]) }
+            let raw_res: Option<(u64, u64, Vec<u32>)> = match g.prog.types.defs[did.to_u64()].kind {
                 .Enum(vars) => {
                     let nv = vars.len()
                     for vi in 0..nv {
                         if vars[vi].name == cname {
                             let fs = Vec.with_capacity<u32>(vars[vi].fields.len())
                             for fi in 0..vars[vi].fields.len() { fs.push(vars[vi].fields[fi].ty) }
-                            return (vi, nv, fs)
+                            break .Some((vi, nv, fs))
                         }
+                    } else {
+                        .None
                     }
                 }
                 .Record(fields) => {
                     let fs = Vec.with_capacity<u32>(fields.len())
                     for fi in 0..fields.len() { fs.push(fields[fi].ty) }
-                    return (0u64, 1u64, fs)
+                    .Some((0u64, 1u64, fs))
                 }
                 .Distinct(base) => {
-                    let fs = Vec.new<u32>()
+                    let fs = Vec.with_capacity<u32>(1)
                     fs.push(base)
-                    return (0u64, 1u64, fs)
+                    .Some((0u64, 1u64, fs))
                 }
+            }
+            match raw_res {
+                .Some((tag, nv, raw_fs)) => {
+                    let sub_fs = Vec.with_capacity<u32>(raw_fs.len())
+                    for fi in 0..raw_fs.len() {
+                        sub_fs.push(g.prog.types.subst_def_ty(did, targs.view_of(), raw_fs[fi]))
+                    }
+                    return (tag, nv, sub_fs)
+                }
+                .None => {}
             }
         }
         _ => {}
@@ -4344,7 +4437,16 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                 fnames.push(fields[i].name.clone())
                 fvals.push(fields[i].value)
             }
-            let (def_names, def_tys) = match g.prog.types.defs[owner_def.to_u64()].kind {
+            let u_rec = g.prog.types.underlying_mut(meta.ty)
+            let rec_targs = match g.prog.types.tys[u_rec.to_u64()] {
+                .Named(_, args) => {
+                    let ac = Vec.with_capacity<u32>(args.len())
+                    for ai in 0..args.len() { ac.push(args[ai]) }
+                    ac
+                }
+                _ => Vec.new<u32>()
+            }
+            let (def_names, raw_def_tys) = match g.prog.types.defs[owner_def.to_u64()].kind {
                 .Record(rf) => {
                     let ns = Vec.with_capacity<str>(rf.len())
                     let ts = Vec.with_capacity<u32>(rf.len())
@@ -4355,6 +4457,10 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     (ns, ts)
                 }
                 _ => (Vec.new<str>(), Vec.new<u32>())
+            }
+            let def_tys = Vec.with_capacity<u32>(raw_def_tys.len())
+            for i in 0..raw_def_tys.len() {
+                def_tys.push(g.prog.types.subst_def_ty(owner_def, rec_targs.view_of(), raw_def_tys[i]))
             }
             let nf = def_names.len()
             let (t_term, t_repr) = g.emit_expr(target)?
@@ -4538,9 +4644,13 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
             let (t2, r2) = g.emit_expr(snd)?
             let ty1 = g.prog.modules[m].expr_meta[fst.to_u64()].ty
             let ty2 = g.prog.modules[m].expr_meta[snd.to_u64()].ty
+            if g.is_data_ty(ty1) && g.is_data_ty(ty2) {
+                let d1 = g.ensure_data(t1, ty1, r1)?
+                let d2 = g.ensure_data(t2, ty2, r2)?
+                return (g.emit_app2(uplc.BI_MK_PAIR_DATA, d1, d2), .Native)
+            }
             let (n1, _) = g.ensure_native(t1, ty1, r1)
             let (n2, _) = g.ensure_native(t2, ty2, r2)
-            // Represent native pairs as SOP constr(0, [n1, n2]) OR mkPairData for Data pairs
             let fs = Vec.with_capacity<u32>(2)
             fs.push(n1)
             fs.push(n2)
@@ -5074,8 +5184,7 @@ priv fn Codegen.emit_call_expr(
                 .None => false
             }
             let np = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_tys.len()
-            let is_mono = g.prog.modules[tm].fn_sigs[fidx.to_u64()].type_param_vars.is_empty()
-            if !is_self_call && is_mono && args.len() == np && !g.fn_spec_active(tm, fidx) {
+            if !is_self_call && args.len() == np && !g.fn_spec_active(tm, fidx) {
                 let na = args.len()
                 let arg_ts = Vec.with_capacity<u32>(na)
                 let arg_tys = Vec.with_capacity<u32>(na)
@@ -5093,7 +5202,7 @@ priv fn Codegen.emit_call_expr(
                     arg_reprs.push(er)
                 }
                 if has_non_default {
-                    let (fn_t, ret_r) = g.emit_fn_specialized_in(tm, fidx, arg_reprs.view_of(), false)?
+                    let (fn_t, ret_r) = g.emit_fn_specialized_in(tm, fidx, arg_tys.view_of(), arg_reprs.view_of(), false)?
                     let cur = fn_t
                     for i in 0..na {
                         cur = g.ast.add_apply(cur, arg_ts[i])
@@ -6700,9 +6809,8 @@ priv fn Codegen.emit_call_args_cps(
             }
             let is_failable = g.prog.modules[tm].fn_sigs[fidx.to_u64()].is_failable
             let np = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_names.len()
-            let is_mono = g.prog.modules[tm].fn_sigs[fidx.to_u64()].type_param_vars.is_empty()
             let has_non_default = false
-            if !is_self_call && is_mono && arg_names.len() == np && !g.fn_spec_active(tm, fidx) {
+            if !is_self_call && arg_names.len() == np && !g.fn_spec_active(tm, fidx) {
                 for i in 0..np {
                     let pt = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_tys[i]
                     if arg_reprs[i] != g.stdlib_param_repr(pt) {
@@ -6712,7 +6820,7 @@ priv fn Codegen.emit_call_args_cps(
             }
             if !is_failable {
                 if has_non_default {
-                    let (fn_t, _) = g.emit_fn_specialized_in(tm, fidx, arg_reprs.view_of(), true)?
+                    let (fn_t, _) = g.emit_fn_specialized_in(tm, fidx, arg_tys.view_of(), arg_reprs.view_of(), true)?
                     let cur = fn_t
                     for i in 0..arg_names.len() {
                         cur = g.ast.add_apply(cur, g.env_var(arg_names[i]))
@@ -6740,6 +6848,10 @@ priv fn Codegen.emit_call_args_cps(
             g.mod_idx = tm
             let pnames = Vec.with_capacity<str>(np)
             let ptys = Vec.with_capacity<u32>(np)
+            let tp_vars = Vec.with_capacity<u32>(g.prog.modules[tm].fn_sigs[fidx.to_u64()].type_param_vars.len())
+            for k in 0..g.prog.modules[tm].fn_sigs[fidx.to_u64()].type_param_vars.len() {
+                tp_vars.push(g.prog.modules[tm].fn_sigs[fidx.to_u64()].type_param_vars[k])
+            }
             for i in 0..np {
                 pnames.push(g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_names[i].clone())
                 ptys.push(g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_tys[i])
@@ -6747,13 +6859,23 @@ priv fn Codegen.emit_call_args_cps(
             let ret_ty = g.prog.modules[tm].fn_sigs[fidx.to_u64()].ret_ty
             let body_id = g.prog.modules[tm].parsed.fns[fidx.to_u64()].body
             let spec_key = (tm << 32u64) | fidx.to_u64()
-            if has_non_default { g.fn_spec_stack.push(spec_key) }
+            let bound_vids = Vec.new<u32>()
+            if has_non_default {
+                g.fn_spec_stack.push(spec_key)
+                for i in 0..np {
+                    g.bind_type_param_links(ptys[i], arg_tys[i], tp_vars.view_of(), mut bound_vids)
+                }
+            }
             for i in 0..np {
                 let pr = if has_non_default { arg_reprs[i] } else { g.stdlib_param_repr(ptys[i]) }
-                g.push_var(pnames[i], ptys[i], pr)
+                let bind_ty = if has_non_default { arg_tys[i] } else { ptys[i] }
+                g.push_var(pnames[i], bind_ty, pr)
             }
             let body_cps = g.emit_cps(body_id, k_ok, k_fail, ret_ty)?
             g.pop_vars(np)
+            for bi in 0..bound_vids.len() {
+                g.prog.types.var_links[bound_vids[bi].to_u64()] = NO_NODE
+            }
             if has_non_default { let _ = g.fn_spec_stack.pop() catch { NotFound => 0u64 } }
             g.mod_idx = saved_mod
             let lam = body_cps
@@ -8128,12 +8250,102 @@ priv fn Codegen.emit_const_in(mut g: Codegen, target_mod: u64, const_idx: u32) -
     res
 }
 
-/// Emit a closed repr-specialized UPLC 1.2 lambda for a monomorphic `ModuleFn`, preserving
-/// `RawData` / `DataElemList` / `DataPairList` arguments without eagerly decoding to `Native`.
+/// Temporarily bind a polymorphic function's `type_param_vars` in `var_links` to the concrete
+/// call-site argument types so repr-specialized codegen sees exact concrete types inside the body.
+priv fn Codegen.bind_type_param_links(
+    mut g: Codegen,
+    pattern_ty: u32,
+    concrete_ty: u32,
+    tp_vars: [u32],
+    mut bound_vids: Vec<u32>,
+) {
+    if tp_vars.is_empty() { return }
+    let pr = g.prog.types.resolve(pattern_ty)
+    let cr = g.prog.types.resolve(concrete_ty)
+    if pr == cr { return }
+    match g.prog.types.tys[pr.to_u64()] {
+        .Var(vid) => {
+            let is_tp = for k in 0..tp_vars.len() {
+                if tp_vars[k] == vid { break true }
+            } else {
+                false
+            }
+            if is_tp && g.prog.types.var_links[vid.to_u64()] == NO_NODE {
+                g.prog.types.var_links[vid.to_u64()] = cr
+                bound_vids.push(vid)
+            }
+        }
+        .List(pe) => match g.prog.types.tys[cr.to_u64()] {
+            .List(ce) => g.bind_type_param_links(pe, ce, tp_vars, mut bound_vids)
+            _ => {}
+        }
+        .Array(pe) => match g.prog.types.tys[cr.to_u64()] {
+            .Array(ce) => g.bind_type_param_links(pe, ce, tp_vars, mut bound_vids)
+            _ => {}
+        }
+        .Option(pe) => match g.prog.types.tys[cr.to_u64()] {
+            .Option(ce) => g.bind_type_param_links(pe, ce, tp_vars, mut bound_vids)
+            _ => {}
+        }
+        .Pair(pa, pb) => match g.prog.types.tys[cr.to_u64()] {
+            .Pair(ca, cb) => {
+                g.bind_type_param_links(pa, ca, tp_vars, mut bound_vids)
+                g.bind_type_param_links(pb, cb, tp_vars, mut bound_vids)
+            }
+            _ => {}
+        }
+        .Map(pk, pv) => match g.prog.types.tys[cr.to_u64()] {
+            .Map(ck, cv) => {
+                g.bind_type_param_links(pk, ck, tp_vars, mut bound_vids)
+                g.bind_type_param_links(pv, cv, tp_vars, mut bound_vids)
+            }
+            _ => {}
+        }
+        .Named(pd, pargs) => {
+            let p_copy = Vec.with_capacity<u32>(pargs.len())
+            for i in 0..pargs.len() { p_copy.push(pargs[i]) }
+            let c_copy = match g.prog.types.tys[cr.to_u64()] {
+                .Named(cd, cargs) if cd == pd && cargs.len() == p_copy.len() => {
+                    let out = Vec.with_capacity<u32>(cargs.len())
+                    for i in 0..cargs.len() { out.push(cargs[i]) }
+                    out
+                }
+                _ => Vec.new<u32>()
+            }
+            for i in 0..c_copy.len() {
+                g.bind_type_param_links(p_copy[i], c_copy[i], tp_vars, mut bound_vids)
+            }
+        }
+        .Fn { params: pp, ret: pret, failable: _ } => {
+            let pp_copy = Vec.with_capacity<u32>(pp.len())
+            for i in 0..pp.len() { pp_copy.push(pp[i]) }
+            let (cp_copy, cret_opt): (Vec<u32>, Option<u32>) = match g.prog.types.tys[cr.to_u64()] {
+                .Fn { params: cp, ret: cret, failable: _ } if cp.len() == pp_copy.len() => {
+                    let out = Vec.with_capacity<u32>(cp.len())
+                    for i in 0..cp.len() { out.push(cp[i]) }
+                    (out, .Some(cret))
+                }
+                _ => (Vec.new<u32>(), .None)
+            }
+            for i in 0..cp_copy.len() {
+                g.bind_type_param_links(pp_copy[i], cp_copy[i], tp_vars, mut bound_vids)
+            }
+            match cret_opt {
+                .Some(cret) => g.bind_type_param_links(pret, cret, tp_vars, mut bound_vids)
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Emit a closed repr-specialized UPLC 1.2 lambda for a monomorphic or polymorphic `ModuleFn`,
+/// preserving `RawData` / `DataElemList` / `DataPairList` arguments without eagerly decoding to `Native`.
 priv fn Codegen.emit_fn_specialized_in(
     mut g: Codegen,
     target_mod: u64,
     fn_idx: u32,
+    arg_tys: [u32],
     arg_reprs: [ValRepr],
     force_native_ret: bool,
 ) -> (u32, ValRepr) fails { CompileError } {
@@ -8144,6 +8356,10 @@ priv fn Codegen.emit_fn_specialized_in(
     let np = g.prog.modules[m].fn_sigs[fn_idx.to_u64()].param_names.len()
     let pnames = Vec.with_capacity<str>(np)
     let ptys = Vec.with_capacity<u32>(np)
+    let tp_vars = Vec.with_capacity<u32>(g.prog.modules[m].fn_sigs[fn_idx.to_u64()].type_param_vars.len())
+    for k in 0..g.prog.modules[m].fn_sigs[fn_idx.to_u64()].type_param_vars.len() {
+        tp_vars.push(g.prog.modules[m].fn_sigs[fn_idx.to_u64()].type_param_vars[k])
+    }
     for i in 0..np {
         pnames.push(g.prog.modules[m].fn_sigs[fn_idx.to_u64()].param_names[i].clone())
         ptys.push(g.prog.modules[m].fn_sigs[fn_idx.to_u64()].param_tys[i])
@@ -8158,8 +8374,13 @@ priv fn Codegen.emit_fn_specialized_in(
     }
     let spec_key = (target_mod << 32u64) | fn_idx.to_u64()
     g.fn_spec_stack.push(spec_key)
+    let bound_vids = Vec.new<u32>()
     for i in 0..np {
-        g.push_var(pnames[i], ptys[i], arg_reprs[i])
+        if i < arg_tys.len() {
+            g.bind_type_param_links(ptys[i], arg_tys[i], tp_vars.view_of(), mut bound_vids)
+        }
+        let bind_ty = if i < arg_tys.len() { arg_tys[i] } else { ptys[i] }
+        g.push_var(pnames[i], bind_ty, arg_reprs[i])
     }
     let (bt, br) = g.emit_expr(body_id)?
     let (out_t, out_r) = if force_native_ret {
@@ -8169,7 +8390,12 @@ priv fn Codegen.emit_fn_specialized_in(
         (bt, br)
     }
     g.pop_vars(np)
-    let _ = g.fn_spec_stack.pop() catch { NotFound => 0u64 }
+    for bi in 0..bound_vids.len() {
+        g.prog.types.var_links[bound_vids[bi].to_u64()] = NO_NODE
+    }
+    if !g.fn_spec_stack.is_empty() {
+        g.fn_spec_stack.truncate(g.fn_spec_stack.len() - 1u64)
+    }
     while !saved_env.is_empty() {
         let ent = saved_env.pop() catch { NotFound => break }
         g.env.push(ent)
@@ -8422,14 +8648,19 @@ priv fn Codegen.new_state(move prog: CheckedProgram, mod_idx: u64, opts: Codegen
     }
 }
 
-/// Compile every `script` across all modules in a `CheckedProgram` (single ownership, zero clones).
+priv fn is_root_pkg_module(mpath: str) -> bool {
+    mpath == "~" || mpath.starts_with("~/")
+}
+
+/// Compile every `script` across all root-package modules in a `CheckedProgram` (single ownership, zero clones).
 pub fn compile_all_scripts(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<CompiledArtifact> fails { CompileError } {
     let g = Codegen.new_state(move prog, 0u64, opts)
     let out = Vec.new<CompiledArtifact>()
     let nm = g.prog.modules.len()
     for m in 0..nm {
-        g.mod_idx = m
         let mpath = g.prog.modules[m].parsed.module_path.clone()
+        if !is_root_pkg_module(mpath) { continue }
+        g.mod_idx = m
         let ns = g.prog.modules[m].parsed.scripts.len()
         for si in 0..ns {
             let sname = g.prog.modules[m].parsed.scripts[si].name.clone()
@@ -8454,7 +8685,7 @@ pub fn compile_all_scripts(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<
     out
 }
 
-/// Compile every `script` across all modules backed by `.nash/store.db` (`bsqlite`)!
+/// Compile every `script` across all root-package modules backed by `.nash/store.db` (`bsqlite`)!
 /// Skips Slotted E-Graph saturation on `(semantic_hash, profile, release)` cache hits.
 pub fn compile_all_scripts_cached(
     move prog: CheckedProgram,
@@ -8465,8 +8696,9 @@ pub fn compile_all_scripts_cached(
     let out = Vec.new<CompiledArtifact>()
     let nm = g.prog.modules.len()
     for m in 0..nm {
-        g.mod_idx = m
         let mpath = g.prog.modules[m].parsed.module_path.clone()
+        if !is_root_pkg_module(mpath) { continue }
+        g.mod_idx = m
         let ns = g.prog.modules[m].parsed.scripts.len()
         for si in 0..ns {
             let sname = g.prog.modules[m].parsed.scripts[si].name.clone()
@@ -8497,12 +8729,13 @@ pub struct CompiledTest {
     pub budget: BudgetConstraint,
 }
 
-/// Compile every `test` block across all modules in a `CheckedProgram`.
+/// Compile every `test` block across all root-package modules in a `CheckedProgram`.
 pub fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<CompiledTest> fails { CompileError } {
     let g = Codegen.new_state(move prog, 0u64, opts)
     let out = Vec.new<CompiledTest>()
     let nm = g.prog.modules.len()
     for m in 0..nm {
+        if !is_root_pkg_module(g.prog.modules[m].parsed.module_path) { continue }
         g.mod_idx = m
         let nt = g.prog.modules[m].parsed.tests.len()
         for ti in 0..nt {
@@ -8529,7 +8762,7 @@ pub fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<Co
     out
 }
 
-/// Compile every `test` block backed by `.nash/store.db`.
+/// Compile every `test` block in root-package modules backed by `.nash/store.db`.
 pub fn compile_all_tests_cached(
     move prog: CheckedProgram,
     opts: CodegenOpts,
@@ -8539,6 +8772,7 @@ pub fn compile_all_tests_cached(
     let out = Vec.new<CompiledTest>()
     let nm = g.prog.modules.len()
     for m in 0..nm {
+        if !is_root_pkg_module(g.prog.modules[m].parsed.module_path) { continue }
         g.mod_idx = m
         let nt = g.prog.modules[m].parsed.tests.len()
         for ti in 0..nt {
@@ -8572,7 +8806,7 @@ pub struct CompiledFuzz {
     pub param_tys: Vec<u32>,
 }
 
-/// Compile every `fuzz` property across all modules in a `CheckedProgram`.
+/// Compile every `fuzz` property across all root-package modules in a `CheckedProgram`.
 /// Each fuzz compiles to a UPLC lambda accepting CBOR `Data` arguments matching its parameters:
 /// - `assume cond` emits `Constr(1, [])` (Discard) when false
 /// - normal completion returns `Unit` or `Constr(0, [])` (Pass)
@@ -8585,6 +8819,7 @@ pub fn compile_all_fuzzes(
     let out = Vec.new<CompiledFuzz>()
     let nm = g.prog.modules.len()
     for m in 0..nm {
+        if !is_root_pkg_module(g.prog.modules[m].parsed.module_path) { continue }
         g.mod_idx = m
         let nf = g.prog.modules[m].parsed.fuzzes.len()
         for fi in 0..nf {
