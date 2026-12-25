@@ -7,6 +7,7 @@ pub struct OptStats {
     pub rewrites_applied: u32,
     pub vm_const_folds: u32,
     pub cse_hoisted: u32,
+    pub hoisted_arrays: u32 = 0u32,
     pub eclasses: u32,
     pub terms_before: u32,
     pub terms_after: u32,

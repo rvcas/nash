@@ -204,7 +204,7 @@ priv fn format_build_artifact_line(art: CompiledArtifact, color: bool, verbose: 
     let out = "  ${glyph} ${p.bold.apply("build")}   ${status_pad_right(art.name, 16u64)} ${size_s} flat${dot_sep(p)}${p.dim.apply(terms_s)}${dot_sep(p)}${p.dim.apply(rw_s)}"
     if verbose {
         let short_sem = if art.semantic_hash.len() >= 12u64 { art.semantic_hash[0..12].clone() } else { art.semantic_hash.clone() }
-        let extra = "sem=${short_sem} · folds=${std.text.show(st.vm_const_folds)} · cse=${std.text.show(st.cse_hoisted)} · fused=${std.text.show(art.fused_query_count)}"
+        let extra = "sem=${short_sem} · folds=${std.text.show(st.vm_const_folds)} · cse=${std.text.show(st.cse_hoisted)} · fused=${std.text.show(art.fused_query_count)} · hoisted=${std.text.show(art.hoisted_arrays)}"
         out.push(dot_sep(p))
         out.push(p.dim.apply(extra))
     }
@@ -224,6 +224,67 @@ priv fn format_build_summary_line(count: u64, cached_count: u64, total_bytes: u6
         out.push(p.cached.apply("${std.text.show(cached_count)} cached"))
     }
     out
+}
+
+priv fn status_pad_left(s: str, width: u64) -> str {
+    let n = biopsy.utf8_char_count(s, 0u64, std.bytes.of_str(s).len())
+    if n >= width {
+        return s.clone()
+    }
+    let out: str = ""
+    for _ in 0..(width - n) {
+        out.push(" ")
+    }
+    out.push(s)
+    out
+}
+
+priv fn format_pct(part: i64, total: i64) -> str {
+    if total <= 0i64 || part <= 0i64 {
+        return "0.0%"
+    }
+    let tenths = (part * 1000i64) / total
+    let clamped = if tenths > 1000i64 { 1000i64 } else { tenths }
+    let whole = clamped / 10i64
+    let frac = clamped % 10i64
+    "${std.text.show(whole)}.${std.text.show(frac)}%"
+}
+
+/// Render an aligned per-constraint ExBudget profile table for `nash test --profile`.
+pub fn format_profile_table_lines(res: TestRunResult, color: bool) -> Vec<str> {
+    let lines = Vec.new<str>()
+    if res.profile_entries.is_empty() {
+        return lines
+    }
+    let p = make_palette(color)
+    let hdr_c = status_pad_right("Constraint", 46u64)
+    let hdr_h = status_pad_left("Hits", 5u64)
+    let hdr_sc = status_pad_left("Self CPU (%)", 16u64)
+    let hdr_tc = status_pad_left("Total CPU", 11u64)
+    let hdr_sm = status_pad_left("Self Mem (%)", 16u64)
+    lines.push("      ${p.dim.apply("${hdr_c} ${hdr_h} ${hdr_sc} ${hdr_tc} ${hdr_sm}")}")
+    lines.push("      ${p.dim.apply("──────────────────────────────────────────────────────────────────────────────────────────────────")}")
+    for i in 0..res.profile_entries.len() {
+        let e = res.profile_entries[i]
+        let tag = status_pad_right(e.kind, 6u64)
+        let loc_lbl = if e.label != "" { "${e.location}  ${e.label}" } else { e.location.clone() }
+        let full_c = "${tag} ${loc_lbl}"
+        let c_col = if biopsy.utf8_char_count(full_c, 0u64, std.bytes.of_str(full_c).len()) > 46u64 {
+            let bs = std.bytes.of_str(full_c)
+            let cut = if bs.len() > 45u64 { 45u64 } else { bs.len() }
+            "${full_c[0..cut]}…"
+        } else {
+            status_pad_right(full_c, 46u64)
+        }
+        let h_col = status_pad_left(std.text.show(e.hits), 5u64)
+        let sc_str = "${format_metric(e.self_cpu)} (${format_pct(e.self_cpu, res.cpu)})"
+        let sc_col = status_pad_left(sc_str, 16u64)
+        let tc_col = status_pad_left(format_metric(e.total_cpu), 11u64)
+        let sm_str = "${format_metric(e.self_mem)} (${format_pct(e.self_mem, res.mem)})"
+        let sm_col = status_pad_left(sm_str, 16u64)
+        lines.push("      ${c_col} ${p.dim.apply(h_col)} ${sc_col} ${p.dim.apply(tc_col)} ${sm_col}")
+    }
+    lines
 }
 
 priv fn format_test_result_line(res: TestRunResult, color: bool, verbose: bool) -> str {
@@ -335,6 +396,10 @@ pub layer Status.Styled(color: bool, verbose: bool): Status needs { std.sys.Stdi
 
     fn test_result(res: TestRunResult) {
         status_write_out(format_test_result_line(res, color, verbose))
+        let plines = format_profile_table_lines(res, color)
+        for i in 0..plines.len() {
+            status_write_out(plines[i])
+        }
     }
 
     fn fuzz_result(res: FuzzRunResult) {
@@ -453,7 +518,7 @@ pub layer Status.Json: Status needs { std.sys.Stdio, biopsy.Sink } {
         let st = art.opt_stats
         let cached_s = if art.cache_hit { "true" } else { "false" }
         status_write_out(
-            "{\"event\":\"build_artifact\",\"name\":${json_escape(art.name)},\"flat_bytes\":${std.text.show(art.flat_bytes.len())},\"semantic_hash\":${json_escape(art.semantic_hash)},\"flat_hash\":${json_escape(art.flat_hash)},\"cache_hit\":${cached_s},\"terms_before\":${std.text.show(st.terms_before)},\"terms_after\":${std.text.show(st.terms_after)},\"rewrites\":${std.text.show(st.rewrites_applied)},\"vm_folds\":${std.text.show(st.vm_const_folds)},\"cse_hoisted\":${std.text.show(st.cse_hoisted)},\"fused_queries\":${std.text.show(art.fused_query_count)}}",
+            "{\"event\":\"build_artifact\",\"name\":${json_escape(art.name)},\"flat_bytes\":${std.text.show(art.flat_bytes.len())},\"semantic_hash\":${json_escape(art.semantic_hash)},\"flat_hash\":${json_escape(art.flat_hash)},\"cache_hit\":${cached_s},\"terms_before\":${std.text.show(st.terms_before)},\"terms_after\":${std.text.show(st.terms_after)},\"rewrites\":${std.text.show(st.rewrites_applied)},\"vm_folds\":${std.text.show(st.vm_const_folds)},\"cse_hoisted\":${std.text.show(st.cse_hoisted)},\"hoisted_arrays\":${std.text.show(art.hoisted_arrays)},\"fused_queries\":${std.text.show(art.fused_query_count)}}",
         )
     }
 
@@ -465,8 +530,20 @@ pub layer Status.Json: Status needs { std.sys.Stdio, biopsy.Sink } {
         let pass_s = if res.passed { "true" } else { "false" }
         let b_s = if res.budget_ok { "true" } else { "false" }
         let c_s = if res.cached { "true" } else { "false" }
+        let prof_json: str = ""
+        if !res.profile_entries.is_empty() {
+            prof_json.push(",\"profile\":[")
+            for i in 0..res.profile_entries.len() {
+                if i > 0u64 { prof_json.push(",") }
+                let e = res.profile_entries[i]
+                prof_json.push(
+                    "{\"kind\":${json_escape(e.kind)},\"location\":${json_escape(e.location)},\"label\":${json_escape(e.label)},\"hits\":${std.text.show(e.hits)},\"self_cpu\":${std.text.show(e.self_cpu)},\"self_mem\":${std.text.show(e.self_mem)},\"total_cpu\":${std.text.show(e.total_cpu)},\"total_mem\":${std.text.show(e.total_mem)}}",
+                )
+            }
+            prof_json.push("]")
+        }
         status_write_out(
-            "{\"event\":\"test\",\"name\":${json_escape(res.name)},\"passed\":${pass_s},\"budget_ok\":${b_s},\"cached\":${c_s},\"cpu\":${std.text.show(res.cpu)},\"mem\":${std.text.show(res.mem)},\"steps\":${std.text.show(res.steps)},\"flat_bytes\":${std.text.show(res.flat_bytes)},\"delta_note\":${json_escape(res.delta_note)},\"reason\":${json_escape(res.reason)}}",
+            "{\"event\":\"test\",\"name\":${json_escape(res.name)},\"passed\":${pass_s},\"budget_ok\":${b_s},\"cached\":${c_s},\"cpu\":${std.text.show(res.cpu)},\"mem\":${std.text.show(res.mem)},\"steps\":${std.text.show(res.steps)},\"flat_bytes\":${std.text.show(res.flat_bytes)},\"delta_note\":${json_escape(res.delta_note)},\"reason\":${json_escape(res.reason)}${prof_json}}",
         )
     }
 

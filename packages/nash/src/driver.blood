@@ -10,7 +10,19 @@ pub struct RunOutcome {
     pub flat_bytes: u64,
 }
 
-/// Result of running a single Nash `test "..."` declaration (including `@budget`, cache, and deltas).
+/// Aggregated per-constraint ExBudget profile row from `nash test --profile`.
+pub struct ProfileEntry {
+    pub kind: str,
+    pub location: str,
+    pub label: str,
+    pub hits: u32,
+    pub self_cpu: i64,
+    pub self_mem: i64,
+    pub total_cpu: i64,
+    pub total_mem: i64,
+}
+
+/// Result of running a single Nash `test "..."` declaration (including `@budget`, cache, deltas, and profile).
 pub struct TestRunResult {
     pub name: str,
     pub passed: bool,
@@ -22,6 +34,7 @@ pub struct TestRunResult {
     pub mem: i64,
     pub steps: u64,
     pub flat_bytes: u64,
+    pub profile_entries: Vec<ProfileEntry> = [],
 }
 
 /// Source module descriptor `(module_path, source_text, optional display file_path)`.
@@ -72,6 +85,18 @@ pub fn check_sources(units: [SourceUnit]) -> CheckedProgram fails { CompileError
         scan += 1u64
     }
     check_modules(move mods)?
+}
+
+/// Typecheck and run smart-contract query lints on a single Nash source string.
+pub fn lint_source(src: str) -> Vec<Diag> fails { CompileError } {
+    let prog = check_source(src)?
+    lint_program(prog)
+}
+
+/// Typecheck and run smart-contract query lints across multiple Nash modules.
+pub fn lint_sources(units: [SourceUnit]) -> Vec<Diag> fails { CompileError } {
+    let prog = check_sources(units)?
+    lint_program(prog)
 }
 
 /// Compile every `script` in a single Nash source string to UPLC 1.2 + Flat bytes.
@@ -162,14 +187,342 @@ priv fn check_budget(budget: BudgetConstraint, cpu: i64, mem: i64, flat_len: u64
     (true, "")
 }
 
-priv fn execute_compiled_tests(compiled: [CompiledTest]) -> Vec<TestRunResult> {
+priv struct OpenProfSpan {
+    pub key: str,
+    pub kind: str,
+    pub location: str,
+    pub label: str,
+    pub start_cpu: i64,
+    pub start_mem: i64,
+    pub child_total_cpu: i64,
+    pub child_total_mem: i64,
+    pub child_overhead_cpu: i64,
+    pub child_overhead_mem: i64,
+}
+
+priv fn parse_prof_payload(payload: str) -> (str, str, str) {
+    let bs = std.bytes.of_str(payload)
+    let n = bs.len()
+    let p1 = n
+    let p2 = n
+    for i in 0..n {
+        if bs[i] == 124u8 {
+            if p1 == n {
+                p1 = i
+            } else {
+                p2 = i
+                break
+            }
+        }
+    }
+    if p1 < n && p2 < n {
+        return (payload[0..p1].clone(), payload[(p1 + 1u64)..p2].clone(), payload[(p2 + 1u64)..n].clone())
+    }
+    if p1 < n {
+        return (payload[0..p1].clone(), payload[(p1 + 1u64)..n].clone(), "")
+    }
+    ("expr", payload.clone(), "")
+}
+
+/// Calibrate exact `(inner_cpu, inner_mem, full_cpu, full_mem)` instrumentation overhead for one
+/// paired `BI_TRACE` profile span directly on `packages/uplc` with the active `CostModel`.
+priv fn calibrate_profile_overhead(cm: uplc.CostModel) -> (i64, i64, i64, i64) {
+    let ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
+    let arena = uplc.VmArena.new()
+    arena.profile_traces = true
+
+    let ft1 = ast.add_force(ast.add_builtin(uplc.BI_TRACE))
+    let s_str = ast.add_const(arena.intern_str("__nash_prof_s:c|c:0|c"))
+    let u1 = ast.add_const(uplc.Val.unit())
+    let start_call = ast.add_apply(ast.add_apply(ft1, s_str), u1)
+
+    let ft2 = ast.add_force(ast.add_builtin(uplc.BI_TRACE))
+    let e_str = ast.add_const(arena.intern_str("__nash_prof_e:c|c:0|c"))
+    let end_call = ast.add_apply(ast.add_apply(ft2, e_str), ast.add_var(1u32))
+
+    let u2 = ast.add_const(uplc.Val.unit())
+    let inner = ast.add_apply(ast.add_lam(end_call), u2)
+    ast.root = ast.add_apply(ast.add_lam(inner), start_call)
+
+    let ir = uplc.compile_ir(ast, true)
+    let step_cpu = cm.machine.const_cost.cpu
+    let step_mem = cm.machine.const_cost.mem
+    provide { uplc.PureCrypto } {
+        let maybe_res: Option<uplc.EvalResult> = try uplc.run_ir_with_model(ir, mut arena, default_eval_budget(), cm)
+        match maybe_res {
+            .Some(res) if arena.trace_events.len() >= 2u64 => {
+                let inner_cpu = arena.trace_events[1].cpu - arena.trace_events[0].cpu - step_cpu
+                let inner_mem = arena.trace_events[1].mem - arena.trace_events[0].mem - step_mem
+                let full_cpu = res.spent.cpu - cm.machine.startup.cpu - step_cpu
+                let full_mem = res.spent.mem - cm.machine.startup.mem - step_mem
+                return (
+                    if inner_cpu > 0i64 { inner_cpu } else { 0i64 },
+                    if inner_mem > 0i64 { inner_mem } else { 0i64 },
+                    if full_cpu > 0i64 { full_cpu } else { 0i64 },
+                    if full_mem > 0i64 { full_mem } else { 0i64 },
+                )
+            }
+            _ => {}
+        }
+    }
+    let tc = cm.builtins[uplc.BI_TRACE.to_u64()].cpu.eval(0i64, 0i64, 0i64, 0i64)
+    let tm = cm.builtins[uplc.BI_TRACE.to_u64()].mem.eval(0i64, 0i64, 0i64, 0i64)
+    (tc + 6i64 * step_cpu, tm + 6i64 * step_mem, 2i64 * tc + 12i64 * step_cpu, 2i64 * tm + 12i64 * step_mem)
+}
+
+priv fn add_prof_sample(
+    mut entries: Vec<ProfileEntry>,
+    kind: str,
+    location: str,
+    label: str,
+    self_cpu: i64,
+    self_mem: i64,
+    total_cpu: i64,
+    total_mem: i64,
+    is_recursive_active: bool,
+) {
+    for i in 0..entries.len() {
+        if entries[i].kind == kind && entries[i].location == location && entries[i].label == label {
+            entries[i].hits += 1u32
+            entries[i].self_cpu += self_cpu
+            entries[i].self_mem += self_mem
+            if !is_recursive_active {
+                entries[i].total_cpu += total_cpu
+                entries[i].total_mem += total_mem
+            }
+            return
+        }
+    }
+    entries.push(ProfileEntry {
+        kind: kind.clone(),
+        location: location.clone(),
+        label: label.clone(),
+        hits: 1u32,
+        self_cpu,
+        self_mem,
+        total_cpu,
+        total_mem,
+    })
+}
+
+/// Aggregate raw `TraceEvent` markers from a profiled VM run into per-constraint `ProfileEntry`
+/// records with both self (exclusive) and total (inclusive) CPU & Mem, subtracting trace overhead.
+/// Returns `(sorted_entries, total_overhead_cpu, total_overhead_mem)`.
+pub fn aggregate_profile_events(
+    events: [uplc.TraceEvent],
+    final_cpu: i64,
+    final_mem: i64,
+    cm: uplc.CostModel,
+) -> (Vec<ProfileEntry>, i64, i64) {
+    let (inner_cpu, inner_mem, full_cpu, full_mem) = calibrate_profile_overhead(cm)
+    let start_only_cpu = if full_cpu > inner_cpu { full_cpu - inner_cpu } else { 0i64 }
+    let start_only_mem = if full_mem > inner_mem { full_mem - inner_mem } else { 0i64 }
+
+    let stack = Vec.new<OpenProfSpan>()
+    let entries = Vec.new<ProfileEntry>()
+    let root_overhead_cpu: i64 = 0i64
+    let root_overhead_mem: i64 = 0i64
+
+    for i in 0..events.len() {
+        let msg = events[i].msg
+        if msg.starts_with("__nash_prof_s:") {
+            let payload = msg[14..msg.len()].clone()
+            let (kind, location, label) = parse_prof_payload(payload)
+            stack.push(OpenProfSpan {
+                key: payload,
+                kind,
+                location,
+                label,
+                start_cpu: events[i].cpu,
+                start_mem: events[i].mem,
+                child_total_cpu: 0i64,
+                child_total_mem: 0i64,
+                child_overhead_cpu: 0i64,
+                child_overhead_mem: 0i64,
+            })
+        } else if msg.starts_with("__nash_prof_e:") {
+            let payload = msg[14..msg.len()].clone()
+            // Locate matching open span on stack (normally top of stack)
+            let match_idx: u64 = stack.len()
+            let k = stack.len()
+            while k > 0u64 {
+                k -= 1u64
+                if stack[k].key == payload {
+                    match_idx = k
+                    break
+                }
+            }
+            if match_idx == stack.len() {
+                continue
+            }
+            // Unwind any unclosed inner spans above `match_idx` first
+            while stack.len() > match_idx + 1u64 {
+                let top_i = stack.len() - 1u64
+                let sp_kind = stack[top_i].kind.clone()
+                let sp_loc = stack[top_i].location.clone()
+                let sp_lbl = stack[top_i].label.clone()
+                let sp_key = stack[top_i].key.clone()
+                let raw_c = events[i].cpu - stack[top_i].start_cpu - stack[top_i].child_overhead_cpu
+                let raw_m = events[i].mem - stack[top_i].start_mem - stack[top_i].child_overhead_mem
+                let tot_c = if raw_c > 0i64 { raw_c } else { 0i64 }
+                let tot_m = if raw_m > 0i64 { raw_m } else { 0i64 }
+                let slf_c = if tot_c > stack[top_i].child_total_cpu { tot_c - stack[top_i].child_total_cpu } else { 0i64 }
+                let slf_m = if tot_m > stack[top_i].child_total_mem { tot_m - stack[top_i].child_total_mem } else { 0i64 }
+                let ch_ov_c = stack[top_i].child_overhead_cpu
+                let ch_ov_m = stack[top_i].child_overhead_mem
+                stack.truncate(top_i)
+                let rec_active = for si in 0..stack.len() {
+                    if stack[si].key == sp_key { break true }
+                } else { false }
+                add_prof_sample(mut entries, sp_kind, sp_loc, sp_lbl, slf_c, slf_m, tot_c, tot_m, rec_active)
+                if !stack.is_empty() {
+                    let pi = stack.len() - 1u64
+                    stack[pi].child_total_cpu += tot_c
+                    stack[pi].child_total_mem += tot_m
+                    stack[pi].child_overhead_cpu += start_only_cpu + ch_ov_c
+                    stack[pi].child_overhead_mem += start_only_mem + ch_ov_m
+                } else {
+                    root_overhead_cpu += start_only_cpu + ch_ov_c
+                    root_overhead_mem += start_only_mem + ch_ov_m
+                }
+            }
+            let top_i = stack.len() - 1u64
+            let sp_kind = stack[top_i].kind.clone()
+            let sp_loc = stack[top_i].location.clone()
+            let sp_lbl = stack[top_i].label.clone()
+            let sp_key = stack[top_i].key.clone()
+            let raw_c = events[i].cpu - stack[top_i].start_cpu - inner_cpu - stack[top_i].child_overhead_cpu
+            let raw_m = events[i].mem - stack[top_i].start_mem - inner_mem - stack[top_i].child_overhead_mem
+            let tot_c = if raw_c > 0i64 { raw_c } else { 0i64 }
+            let tot_m = if raw_m > 0i64 { raw_m } else { 0i64 }
+            let slf_c = if tot_c > stack[top_i].child_total_cpu { tot_c - stack[top_i].child_total_cpu } else { 0i64 }
+            let slf_m = if tot_m > stack[top_i].child_total_mem { tot_m - stack[top_i].child_total_mem } else { 0i64 }
+            let ch_ov_c = stack[top_i].child_overhead_cpu
+            let ch_ov_m = stack[top_i].child_overhead_mem
+            stack.truncate(top_i)
+            let rec_active = for si in 0..stack.len() {
+                if stack[si].key == sp_key { break true }
+            } else { false }
+            add_prof_sample(mut entries, sp_kind, sp_loc, sp_lbl, slf_c, slf_m, tot_c, tot_m, rec_active)
+            if !stack.is_empty() {
+                let pi = stack.len() - 1u64
+                stack[pi].child_total_cpu += tot_c
+                stack[pi].child_total_mem += tot_m
+                stack[pi].child_overhead_cpu += full_cpu + ch_ov_c
+                stack[pi].child_overhead_mem += full_mem + ch_ov_m
+            } else {
+                root_overhead_cpu += full_cpu + ch_ov_c
+                root_overhead_mem += full_mem + ch_ov_m
+            }
+        }
+    }
+
+    // Unwind any still-open spans (e.g. a failing direct `assert` / `let?` that aborted on `(error)`)
+    while !stack.is_empty() {
+        let top_i = stack.len() - 1u64
+        let sp_kind = stack[top_i].kind.clone()
+        let sp_loc = stack[top_i].location.clone()
+        let sp_lbl = stack[top_i].label.clone()
+        let sp_key = stack[top_i].key.clone()
+        let raw_c = final_cpu - stack[top_i].start_cpu - stack[top_i].child_overhead_cpu
+        let raw_m = final_mem - stack[top_i].start_mem - stack[top_i].child_overhead_mem
+        let tot_c = if raw_c > 0i64 { raw_c } else { 0i64 }
+        let tot_m = if raw_m > 0i64 { raw_m } else { 0i64 }
+        let slf_c = if tot_c > stack[top_i].child_total_cpu { tot_c - stack[top_i].child_total_cpu } else { 0i64 }
+        let slf_m = if tot_m > stack[top_i].child_total_mem { tot_m - stack[top_i].child_total_mem } else { 0i64 }
+        let ch_ov_c = stack[top_i].child_overhead_cpu
+        let ch_ov_m = stack[top_i].child_overhead_mem
+        stack.truncate(top_i)
+        let rec_active = for si in 0..stack.len() {
+            if stack[si].key == sp_key { break true }
+        } else { false }
+        add_prof_sample(mut entries, sp_kind, sp_loc, sp_lbl, slf_c, slf_m, tot_c, tot_m, rec_active)
+        if !stack.is_empty() {
+            let pi = stack.len() - 1u64
+            stack[pi].child_total_cpu += tot_c
+            stack[pi].child_total_mem += tot_m
+            stack[pi].child_overhead_cpu += start_only_cpu + ch_ov_c
+            stack[pi].child_overhead_mem += start_only_mem + ch_ov_m
+        } else {
+            root_overhead_cpu += start_only_cpu + ch_ov_c
+            root_overhead_mem += start_only_mem + ch_ov_m
+        }
+    }
+
+    // Insertion-sort entries by `self_cpu` descending (tie-break by `total_cpu` desc, `location` asc)
+    let n = entries.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let prev = j - 1u64
+            let swap = entries[j].self_cpu > entries[prev].self_cpu
+                || (entries[j].self_cpu == entries[prev].self_cpu && entries[j].total_cpu > entries[prev].total_cpu)
+            if !swap {
+                break
+            }
+            let tmp = ProfileEntry {
+                kind: entries[prev].kind.clone(),
+                location: entries[prev].location.clone(),
+                label: entries[prev].label.clone(),
+                hits: entries[prev].hits,
+                self_cpu: entries[prev].self_cpu,
+                self_mem: entries[prev].self_mem,
+                total_cpu: entries[prev].total_cpu,
+                total_mem: entries[prev].total_mem,
+            }
+            entries[prev] = ProfileEntry {
+                kind: entries[j].kind.clone(),
+                location: entries[j].location.clone(),
+                label: entries[j].label.clone(),
+                hits: entries[j].hits,
+                self_cpu: entries[j].self_cpu,
+                self_mem: entries[j].self_mem,
+                total_cpu: entries[j].total_cpu,
+                total_mem: entries[j].total_mem,
+            }
+            entries[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+
+    (entries, root_overhead_cpu, root_overhead_mem)
+}
+
+priv fn eval_compiled_test_one(ct: CompiledTest, profile_constraints: bool) -> (RunOutcome, Vec<ProfileEntry>) {
+    let eval_arena = uplc.VmArena.new()
+    if profile_constraints {
+        eval_arena.profile_traces = true
+    }
+    let outcome = eval_flat_script(ct.artifact.flat_bytes, mut eval_arena, Vec.new<uplc.Val>())
+    if !profile_constraints {
+        return (outcome, Vec.new<ProfileEntry>())
+    }
+    let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
+    let final_cpu = if outcome.passed { outcome.cpu } else { eval_arena.profile_final_cpu }
+    let final_mem = if outcome.passed { outcome.mem } else { eval_arena.profile_final_mem }
+    let (entries, ov_cpu, ov_mem) = aggregate_profile_events(eval_arena.trace_events.view_of(), final_cpu, final_mem, cm)
+    let sum_self_cpu: i64 = 0i64
+    let sum_self_mem: i64 = 0i64
+    for k in 0..entries.len() {
+        sum_self_cpu += entries[k].self_cpu
+        sum_self_mem += entries[k].self_mem
+    }
+    let adj_cpu = if final_cpu > ov_cpu { final_cpu - ov_cpu } else { sum_self_cpu }
+    let adj_mem = if final_mem > ov_mem { final_mem - ov_mem } else { sum_self_mem }
+    outcome.cpu = if adj_cpu > sum_self_cpu { adj_cpu } else { sum_self_cpu }
+    outcome.mem = if adj_mem > sum_self_mem { adj_mem } else { sum_self_mem }
+    (outcome, entries)
+}
+
+priv fn execute_compiled_tests(compiled: [CompiledTest], profile_constraints: bool) -> Vec<TestRunResult> {
     let results = Vec.with_capacity<TestRunResult>(compiled.len())
     for i in 0..compiled.len() {
         let tname = compiled[i].artifact.name.clone()
         let budget = compiled[i].budget
         let flat_len = compiled[i].artifact.flat_bytes.len()
-        let eval_arena = uplc.VmArena.new()
-        let outcome = eval_flat_script(compiled[i].artifact.flat_bytes, mut eval_arena, Vec.new<uplc.Val>())
+        let (outcome, prof_entries) = eval_compiled_test_one(compiled[i], profile_constraints)
 
         let (budget_ok, reason) = if !outcome.passed {
             (true, outcome.error_msg.clone())
@@ -187,6 +540,7 @@ priv fn execute_compiled_tests(compiled: [CompiledTest]) -> Vec<TestRunResult> {
             mem: outcome.mem,
             steps: outcome.steps,
             flat_bytes: flat_len,
+            profile_entries: prof_entries,
         })
     }
     results
@@ -203,17 +557,21 @@ pub fn run_source_tests(src: str, opts: CodegenOpts) -> Vec<TestRunResult> fails
 pub fn run_sources_tests(units: [SourceUnit], opts: CodegenOpts) -> Vec<TestRunResult> fails { CompileError } {
     let prog = check_sources(units)?
     let compiled = compile_all_tests(move prog, opts)?
-    execute_compiled_tests(compiled)
+    execute_compiled_tests(compiled, opts.profile_constraints)
 }
 
 /// Compile and execute all `test "..."` declarations backed by `.nash/store.db`:
 /// - Cache hit on `(test_name, semantic_hash, profile, release)` skips VM execution!
 /// - Cache miss records the run and computes live `delta: cpu ..., mem ..., size ...` vs previous run!
+/// - When `opts.profile_constraints` is true, bypasses the cache so live per-constraint ExBudget spans are collected.
 pub fn run_sources_tests_cached(
     units: [SourceUnit],
     opts: CodegenOpts,
     mut store: ContentStore,
 ) -> Vec<TestRunResult> needs { std.sys.Fs } fails { CompileError } {
+    if opts.profile_constraints {
+        return run_sources_tests(units, opts)?
+    }
     let prog = check_sources(units)?
     let compiled = compile_all_tests_cached(move prog, opts, mut store)?
     let results = Vec.with_capacity<TestRunResult>(compiled.len())

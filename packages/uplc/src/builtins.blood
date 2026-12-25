@@ -891,7 +891,15 @@ pub fn eval_builtin(
         27 => a1
         // 28: trace
         28 => {
-            arena.logs.push(arena.str_of(a0))
+            let msg = arena.str_of(a0)
+            arena.logs.push(msg.clone())
+            if arena.profile_traces {
+                arena.trace_events.push(TraceEvent {
+                    msg,
+                    cpu: arena.profile_init_cpu - cpu_rem,
+                    mem: arena.profile_init_mem - mem_rem,
+                })
+            }
             a1
         }
         // 29: fstPair

@@ -475,6 +475,11 @@ priv fn run_ir_uniform(
                     pc += 1u32
                 }
                 7 => {
+                    if arena.profile_traces {
+                        let n = unbudgeted.to_i64()
+                        arena.profile_final_cpu = initial_budget.cpu - (cpu_rem - n * step_cpu)
+                        arena.profile_final_mem = initial_budget.mem - (mem_rem - n * step_mem)
+                    }
                     fail .ErrorTerm
                 }
                 8 => {
@@ -637,6 +642,10 @@ priv fn run_ir_uniform(
                 let spent = ExBudget {
                     cpu: initial_budget.cpu - cpu_rem,
                     mem: initial_budget.mem - mem_rem,
+                }
+                if arena.profile_traces {
+                    arena.profile_final_cpu = spent.cpu
+                    arena.profile_final_mem = spent.mem
                 }
                 return EvalResult { value: val, spent, remaining, steps }
             }
@@ -906,7 +915,13 @@ priv fn run_ir_nonuniform(
                     })
                     pc += 1u32
                 }
-                7 => fail .ErrorTerm
+                7 => {
+                    if arena.profile_traces {
+                        arena.profile_final_cpu = initial_budget.cpu - cpu_rem
+                        arena.profile_final_mem = initial_budget.mem - mem_rem
+                    }
+                    fail .ErrorTerm
+                }
                 8 => {
                     charge_step(mut cpu_rem, mut mem_rem, cm.machine.constr_cost)?
                     let empty_fields: [Val] = []
@@ -1030,6 +1045,10 @@ priv fn run_ir_nonuniform(
             if flen == 0u64 {
                 let remaining = ExBudget { cpu: cpu_rem, mem: mem_rem }
                 let spent = ExBudget { cpu: initial_budget.cpu - cpu_rem, mem: initial_budget.mem - mem_rem }
+                if arena.profile_traces {
+                    arena.profile_final_cpu = spent.cpu
+                    arena.profile_final_mem = spent.mem
+                }
                 return EvalResult { value: val, spent, remaining, steps }
             }
             let top = flen - 1u64
@@ -1178,6 +1197,13 @@ pub fn run_ir_with_model(
 ) -> EvalResult needs { Crypto } fails { EvalError } {
     arena.frames.clear()
     arena.constr_acc.clear()
+    if arena.profile_traces {
+        arena.profile_init_cpu = initial_budget.cpu
+        arena.profile_init_mem = initial_budget.mem
+        arena.profile_final_cpu = 0i64
+        arena.profile_final_mem = 0i64
+        arena.trace_events.clear()
+    }
     let vc = cm.machine.var_cost
     let uniform = vc.cpu >= 0i64
         && vc.mem >= 0i64

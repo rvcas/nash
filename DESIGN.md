@@ -319,8 +319,8 @@ Total aggregate queries:
 ### 6.2 Fusion & Cost-Driven Lowering
 1. **Vertical fusion**: Chained `list.filter |> list.map |> sum` and nested queries fuse into a single UPLC 1.2 `case xs [cons, nil]` traversal with zero intermediate lists.
 2. **Horizontal fusion (Multi-Query Tupling)**: Independent scans over the same immutable collection (e.g. `only` + `sum` + `all` over `tx.outputs`) fuse into **one single `case` pass** with tupled unboxed state, decoding shared fields (like `out.address` and `out.value`) at most once per element.
-3. **Indexed access optimization**: Single `by idx` lookups emit `dropList idx xs |> case`. When multiple `by idx` lookups target the same list, the optimizer checks `CostModel` to decide whether hoisting `listToArray(xs)` + `indexArray` beats repeated `dropList`.
-4. **Smart-Contract Lints (planned)**: Because queries are first-class syntax, the compiler is structured to warn on patterns like `some` on own-address continuing outputs (suggesting `only`) and report `O(N)` scans that could become `O(1)` with `by idx`.
+3. **Indexed access optimization (Cost-Driven `listToArray` Hoisting)**: Single `by idx` / `xs[i]` lookups emit `dropList idx xs |> case`. When multiple (`>= 2`) dynamic indexed lookups target the same immutable list in a block or function, the compiler queries Plutus V4's `CostModel` under the active `OptimizeProfile` (`budget | balanced | size`) and automatically hoists `listToArray(xs)` (plus `lengthOfArray` bounds checks in CPS mode) + `indexArray`, preserving `DataElemList` element representations and reporting `hoisted_arrays` stats.
+4. **Smart-Contract Query Lints**: Non-fatal `biopsy` compiler warnings (`nash::lint::some_continuing_output` for double-satisfaction risks when using `some` on continuing outputs, suggesting `only`; and `nash::lint::linear_scan_indexable` for `O(N)` `some` scans over transaction collections inside `script`s / script-reachable `fn?`s, suggesting `by idx` or `xs[idx] where P`) run on root-package modules during `nash check`, `nash build`, and `nash test`.
 
 ---
 
@@ -414,6 +414,7 @@ fuzz "escrow rejects unsigned spends" (datum: Escrow, action: Action, tx: Tx):
 ```
 
 - `nash test` enforces `@budget(cpu, mem, size)` assertions in CI.
+- `nash test --profile` instruments `assert`, `let?` / `let!` / `let*`, and queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, fused groups, `xs[i]`) using opt-in zero-hot-path-overhead `BI_TRACE` timestamps on `packages/uplc`, subtracting trace overhead and reporting per-constraint hits, self/total CPU & Mem percentages (including inside `script`s called via `holds(...)`).
 - `fuzz` derives type-driven generators and automatic shrinking directly from Nash types, executing thousands of real UPLC evaluations per second in-process.
 
 ### CLI Surface
@@ -421,18 +422,18 @@ Global flags: `-q`/`--quiet`, `-v`/`--verbose`, `--format <auto|graphical|rgb|pl
 
 - `nash check <path> [--release] [--semantic-hash] [-O|--optimize balanced|budget|size] [--no-opt]`
 - `nash build <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache]`
-- `nash test <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S]`
+- `nash test <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]`
 - `nash fmt <path> [--check]`
 
-*Planned CLI extensions*: `nash build --blueprint` (CIP-57 Plutus blueprint JSON) and `nash test --profile` (per-constraint ExBudget attribution).
+*Planned CLI extension*: `nash build --blueprint` (CIP-57 Plutus blueprint JSON).
 
 ---
 
 ## 10. Implementation Status & Remaining Roadmap
 
 - **Milestone 1 — Frontend & Vertical Slice (Shipped)**: `nash.json`, `nash.lock`, external `@author/package` loader, module resolver, indent-aware lexer/parser, HM type + 1-bit effect checker with generic user types and bidirectional lambda inference, monomorphizer, direct UPLC 1.2 codegen (native `case`, `Value`, `Array`, self-app `fix`, all bundled stdlib modules including `cardano/*`), `nash test` running in-process on `packages/uplc`.
-- **Milestone 2 — Query & Representation Engine (Shipped)**: First-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`, `xs[i] where P`), vertical + horizontal fusion, demand-driven `RawData` / `Projected` / `Native` inference with boundary specialization, provenance-driven `let` / `let!` / `let?` / `let*` + `data.is_valid`, and `@list` / `@map` / `@transparent` codecs.
+- **Milestone 2 — Query & Representation Engine (Shipped)**: First-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`, `xs[i] where P`), vertical + horizontal fusion, cost-driven `listToArray` + `indexArray` hoisting, demand-driven `RawData` / `Projected` / `Native` inference with boundary specialization, provenance-driven `let` / `let!` / `let?` / `let*` + `data.is_valid`, and `@list` / `@map` / `@transparent` codecs.
 - **Milestone 3 — Slotted E-Graph & Content Addressing (Shipped)**: Slotted E-Graph optimizer with `CostModel`-weighted extraction (`balanced | budget | size`), semantic BLAKE2b-256 IR hashing, pure-Blood `bsqlite` `.nash/store.db` caching & delta tracking, `script_bytes` compile-time DAG, `nash fmt [--check]`.
 - **Milestone 4 — DX, Fuzzing, & Ecosystem (Mostly Shipped)**:
-  - **Shipped**: `@budget(cpu, mem, size)`, type-driven `fuzz` with deterministic `--seed` and automatic shrinking (including generic user types), bundled `cardano/*` Conway/Plutus V4 ledger types, and 5 runnable example projects (`examples/escrow`, `multisig`, `vesting`, `dex`, `governance`).
-  - **Planned**: CIP-57 `--blueprint` output, per-constraint `nash test --profile` attribution, smart-contract query lints, and head-to-head ExBudget benchmarks against Aiken/Plinth on real mainnet contracts.
+  - **Shipped**: `@budget(cpu, mem, size)`, per-constraint `nash test --profile` ExBudget attribution (with zero-hot-path-overhead `VmArena.profile_traces`), smart-contract query lints (`nash::lint::some_continuing_output`, `nash::lint::linear_scan_indexable`), type-driven `fuzz` with deterministic `--seed` and automatic shrinking (including generic user types), bundled `cardano/*` Conway/Plutus V4 ledger types, and 5 runnable example projects (`examples/escrow`, `multisig`, `vesting`, `dex`, `governance`).
+  - **Planned**: CIP-57 `--blueprint` output and head-to-head ExBudget benchmarks against Aiken/Plinth on real mainnet contracts.

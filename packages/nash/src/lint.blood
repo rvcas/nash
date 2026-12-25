@@ -1,0 +1,728 @@
+namespace nash
+
+/// Smart-contract query lint pass over a typechecked `CheckedProgram`.
+///
+/// Inspects root-package modules (`~` / `~/...`) only — bundled `cardano/*` stdlib and external
+/// `@author/package` dependencies are skipped. Emits non-fatal `biopsy.Severity.Warning`
+/// diagnostics with structured `nash::lint::*` codes, exact source spans, and actionable help.
+pub fn lint_program(prog: CheckedProgram) -> Vec<Diag> {
+    let diags = Vec.new<Diag>()
+    let reachable_fns = collect_script_reachable_fns(prog)
+
+    for m in 0..prog.modules.len() {
+        let mpath = prog.modules[m].parsed.module_path
+        if !lint_is_root_module(mpath) {
+            continue
+        }
+        // Lint all `script` declarations (always on-chain / script-reachable)
+        let ns = prog.modules[m].parsed.scripts.len()
+        for si in 0..ns {
+            let body = prog.modules[m].parsed.scripts[si].body
+            let tx_cols = Map.new<str, str>()
+            let script_addrs = Map.new<str, bool>()
+            lint_expr(prog, m, body, true, mut tx_cols, mut script_addrs, mut diags)
+        }
+        // Lint all `fn` / `fn?` declarations (only `fn?` reachable from a `script` gets `linear_scan_indexable`)
+        let nf = prog.modules[m].parsed.fns.len()
+        for fi in 0..nf {
+            let is_failable = prog.modules[m].parsed.fns[fi].is_failable
+            let key = (m << 32u64) | fi
+            let in_script_reach = is_failable && vec_contains_u64(reachable_fns.view_of(), key)
+            let body = prog.modules[m].parsed.fns[fi].body
+            let tx_cols = Map.new<str, str>()
+            let script_addrs = Map.new<str, bool>()
+            lint_expr(prog, m, body, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+    }
+    diags
+}
+
+priv fn lint_is_root_module(mpath: str) -> bool {
+    mpath == "~" || mpath.starts_with("~/")
+}
+
+priv fn vec_contains_u64(xs: [u64], needle: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Compute all `(mod_idx << 32) | fn_idx` user functions transitively reachable from root `script`s.
+priv fn collect_script_reachable_fns(prog: CheckedProgram) -> Vec<u64> {
+    let visited = Vec.new<u64>()
+    let worklist = Vec.new<u64>()
+
+    for m in 0..prog.modules.len() {
+        if !lint_is_root_module(prog.modules[m].parsed.module_path) {
+            continue
+        }
+        let ns = prog.modules[m].parsed.scripts.len()
+        for si in 0..ns {
+            let body = prog.modules[m].parsed.scripts[si].body
+            scan_fn_refs_in_expr(prog, m, body, mut visited, mut worklist)
+        }
+    }
+
+    let head: u64 = 0u64
+    while head < worklist.len() {
+        let key = worklist[head]
+        head += 1u64
+        let tm = key >> 32u64
+        let fi = key & 0xFFFF_FFFFu64
+        if tm < prog.modules.len() && fi < prog.modules[tm].parsed.fns.len() {
+            let body = prog.modules[tm].parsed.fns[fi].body
+            scan_fn_refs_in_expr(prog, tm, body, mut visited, mut worklist)
+        }
+    }
+    visited
+}
+
+priv fn record_target_fn(target: CallTarget, mut visited: Vec<u64>, mut worklist: Vec<u64>) {
+    match target {
+        .ModuleFn(tm, fi) => {
+            let key = (tm.to_u64() << 32u64) | fi.to_u64()
+            if !vec_contains_u64(visited.view_of(), key) {
+                visited.push(key)
+                worklist.push(key)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_fn_refs_in_expr(
+    prog: CheckedProgram,
+    m: u64,
+    expr_id: u32,
+    mut visited: Vec<u64>,
+    mut worklist: Vec<u64>,
+) {
+    if expr_id == NO_NODE {
+        return
+    }
+    record_target_fn(prog.modules[m].expr_meta[expr_id.to_u64()].target, mut visited, mut worklist)
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Field { target, name: _, span: _ } => scan_fn_refs_in_expr(prog, m, target, mut visited, mut worklist)
+        .Call { callee, args, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, callee, mut visited, mut worklist)
+            for i in 0..args.len() {
+                scan_fn_refs_in_expr(prog, m, args[i], mut visited, mut worklist)
+            }
+        }
+        .RecordLit { path: _, fields, span: _ } => {
+            for i in 0..fields.len() {
+                scan_fn_refs_in_expr(prog, m, fields[i].value, mut visited, mut worklist)
+            }
+        }
+        .RecordUpdate { target, fields, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, target, mut visited, mut worklist)
+            for i in 0..fields.len() {
+                scan_fn_refs_in_expr(prog, m, fields[i].value, mut visited, mut worklist)
+            }
+        }
+        .ListLit { elems, span: _ } => {
+            for i in 0..elems.len() {
+                scan_fn_refs_in_expr(prog, m, elems[i], mut visited, mut worklist)
+            }
+        }
+        .PairLit { fst, snd, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, fst, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, snd, mut visited, mut worklist)
+        }
+        .Index { target, index, guard, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, target, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, index, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, guard, mut visited, mut worklist)
+        }
+        .ValueIndex { target, policy, token, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, target, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, policy, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, token, mut visited, mut worklist)
+        }
+        .Unary { op: _, operand, span: _ } => scan_fn_refs_in_expr(prog, m, operand, mut visited, mut worklist)
+        .Binary { op: _, lhs, rhs, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, lhs, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, rhs, mut visited, mut worklist)
+        }
+        .Pipe { lhs, rhs, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, lhs, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, rhs, mut visited, mut worklist)
+        }
+        .Fallback { lhs, rhs, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, lhs, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, rhs, mut visited, mut worklist)
+        }
+        .If { cond, then_br, else_br, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, cond, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, then_br, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, else_br, mut visited, mut worklist)
+        }
+        .Match { scrut, arms, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, scrut, mut visited, mut worklist)
+            for i in 0..arms.len() {
+                scan_fn_refs_in_expr(prog, m, arms[i].guard, mut visited, mut worklist)
+                scan_fn_refs_in_expr(prog, m, arms[i].body, mut visited, mut worklist)
+            }
+        }
+        .Lambda { params: _, body, span: _ } => scan_fn_refs_in_expr(prog, m, body, mut visited, mut worklist)
+        .Block { stmts, span: _ } => {
+            for i in 0..stmts.len() {
+                match prog.modules[m].parsed.stmts[stmts[i].to_u64()] {
+                    .Let { pat: _, value, span: _ } => scan_fn_refs_in_expr(prog, m, value, mut visited, mut worklist)
+                    .LetFail { pat: _, value, mode: _, span: _ } => scan_fn_refs_in_expr(prog, m, value, mut visited, mut worklist)
+                    .Assert { cond, msg: _, span: _ } => scan_fn_refs_in_expr(prog, m, cond, mut visited, mut worklist)
+                    .Assume { cond, span: _ } => scan_fn_refs_in_expr(prog, m, cond, mut visited, mut worklist)
+                    .Expr { expr, span: _ } => scan_fn_refs_in_expr(prog, m, expr, mut visited, mut worklist)
+                }
+            }
+        }
+        .Query { kind: _, var_name: _, acc_name: _, init_expr, source, by_index, predicate, body_expr, span: _ } => {
+            scan_fn_refs_in_expr(prog, m, init_expr, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, source, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, by_index, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, predicate, mut visited, mut worklist)
+            scan_fn_refs_in_expr(prog, m, body_expr, mut visited, mut worklist)
+        }
+        _ => {}
+    }
+}
+
+priv fn str_contains_ascii(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() {
+        return true
+    }
+    if nb.len() > hb.len() {
+        return false
+    }
+    let lim = hb.len() - nb.len() + 1u64
+    for i in 0..lim {
+        let matched = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] { break false }
+        } else { true }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lint_type_name(prog: CheckedProgram, ty: u32) -> str {
+    let u = prog.types.underlying(ty)
+    match prog.types.tys[u.to_u64()] {
+        .Named(def_id, _) => prog.types.defs[def_id.to_u64()].name.clone()
+        _ => ""
+    }
+}
+
+priv fn lint_expr_source_text(prog: CheckedProgram, m: u64, expr_id: u32) -> str {
+    if expr_id == NO_NODE {
+        return "list"
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Var { name, span: _ } => name.clone()
+        .Field { target, name, span: _ } => "${lint_expr_source_text(prog, m, target)}.${name}"
+        _ => "list"
+    }
+}
+
+/// Classify whether `expr_id` refers to a transaction collection (`"outputs"`, `"inputs"`, `"reference_inputs"`).
+priv fn classify_tx_collection(
+    prog: CheckedProgram,
+    m: u64,
+    expr_id: u32,
+    tx_cols: Map<str, str>,
+) -> str {
+    if expr_id == NO_NODE {
+        return ""
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Var { name, span: _ } => {
+            match tx_cols.get_cloned(name) {
+                .Some(col) => col
+                .None => ""
+            }
+        }
+        .Field { target, name, span: _ } => {
+            if name != "outputs" && name != "inputs" && name != "reference_inputs" {
+                return ""
+            }
+            let ty = prog.modules[m].expr_meta[expr_id.to_u64()].ty
+            let u = prog.types.underlying(ty)
+            let is_record_list = match prog.types.tys[u.to_u64()] {
+                .List(et) => {
+                    let eu = prog.types.underlying(et)
+                    match prog.types.tys[eu.to_u64()] {
+                        .Named(_, _) => true
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+            if !is_record_list {
+                return ""
+            }
+            let tty_name = lint_type_name(prog, prog.modules[m].expr_meta[target.to_u64()].ty)
+            if tty_name == "Tx" || tty_name == "Transaction" || tty_name == "TxInfo" || tty_name != "" {
+                return name.clone()
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn is_continuing_addr_ident(name: str) -> bool {
+    str_contains_ascii(name, "pool_addr")
+        || str_contains_ascii(name, "script_addr")
+        || str_contains_ascii(name, "own_addr")
+        || str_contains_ascii(name, "self_addr")
+        || str_contains_ascii(name, "validator_addr")
+        || str_contains_ascii(name, "state_addr")
+        || str_contains_ascii(name, "continuing_addr")
+        || str_contains_ascii(name, "vault_addr")
+        || str_contains_ascii(name, "contract_addr")
+}
+
+/// Detect whether `expr_id` evaluates to a script/continuing/own-input address (as opposed to a user PubKey address).
+priv fn is_continuing_addr_expr(
+    prog: CheckedProgram,
+    m: u64,
+    expr_id: u32,
+    script_addrs: Map<str, bool>,
+) -> bool {
+    if expr_id == NO_NODE {
+        return false
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Var { name, span: _ } => {
+            if is_continuing_addr_ident(name) {
+                return true
+            }
+            match script_addrs.get_cloned(name) {
+                .Some(flag) => flag
+                .None => false
+            }
+        }
+        .Field { target, name, span: _ } => {
+            if is_continuing_addr_ident(name) {
+                return true
+            }
+            if name == "address" {
+                // `own_in.output.address`, `own_out.address`, etc. where target is an Output/Input
+                let tname = lint_type_name(prog, prog.modules[m].expr_meta[target.to_u64()].ty)
+                if tname == "Output" || tname == "TxOut" || tname == "Input" {
+                    return true
+                }
+                match prog.modules[m].parsed.exprs[target.to_u64()] {
+                    .Field { target: _, name: fnm, span: _ } if fnm == "output" => return true
+                    _ => {}
+                }
+            }
+            false
+        }
+        .Path { segs, span: _ } => {
+            if !segs.is_empty() && segs[segs.len() - 1u64] == "Script" {
+                return true
+            }
+            false
+        }
+        .Call { callee, args, span: _ } => {
+            match prog.modules[m].parsed.exprs[callee.to_u64()] {
+                .Field { target: _, name, span: _ } if name == "from_script" => return true
+                .Var { name, span: _ } if name == "from_script" => return true
+                .Path { segs, span: _ } => {
+                    if !segs.is_empty() && segs[segs.len() - 1u64] == "Script" {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+            for i in 0..args.len() {
+                if is_continuing_addr_expr(prog, m, args[i], script_addrs) {
+                    return true
+                }
+            }
+            false
+        }
+        .RecordLit { path: _, fields, span: _ } => {
+            for i in 0..fields.len() {
+                if is_continuing_addr_expr(prog, m, fields[i].value, script_addrs) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_qvar_field(prog: CheckedProgram, m: u64, expr_id: u32, qvar: str, field_name: str) -> bool {
+    if expr_id == NO_NODE {
+        return false
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Field { target, name, span: _ } if name == field_name => {
+            match prog.modules[m].parsed.exprs[target.to_u64()] {
+                .Var { name: vn, span: _ } => vn == qvar
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn is_qvar_addr_payment(prog: CheckedProgram, m: u64, expr_id: u32, qvar: str) -> bool {
+    if expr_id == NO_NODE {
+        return false
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Field { target, name, span: _ } if name == "payment" => {
+            is_qvar_field(prog, m, target, qvar, "address")
+        }
+        _ => false
+    }
+}
+
+priv fn is_empty_bytes_lit(prog: CheckedProgram, m: u64, expr_id: u32) -> bool {
+    if expr_id == NO_NODE {
+        return false
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .BytesLit { value, span: _ } => value.is_empty()
+        .Call { callee: _, args, span: _ } if args.len() == 1u64 => {
+            // Distinct wrapper e.g. `PolicyId(#"")`
+            is_empty_bytes_lit(prog, m, args[0])
+        }
+        _ => false
+    }
+}
+
+priv fn is_qvar_non_ada_value_index(prog: CheckedProgram, m: u64, expr_id: u32, qvar: str) -> bool {
+    if expr_id == NO_NODE {
+        return false
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .ValueIndex { target, policy, token: _, span: _ } => {
+            is_qvar_field(prog, m, target, qvar, "value") && !is_empty_bytes_lit(prog, m, policy)
+        }
+        _ => false
+    }
+}
+
+priv fn is_int_lit_val(prog: CheckedProgram, m: u64, expr_id: u32, expected: i64) -> bool {
+    if expr_id == NO_NODE {
+        return false
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .IntLit { value, span: _ } => value == expected
+        _ => false
+    }
+}
+
+/// Inspect a `some <qvar> in <outputs> where <pred>` predicate for continuing/script-output signals:
+/// - inline datum / datum inspection (`out.datum`)
+/// - continuing/script address equality (`out.address == own_in.output.address`, `out.address == pool_addr`, `out.address.payment == Credential::Script(..)`)
+/// - state NFT / native token quantity check (`out.value[policy, tok] == 1` or `> 0` or `>= 1` for non-ADA `policy != #""`)
+priv fn predicate_continuing_output_reason(
+    prog: CheckedProgram,
+    m: u64,
+    expr_id: u32,
+    qvar: str,
+    script_addrs: Map<str, bool>,
+) -> Option<str> {
+    if expr_id == NO_NODE {
+        return .None
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Field { target, name, span: _ } => {
+            if name == "datum" {
+                match prog.modules[m].parsed.exprs[target.to_u64()] {
+                    .Var { name: vn, span: _ } if vn == qvar => {
+                        return .Some("predicate inspects continuing output `.datum`")
+                    }
+                    _ => {}
+                }
+            }
+            predicate_continuing_output_reason(prog, m, target, qvar, script_addrs)
+        }
+        .Binary { op, lhs, rhs, span: _ } => {
+            if op == .Eq {
+                if (is_qvar_field(prog, m, lhs, qvar, "address") && is_continuing_addr_expr(prog, m, rhs, script_addrs))
+                    || (is_qvar_field(prog, m, rhs, qvar, "address") && is_continuing_addr_expr(prog, m, lhs, script_addrs))
+                {
+                    return .Some("predicate matches a script/continuing output address")
+                }
+                if (is_qvar_addr_payment(prog, m, lhs, qvar) && is_continuing_addr_expr(prog, m, rhs, script_addrs))
+                    || (is_qvar_addr_payment(prog, m, rhs, qvar) && is_continuing_addr_expr(prog, m, lhs, script_addrs))
+                {
+                    return .Some("predicate matches a script payment credential")
+                }
+                if (is_qvar_non_ada_value_index(prog, m, lhs, qvar) && is_int_lit_val(prog, m, rhs, 1i64))
+                    || (is_qvar_non_ada_value_index(prog, m, rhs, qvar) && is_int_lit_val(prog, m, lhs, 1i64))
+                {
+                    return .Some("predicate checks a unique token/NFT (`== 1`) in output value")
+                }
+            }
+            if op == .Gt {
+                if is_qvar_non_ada_value_index(prog, m, lhs, qvar) && is_int_lit_val(prog, m, rhs, 0i64) {
+                    return .Some("predicate checks a native token (`> 0`) in output value")
+                }
+            }
+            if op == .GtEq {
+                if is_qvar_non_ada_value_index(prog, m, lhs, qvar) && is_int_lit_val(prog, m, rhs, 1i64) {
+                    return .Some("predicate checks a native token (`>= 1`) in output value")
+                }
+            }
+            if op == .Lt {
+                if is_int_lit_val(prog, m, lhs, 0i64) && is_qvar_non_ada_value_index(prog, m, rhs, qvar) {
+                    return .Some("predicate checks a native token (`> 0`) in output value")
+                }
+            }
+            if op == .LtEq {
+                if is_int_lit_val(prog, m, lhs, 1i64) && is_qvar_non_ada_value_index(prog, m, rhs, qvar) {
+                    return .Some("predicate checks a native token (`>= 1`) in output value")
+                }
+            }
+            match predicate_continuing_output_reason(prog, m, lhs, qvar, script_addrs) {
+                .Some(r) => .Some(r)
+                .None => predicate_continuing_output_reason(prog, m, rhs, qvar, script_addrs)
+            }
+        }
+        .Unary { op: _, operand, span: _ } => predicate_continuing_output_reason(prog, m, operand, qvar, script_addrs)
+        .Call { callee, args, span: _ } => {
+            match predicate_continuing_output_reason(prog, m, callee, qvar, script_addrs) {
+                .Some(r) => return .Some(r)
+                .None => {}
+            }
+            for i in 0..args.len() {
+                match predicate_continuing_output_reason(prog, m, args[i], qvar, script_addrs) {
+                    .Some(r) => return .Some(r)
+                    .None => {}
+                }
+            }
+            .None
+        }
+        .If { cond, then_br, else_br, span: _ } => {
+            match predicate_continuing_output_reason(prog, m, cond, qvar, script_addrs) {
+                .Some(r) => return .Some(r)
+                .None => {}
+            }
+            match predicate_continuing_output_reason(prog, m, then_br, qvar, script_addrs) {
+                .Some(r) => return .Some(r)
+                .None => predicate_continuing_output_reason(prog, m, else_br, qvar, script_addrs)
+            }
+        }
+        .Match { scrut, arms, span: _ } => {
+            match predicate_continuing_output_reason(prog, m, scrut, qvar, script_addrs) {
+                .Some(r) => return .Some(r)
+                .None => {}
+            }
+            for i in 0..arms.len() {
+                match predicate_continuing_output_reason(prog, m, arms[i].guard, qvar, script_addrs) {
+                    .Some(r) => return .Some(r)
+                    .None => {}
+                }
+                match predicate_continuing_output_reason(prog, m, arms[i].body, qvar, script_addrs) {
+                    .Some(r) => return .Some(r)
+                    .None => {}
+                }
+            }
+            .None
+        }
+        .Block { stmts, span: _ } => {
+            for i in 0..stmts.len() {
+                let sub_e = match prog.modules[m].parsed.stmts[stmts[i].to_u64()] {
+                    .Let { pat: _, value, span: _ } => value
+                    .LetFail { pat: _, value, mode: _, span: _ } => value
+                    .Assert { cond, msg: _, span: _ } => cond
+                    .Assume { cond, span: _ } => cond
+                    .Expr { expr, span: _ } => expr
+                }
+                match predicate_continuing_output_reason(prog, m, sub_e, qvar, script_addrs) {
+                    .Some(r) => return .Some(r)
+                    .None => {}
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn record_local_binding(
+    prog: CheckedProgram,
+    m: u64,
+    pat_id: u32,
+    val_expr: u32,
+    mut tx_cols: Map<str, str>,
+    mut script_addrs: Map<str, bool>,
+) {
+    match prog.modules[m].parsed.pats[pat_id.to_u64()] {
+        .Bind { name, ty: _, span: _ } => {
+            let col = classify_tx_collection(prog, m, val_expr, tx_cols)
+            if col != "" {
+                tx_cols.insert(name.clone(), col)
+            }
+            if is_continuing_addr_expr(prog, m, val_expr, script_addrs) {
+                script_addrs.insert(name.clone(), true)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn lint_expr(
+    prog: CheckedProgram,
+    m: u64,
+    expr_id: u32,
+    in_script_reach: bool,
+    mut tx_cols: Map<str, str>,
+    mut script_addrs: Map<str, bool>,
+    mut diags: Vec<Diag>,
+) {
+    if expr_id == NO_NODE {
+        return
+    }
+    match prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Query { kind, var_name, acc_name: _, init_expr, source, by_index, predicate, body_expr, span } => {
+            if kind == .Some {
+                let col = classify_tx_collection(prog, m, source, tx_cols)
+                let src_text = lint_expr_source_text(prog, m, source)
+                let emitted_continuing = false
+                if col == "outputs" {
+                    match predicate_continuing_output_reason(prog, m, predicate, var_name, script_addrs) {
+                        .Some(reason) => {
+                            emitted_continuing = true
+                            diags.push(
+                                Diag.new(
+                                    span,
+                                    "using `some` to validate a continuing output risks double-satisfaction (${reason})",
+                                )
+                                    .with_severity(.Warning)
+                                    .with_code("nash::lint::some_continuing_output")
+                                    .with_label("`some` allows duplicate matching outputs in the same transaction")
+                                    .with_help("use `only ${var_name} in ${src_text} where ...` to enforce a unique continuing output and prevent double-satisfaction"),
+                            )
+                        }
+                        .None => {}
+                    }
+                }
+                if !emitted_continuing && in_script_reach && by_index == NO_NODE && col != "" {
+                    diags.push(
+                        Diag.new(
+                            span,
+                            "`some ${var_name} in ${src_text}` performs an O(N) linear scan over transaction ${col}",
+                        )
+                            .with_severity(.Warning)
+                            .with_code("nash::lint::linear_scan_indexable")
+                            .with_label("O(N) linear scan without an index witness")
+                            .with_help("pass an index witness in the redeemer and use `some ${var_name} in ${src_text} by idx where ...` or `${src_text}[idx] where ...` for O(1) lookup"),
+                    )
+                }
+            }
+            lint_expr(prog, m, init_expr, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, source, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, by_index, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, predicate, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, body_expr, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .Block { stmts, span: _ } => {
+            for i in 0..stmts.len() {
+                match prog.modules[m].parsed.stmts[stmts[i].to_u64()] {
+                    .Let { pat, value, span: _ } => {
+                        lint_expr(prog, m, value, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+                        record_local_binding(prog, m, pat, value, mut tx_cols, mut script_addrs)
+                    }
+                    .LetFail { pat, value, mode: _, span: _ } => {
+                        lint_expr(prog, m, value, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+                        record_local_binding(prog, m, pat, value, mut tx_cols, mut script_addrs)
+                    }
+                    .Assert { cond, msg: _, span: _ } => {
+                        lint_expr(prog, m, cond, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+                    }
+                    .Assume { cond, span: _ } => {
+                        lint_expr(prog, m, cond, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+                    }
+                    .Expr { expr, span: _ } => {
+                        lint_expr(prog, m, expr, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+                    }
+                }
+            }
+        }
+        .Field { target, name: _, span: _ } => {
+            lint_expr(prog, m, target, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .Call { callee, args, span: _ } => {
+            lint_expr(prog, m, callee, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            for i in 0..args.len() {
+                lint_expr(prog, m, args[i], in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            }
+        }
+        .RecordLit { path: _, fields, span: _ } => {
+            for i in 0..fields.len() {
+                lint_expr(prog, m, fields[i].value, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            }
+        }
+        .RecordUpdate { target, fields, span: _ } => {
+            lint_expr(prog, m, target, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            for i in 0..fields.len() {
+                lint_expr(prog, m, fields[i].value, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            }
+        }
+        .ListLit { elems, span: _ } => {
+            for i in 0..elems.len() {
+                lint_expr(prog, m, elems[i], in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            }
+        }
+        .PairLit { fst, snd, span: _ } => {
+            lint_expr(prog, m, fst, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, snd, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .Index { target, index, guard, span: _ } => {
+            lint_expr(prog, m, target, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, index, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, guard, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .ValueIndex { target, policy, token, span: _ } => {
+            lint_expr(prog, m, target, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, policy, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, token, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .Unary { op: _, operand, span: _ } => {
+            lint_expr(prog, m, operand, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .Binary { op: _, lhs, rhs, span: _ } => {
+            lint_expr(prog, m, lhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, rhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .Pipe { lhs, rhs, span: _ } => {
+            lint_expr(prog, m, lhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, rhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .Fallback { lhs, rhs, span: _ } => {
+            lint_expr(prog, m, lhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, rhs, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .If { cond, then_br, else_br, span: _ } => {
+            lint_expr(prog, m, cond, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, then_br, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            lint_expr(prog, m, else_br, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        .Match { scrut, arms, span: _ } => {
+            lint_expr(prog, m, scrut, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            for i in 0..arms.len() {
+                lint_expr(prog, m, arms[i].guard, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+                lint_expr(prog, m, arms[i].body, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+            }
+        }
+        .Lambda { params: _, body, span: _ } => {
+            lint_expr(prog, m, body, in_script_reach, mut tx_cols, mut script_addrs, mut diags)
+        }
+        _ => {}
+    }
+}

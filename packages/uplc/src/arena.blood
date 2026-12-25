@@ -175,6 +175,14 @@ pub struct ArenaMark {
     pub bls_ml_len: u64,
 }
 
+/// Timestamped `BI_TRACE` event recorded when `VmArena.profile_traces` is enabled.
+/// `cpu` and `mem` capture exact cumulative ExBudget consumed at the moment `BI_TRACE` fires.
+pub struct TraceEvent {
+    pub msg: str,
+    pub cpu: i64,
+    pub mem: i64,
+}
+
 /// Unified Data-Oriented VM Arena holding all contiguous pools and SoA slabs.
 pub struct VmArena {
     pub types: TypePool,
@@ -199,6 +207,12 @@ pub struct VmArena {
     pub builtin_partials: BuiltinPartial.SoA,
     pub constr_acc: Vec<Val>,
     pub logs: Vec<str>,
+    pub profile_traces: bool,
+    pub profile_init_cpu: i64,
+    pub profile_init_mem: i64,
+    pub profile_final_cpu: i64,
+    pub profile_final_mem: i64,
+    pub trace_events: Vec<TraceEvent>,
 }
 
 pub fn VmArena.new() -> VmArena {
@@ -228,6 +242,12 @@ pub fn VmArena.new() -> VmArena {
         builtin_partials: BuiltinPartial.SoA.with_capacity(256),
         constr_acc: Vec.with_capacity<Val>(64),
         logs: Vec.with_capacity<str>(16),
+        profile_traces: false,
+        profile_init_cpu: 0i64,
+        profile_init_mem: 0i64,
+        profile_final_cpu: 0i64,
+        profile_final_mem: 0i64,
+        trace_events: Vec.new<TraceEvent>(),
     }
 }
 
@@ -259,6 +279,9 @@ pub fn VmArena.reset_to(mut a: VmArena, m: ArenaMark) {
     a.builtin_partials.clear()
     a.constr_acc.clear()
     a.logs.clear()
+    a.trace_events.clear()
+    a.profile_final_cpu = 0i64
+    a.profile_final_mem = 0i64
     a.byte_slab.truncate(m.byte_len)
     a.str_slab.truncate(m.str_len)
     a.val_slab.truncate(m.val_slab_len)

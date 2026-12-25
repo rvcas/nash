@@ -1096,3 +1096,53 @@ test "cbor_encode_data handles leaf and deeply nested Data iteratively" {
 
 
 
+
+test "opt-in profile_traces captures exact cumulative ExBudget on BI_TRACE and ErrorTerm" {
+    let src = "(program 1.1.0 [(lam x [[(force (builtin trace)) (con string \"end\")] [[(builtin addInteger) x] (con integer 1)]]) [[(force (builtin trace)) (con string \"start\")] (con integer 41)]])"
+    let cm = CostModel.default_for(.V4, PROTO_DIJKSTRA)
+
+    // Default (`profile_traces == false`): zero TraceEvents recorded
+    let arena_off = VmArena.new()
+    assert !arena_off.profile_traces
+    let ast_off = parse_program(src, mut arena_off)?
+    let ir_off = compile_ir(ast_off, true)
+    provide { PureCrypto } {
+        let res = run_ir_with_model(ir_off, mut arena_off, ExBudget.default_tx(), cm)?
+        assert res.value == Val.from_small_int(42i64)
+        assert arena_off.logs.len() == 2u64
+        assert arena_off.trace_events.is_empty()
+    }
+
+    // Opt-in (`profile_traces == true`): exact monotonically increasing CPU & Mem events
+    let arena_on = VmArena.new()
+    arena_on.profile_traces = true
+    let ast_on = parse_program(src, mut arena_on)?
+    let ir_on = compile_ir(ast_on, true)
+    provide { PureCrypto } {
+        let res = run_ir_with_model(ir_on, mut arena_on, ExBudget.default_tx(), cm)?
+        assert res.value == Val.from_small_int(42i64)
+        assert arena_on.trace_events.len() == 2u64
+        assert arena_on.trace_events[0].msg == "start"
+        assert arena_on.trace_events[1].msg == "end"
+        assert arena_on.trace_events[0].cpu > 0i64
+        assert arena_on.trace_events[1].cpu > arena_on.trace_events[0].cpu
+        assert arena_on.trace_events[1].mem > arena_on.trace_events[0].mem
+        assert arena_on.profile_final_cpu == res.spent.cpu
+        assert arena_on.profile_final_mem == res.spent.mem
+    }
+
+    // ErrorTerm path still populates `profile_final_cpu` / `profile_final_mem`
+    let err_src = "(program 1.1.0 [(lam _ (error)) [[(force (builtin trace)) (con string \"before_err\")] (con unit ())]])"
+    let arena_err = VmArena.new()
+    arena_err.profile_traces = true
+    let ast_err = parse_program(err_src, mut arena_err)?
+    let ir_err = compile_ir(ast_err, true)
+    provide { PureCrypto } {
+        let maybe_r: Option<EvalResult> = try run_ir_with_model(ir_err, mut arena_err, ExBudget.default_tx(), cm)
+        assert maybe_r == .None
+        assert arena_err.trace_events.len() == 1u64
+        assert arena_err.trace_events[0].msg == "before_err"
+        assert arena_err.profile_final_cpu >= arena_err.trace_events[0].cpu
+        assert arena_err.profile_final_mem >= arena_err.trace_events[0].mem
+    }
+}

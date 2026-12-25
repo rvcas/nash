@@ -2911,3 +2911,383 @@ test \"list take foldr concat zip, array map foldl, pair map_fst map_snd swap\":
 
 
 
+
+test "milestone4: per-constraint ExBudget profiling (--profile) attributes assert, let?/let!/let*, queries, and holds(script)" {
+    let src = "import (
+    cardano/address,
+    cardano/address.{Address, PubKeyHash, ScriptHash},
+    cardano/assets,
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/mock,
+    data,
+)
+
+type PoolDatum:
+    pool_addr: Address
+    min_fee: Int
+
+script check_pool(ctx: ScriptContext):
+    let? ScriptInfo::Spending(_, Option::Some(raw_d)) = ctx.info
+    let? datum: PoolDatum = raw_d
+    let! trusted_d: PoolDatum = raw_d
+    let* strict_d: PoolDatum = raw_d
+    let tx = ctx.tx
+    let? out = only o in tx.outputs where o.address == datum.pool_addr
+    let fees = sum o.value[#\"\", #\"\"] for o in tx.outputs where o.address != datum.pool_addr
+    assert out.value[#\"\", #\"\"] >= trusted_d.min_fee
+    assert fees >= strict_d.min_fee
+
+test \"profile passing and failing holds(script) + direct queries\":
+    let p_addr = address.from_script(ScriptHash(#aa01))
+    let f_addr = address.from_pub_key(PubKeyHash(#bb02))
+    let d = PoolDatum { pool_addr: p_addr, min_fee: 1_000_000 }
+    let ok_tx = mock.tx() {
+        outputs: [
+            mock.output(p_addr, assets.lovelace(2_000_000)),
+            mock.output(f_addr, assets.lovelace(1_500_000)),
+        ],
+    }
+    let bad_tx = mock.tx() {
+        outputs: [mock.output(p_addr, assets.lovelace(2_000_000))],
+    }
+    assert holds(check_pool(mock.spend_ctx(ok_tx, data.to_data(d), data.int(0))))
+    assert not holds(check_pool(mock.spend_ctx(bad_tx, data.to_data(d), data.int(0))))
+    let nums = [10, 20, 30, 40]
+    let total = sum x for x in nums where x >= 20
+    assert total == 90
+    assert nums[2] == 30
+
+test \"profile failing direct assert still attributes spans\":
+    assert 1 + 1 == 3
+"
+    let prof_opts = CodegenOpts {
+        release: false,
+        profile: .Balanced,
+        enable_egraph: true,
+        profile_constraints: true,
+    }
+    let prof_res = run_source_tests(src, prof_opts)?
+    assert(prof_res.len() == 2u64)
+    // Pass/fail semantics preserved identically under `--profile`
+    assert(prof_res[0].passed)
+    assert(!prof_res[1].passed)
+
+    // Verify all constraint kinds (`assert`, `let?`, `let!`, `let*`, `query`) appear with non-zero CPU & Mem!
+    let entries = prof_res[0].profile_entries.view_of()
+    assert(entries.len() >= 8u64)
+    let seen_assert = false
+    let seen_let_q = false
+    let seen_let_bang = false
+    let seen_let_star = false
+    let seen_only = false
+    let seen_sum = false
+    let seen_index = false
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind == "assert" && e.total_cpu > 0i64 { seen_assert = true }
+        if e.kind == "let?" && e.total_cpu > 0i64 && e.hits >= 2u32 { seen_let_q = true }
+        if e.kind == "let!" && e.hits >= 2u32 { seen_let_bang = true }
+        if e.kind == "let*" && e.total_cpu > 0i64 && e.hits >= 2u32 { seen_let_star = true }
+        if e.kind == "query" && e.label.starts_with("only ") && e.self_cpu > 0i64 && e.hits == 2u32 { seen_only = true }
+        if e.kind == "query" && e.label.starts_with("sum ") && e.self_cpu > 0i64 { seen_sum = true }
+        if e.kind == "query" && e.label.starts_with("nums[") { seen_index = true }
+    }
+    assert(seen_assert)
+    assert(seen_let_q)
+    assert(seen_let_bang)
+    assert(seen_let_star)
+    assert(seen_only)
+    assert(seen_sum)
+    assert(seen_index)
+
+    // Verify sorted by self_cpu descending
+    for i in 1..entries.len() {
+        assert(entries[i - 1u64].self_cpu >= entries[i].self_cpu)
+    }
+
+    // Verify failing test unwound open span cleanly
+    assert(!prof_res[1].profile_entries.is_empty())
+    assert(prof_res[1].profile_entries[0].kind == "assert")
+
+    // Verify table renderer produces clean non-empty lines
+    let tbl = format_profile_table_lines(prof_res[0], false)
+    assert(tbl.len() == entries.len() + 2u64)
+
+    // Verify normal & release builds emit ZERO profile trace markers
+    let rel_compiled = compile_all_tests(check_source(src)?, CodegenOpts.release_balanced())?
+    let eval_arena = uplc.VmArena.new()
+    eval_arena.profile_traces = true
+    let rel_out = eval_flat_script(rel_compiled[0].artifact.flat_bytes, mut eval_arena, Vec.new<uplc.Val>())
+    assert(rel_out.passed)
+    assert(eval_arena.trace_events.is_empty())
+    assert(eval_arena.logs.is_empty())
+}
+
+test "milestone4: smart-contract query lints detect continuing-output and linear-scan patterns with zero false positives" {
+    // 1. Positive: `nash::lint::some_continuing_output` (continuing address, datum, NFT, and even with `by idx`)
+    let continuing_src = "import (
+    cardano/address,
+    cardano/address.{ScriptHash},
+    cardano/assets.{PolicyId},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/transaction.{OutputDatum},
+)
+
+script bad_continuing(ctx: ScriptContext, idx: Int):
+    let? ScriptInfo::Spending(own_ref, _) = ctx.info
+    let tx = ctx.tx
+    let? own_in = only inp in tx.inputs where inp.out_ref == own_ref
+    let pool_addr = address.from_script(ScriptHash(#aa01))
+    assert some out in tx.outputs where out.address == own_in.output.address
+    assert some out in tx.outputs where out.datum == OutputDatum::NoDatum
+    assert some out in tx.outputs by idx where out.address == pool_addr and out.value[PolicyId(#bb02), #\"NFT\"] == 1
+"
+    let w1 = lint_source(continuing_src)?
+    assert(w1.len() == 3u64)
+    for i in 0..w1.len() {
+        assert(w1[i].severity == .Warning)
+        assert(w1[i].code == .Some("nash::lint::some_continuing_output"))
+        assert(w1[i].span.line >= 14u32)
+        match w1[i].help {
+            .Some(h) => assert(h.starts_with("use `only "))
+            .None => assert(false)
+        }
+    }
+
+    // 2. Positive: `nash::lint::linear_scan_indexable` in `script`, in script-reachable `fn?`, and via local alias
+    let linear_src = "import (
+    cardano/address.{Address},
+    cardano/context.{ScriptContext},
+    cardano/transaction.{Tx},
+)
+
+fn? find_seller_pay(tx: Tx, seller: Address, price: Int) -> Bool:
+    let outs = tx.outputs
+    assert some out in outs where out.address == seller and out.value[#\"\", #\"\"] >= price
+    true
+
+fn? unreachable_helper(tx: Tx, seller: Address, price: Int) -> Bool:
+    assert some out in tx.outputs where out.address == seller and out.value[#\"\", #\"\"] >= price
+    true
+
+script pay_linear(seller: Address, price: Int, ctx: ScriptContext):
+    let tx = ctx.tx
+    assert some out in tx.outputs where out.address == seller and out.value[#\"\", #\"\"] >= price
+    assert find_seller_pay(tx, seller, price)
+"
+    let w2 = lint_source(linear_src)?
+    // Fires on `pay_linear` AND reachable `find_seller_pay`, NOT on `unreachable_helper`!
+    assert(w2.len() == 2u64)
+    for i in 0..w2.len() {
+        assert(w2[i].severity == .Warning)
+        assert(w2[i].code == .Some("nash::lint::linear_scan_indexable"))
+        match w2[i].help {
+            .Some(h) => assert(h.starts_with("pass an index witness"))
+            .None => assert(false)
+        }
+    }
+
+    // 3. Negative: `only`, `by idx` seller payment (escrow pattern), and non-tx lists produce ZERO warnings!
+    let clean_src = "import (
+    cardano/address,
+    cardano/address.{Address, ScriptHash},
+    cardano/context.{ScriptContext},
+)
+
+script clean_validator(seller: Address, price: Int, idx: Int, ctx: ScriptContext):
+    let tx = ctx.tx
+    let pool_addr = address.from_script(ScriptHash(#aa01))
+    assert only o in tx.outputs where o.address == pool_addr
+    assert some out in tx.outputs by idx where out.address == seller and out.value[#\"\", #\"\"] >= price
+    let nums = [1, 2, 3, 4]
+    assert some n in nums where n > 2
+"
+    let w3 = lint_source(clean_src)?
+    assert(w3.is_empty())
+
+    // 4. Negative: external `@acme/dep` module is skipped by root-package lint pass
+    let dep_src = "import (
+    cardano/address.{Address},
+    cardano/context.{ScriptContext},
+)
+
+pub fn? ext_scan(seller: Address, ctx: ScriptContext) -> Bool:
+    assert some out in ctx.tx.outputs where out.address == seller
+    true
+"
+    let root_src = "import (
+    @acme/dep,
+    cardano/address.{Address},
+    cardano/context.{ScriptContext},
+)
+
+script uses_ext(seller: Address, ctx: ScriptContext):
+    assert dep.ext_scan(seller, ctx)
+"
+    let units = Vec.with_capacity<SourceUnit>(2)
+    units.push(SourceUnit { module_path: "@acme/dep", src: dep_src })
+    units.push(SourceUnit { module_path: "~", src: root_src })
+    let w4 = lint_sources(units)?
+    assert(w4.is_empty())
+}
+
+test "milestone4: cost-driven listToArray hoisting lowers multi-lookup scripts, preserves DataElemList & CPS bounds, and saves ExBudget" {
+    // 1. Verify Plutus V4 CostModel decisions directly
+    let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
+    // k == 1 never hoists
+    assert(!should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 1u32, list_len_est: 8i64, is_field_proj: true, is_cps: false }))
+    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 1u32, list_len_est: 8i64, is_field_proj: false, is_cps: false }))
+    // k >= 2 field projection (`tx.outputs`) hoists under Budget, Balanced, and Size (and CPS!)
+    assert(should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: true, is_cps: false }))
+    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: true, is_cps: false }))
+    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: true, is_cps: false }))
+    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: true, is_cps: true }))
+    // Bare local var: hoists at k == 2 under Budget/Balanced, requires k >= 3 under Size
+    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: false, is_cps: false }))
+    assert(!should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: false, is_cps: false }))
+    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 3u32, list_len_est: 8i64, is_field_proj: false, is_cps: false }))
+    // Verify real Plutus V4 cost model predicts strictly lower CPU & Mem for 3 lookups on 16-element field projection!
+    let (h_cpu, h_mem, d_cpu, d_mem) = estimate_hoist_vs_droplist(
+        cm,
+        HoistCostQuery { lookup_count: 3u32, list_len_est: 16i64, is_field_proj: true, is_cps: false },
+    )
+    assert(h_cpu < d_cpu)
+    assert(h_mem < d_mem)
+
+    // 2. Single lookup (k == 1) MUST NOT hoist
+    let single_src = "import (
+    cardano/context.{ScriptContext},
+)
+
+script single_lookup(i: Int, ctx: ScriptContext):
+    let tx = ctx.tx
+    let a = tx.outputs[i]
+    assert a.value[#\"\", #\"\"] > 0
+"
+    let single_arts = compile_source_scripts(single_src, CodegenOpts.release_balanced())?
+    assert(single_arts.len() == 1u64)
+    assert(single_arts[0].hoisted_arrays == 0u32)
+    assert(single_arts[0].opt_stats.hoisted_arrays == 0u32)
+
+    // 3. Multi-lookup (`k == 3`) on `tx.outputs` (`DataElemList`) + `List<Int>` + `some ... by idx` + CPS bounds safety!
+    let multi_src = "import (
+    cardano/address,
+    cardano/address.{PubKeyHash},
+    cardano/assets,
+    cardano/context.{ScriptContext},
+    cardano/mock,
+    data,
+)
+
+script three_outputs(i: Int, j: Int, k: Int, ctx: ScriptContext):
+    let tx = ctx.tx
+    let a = tx.outputs[i]
+    let b = tx.outputs[j]
+    let c = tx.outputs[k]
+    assert a.address == b.address
+    assert a.value[#\"\", #\"\"] + b.value[#\"\", #\"\"] + c.value[#\"\", #\"\"] >= 3_000_000
+
+script two_some_by(i: Int, j: Int, ctx: ScriptContext):
+    let tx = ctx.tx
+    assert some o1 in tx.outputs by i where o1.value[#\"\", #\"\"] >= 1_000_000
+    assert some o2 in tx.outputs by j where o2.value[#\"\", #\"\"] >= 1_000_000
+
+script list_int_multi(xs: List<Int>, i: Int, j: Int):
+    let a = xs[i]
+    let b = xs[j]
+    assert a + b == 50
+
+test \"hoisted DataElemList, List<Int>, some..by, and CPS out-of-bounds safety\":
+    let addr = address.from_pub_key(PubKeyHash(#aa01))
+    let o0 = mock.output(addr, assets.lovelace(1_000_000))
+    let o1 = mock.output(addr, assets.lovelace(1_100_000))
+    let o2 = mock.output(addr, assets.lovelace(1_200_000))
+    let o3 = mock.output(addr, assets.lovelace(1_300_000))
+    let o4 = mock.output(addr, assets.lovelace(1_400_000))
+    let o5 = mock.output(addr, assets.lovelace(1_500_000))
+    let o6 = mock.output(addr, assets.lovelace(1_600_000))
+    let o7 = mock.output(addr, assets.lovelace(1_700_000))
+    let o8 = mock.output(addr, assets.lovelace(1_800_000))
+    let o9 = mock.output(addr, assets.lovelace(1_900_000))
+    let o10 = mock.output(addr, assets.lovelace(2_000_000))
+    let o11 = mock.output(addr, assets.lovelace(2_100_000))
+    let o12 = mock.output(addr, assets.lovelace(2_200_000))
+    let o13 = mock.output(addr, assets.lovelace(2_300_000))
+    let o14 = mock.output(addr, assets.lovelace(2_400_000))
+    let o15 = mock.output(addr, assets.lovelace(2_500_000))
+    let tx16 = mock.tx() {
+        outputs: [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15],
+    }
+    let ctx = mock.spend_ctx(tx16, data.int(0), data.int(0))
+    assert holds(three_outputs(4, 9, 14, ctx))
+    assert holds(two_some_by(5, 13, ctx))
+    -- CPS bounds safety: out-of-bounds positive and negative indices cleanly fail into `holds(...) == false`!
+    assert not holds(three_outputs(1, 2, 99, ctx))
+    assert not holds(three_outputs(-1, 2, 3, ctx))
+    assert not holds(two_some_by(2, 99, ctx))
+    assert not holds(two_some_by(-1, 2, ctx))
+    -- Local List<Int> hoisting
+    assert holds(list_int_multi([10, 20, 30, 40], 1, 2))
+    assert not holds(list_int_multi([10, 20, 30, 40], 1, 99))
+"
+    let arts_opt = compile_source_scripts(multi_src, CodegenOpts.release_balanced())?
+    let arts_unopt = compile_source_scripts(multi_src, CodegenOpts.release_unoptimized())?
+    assert(arts_opt.len() == 3u64)
+    // All 3 multi-lookup scripts hoisted `listToArray`!
+    assert(arts_opt[0].hoisted_arrays >= 1u32)
+    assert(arts_opt[0].opt_stats.hoisted_arrays >= 1u32)
+    assert(arts_opt[1].hoisted_arrays >= 1u32)
+    assert(arts_opt[2].hoisted_arrays >= 1u32)
+    // Unoptimized (`--no-opt`) did NOT hoist
+    assert(arts_unopt[0].hoisted_arrays == 0u32)
+
+    // Run end-to-end test verifying DataElemList repr + CPS bounds safety!
+    let t_res = run_source_tests(multi_src, CodegenOpts.release_balanced())?
+    assert(t_res.len() == 1u64)
+    assert(t_res[0].passed)
+
+    // 4. Direct A/B ExBudget benchmark on 16-element `tx.outputs` with 3 dynamic lookups (direct script execution!)
+    let bench_src = "import (
+    cardano/address,
+    cardano/address.{PubKeyHash},
+    cardano/assets,
+    cardano/mock,
+)
+
+test \"bench 3 dynamic lookups on 16-output tx\":
+    let addr = address.from_pub_key(PubKeyHash(#aa01))
+    let o0 = mock.output(addr, assets.lovelace(1_000_000))
+    let o1 = mock.output(addr, assets.lovelace(1_100_000))
+    let o2 = mock.output(addr, assets.lovelace(1_200_000))
+    let o3 = mock.output(addr, assets.lovelace(1_300_000))
+    let o4 = mock.output(addr, assets.lovelace(1_400_000))
+    let o5 = mock.output(addr, assets.lovelace(1_500_000))
+    let o6 = mock.output(addr, assets.lovelace(1_600_000))
+    let o7 = mock.output(addr, assets.lovelace(1_700_000))
+    let o8 = mock.output(addr, assets.lovelace(1_800_000))
+    let o9 = mock.output(addr, assets.lovelace(1_900_000))
+    let o10 = mock.output(addr, assets.lovelace(2_000_000))
+    let o11 = mock.output(addr, assets.lovelace(2_100_000))
+    let o12 = mock.output(addr, assets.lovelace(2_200_000))
+    let o13 = mock.output(addr, assets.lovelace(2_300_000))
+    let o14 = mock.output(addr, assets.lovelace(2_400_000))
+    let o15 = mock.output(addr, assets.lovelace(2_500_000))
+    let tx = mock.tx() {
+        outputs: [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15],
+    }
+    let i = 5
+    let j = 10
+    let k = 15
+    let a = tx.outputs[i]
+    let b = tx.outputs[j]
+    let c = tx.outputs[k]
+    assert a.value[#\"\", #\"\"] + b.value[#\"\", #\"\"] + c.value[#\"\", #\"\"] == 6_000_000
+"
+    let res_hoisted = run_source_tests(bench_src, CodegenOpts.release_balanced())?
+    let res_unhoisted = run_source_tests(bench_src, CodegenOpts.release_unoptimized())?
+    assert(res_hoisted.len() == 1u64 && res_hoisted[0].passed)
+    assert(res_unhoisted.len() == 1u64 && res_unhoisted[0].passed)
+    // Hoisted execution consumes strictly less CPU AND strictly less Mem than unhoisted `--no-opt`!
+    assert(res_hoisted[0].cpu < res_unhoisted[0].cpu)
+    assert(res_hoisted[0].mem < res_unhoisted[0].mem)
+}

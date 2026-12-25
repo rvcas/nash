@@ -67,6 +67,8 @@ pub enum NashCmd {
         fuzz_runs: Option<u32>,
         /// Deterministic 64-bit PRNG seed for `fuzz` properties.
         seed: Option<u64>,
+        /// Profile per-constraint ExBudget (CPU & Mem) for assertions, `let?`/`let!`/`let*`, and queries.
+        profile: bool,
     },
     /// Format .nash source files (canonical 3-section sorted imports and whitespace).
     Fmt {
@@ -213,12 +215,40 @@ priv fn report_units_err(d: Diag, units: [SourceUnit]) -> u8 needs { biopsy.Sink
     1u8
 }
 
-priv fn run_cmd(cmd: NashCmd) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
+priv fn emit_file_warnings(warns: [Diag], file_path: str, src: str, quiet: bool) needs { biopsy.Sink } {
+    if quiet || warns.is_empty() {
+        return
+    }
+    let ns = named_source_for_file(file_path, src)
+    provide { biopsy.Sink.WithSource(move ns) } {
+        for i in 0..warns.len() {
+            biopsy.emit(warns[i])
+        }
+    }
+}
+
+priv fn emit_units_warnings(warns: [Diag], units: [SourceUnit], quiet: bool) needs { biopsy.Sink } {
+    if quiet || warns.is_empty() {
+        return
+    }
+    let sm = source_map_for_units(units)
+    provide { biopsy.Sink.WithSources(move sm) } {
+        for i in 0..warns.len() {
+            biopsy.emit(warns[i])
+        }
+    }
+}
+
+priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
     match cmd {
         .Check { path, release, semantic_hash, no_opt, optimize } => {
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let opts = make_opts(release, no_opt, optimize, .Balanced)
+                let warns = lint_source(src) catch {
+                    CompileError.Error(d) => return report_file_err(d, path, src)
+                }
+                emit_file_warnings(warns.view_of(), path, src, quiet)
                 if semantic_hash {
                     let arts = compile_source_scripts(src, opts) catch {
                         CompileError.Error(d) => return report_file_err(d, path, src)
@@ -228,14 +258,15 @@ priv fn run_cmd(cmd: NashCmd) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
                     }
                     return 0u8
                 }
-                let _ = check_source(src) catch {
-                    CompileError.Error(d) => return report_file_err(d, path, src)
-                }
                 Status.check_ok(path, 1u64)
                 return 0u8
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
             let opts = make_opts(release, no_opt, optimize, cfg.optimize)
+            let warns = lint_sources(units) catch {
+                CompileError.Error(d) => return report_units_err(d, units)
+            }
+            emit_units_warnings(warns.view_of(), units, quiet)
             if semantic_hash {
                 let arts = compile_sources_scripts(units, opts) catch {
                     CompileError.Error(d) => return report_units_err(d, units)
@@ -245,9 +276,6 @@ priv fn run_cmd(cmd: NashCmd) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
                 }
                 return 0u8
             }
-            let _ = check_sources(units) catch {
-                CompileError.Error(d) => return report_units_err(d, units)
-            }
             Status.check_ok(path, units.len())
             0u8
         }
@@ -256,6 +284,10 @@ priv fn run_cmd(cmd: NashCmd) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
                 let opts = make_opts(release, no_opt, optimize, .Balanced)
+                let warns = lint_source(src) catch {
+                    CompileError.Error(d) => return report_file_err(d, path, src)
+                }
+                emit_file_warnings(warns.view_of(), path, src, quiet)
                 let arts = compile_source_scripts(src, opts) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
@@ -264,6 +296,10 @@ priv fn run_cmd(cmd: NashCmd) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
             let opts = make_opts(release, no_opt, optimize, cfg.optimize)
+            let warns = lint_sources(units) catch {
+                CompileError.Error(d) => return report_units_err(d, units)
+            }
+            emit_units_warnings(warns.view_of(), units, quiet)
             let store = open_project_store(path, no_cache) catch { CompileError.Error(d) => return report_err(d) }
             defer { store.close() }
             let arts = compile_sources_scripts_cached(units, opts, mut store) catch {
@@ -276,27 +312,39 @@ priv fn run_cmd(cmd: NashCmd) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
             0u8
         }
 
-        .Test { path, release, no_opt, no_cache, optimize, fuzz_runs, seed } => {
+        .Test { path, release, no_opt, no_cache, optimize, fuzz_runs, seed, profile } => {
             let fcfg = make_fuzz_cfg(fuzz_runs, seed)
             if path.ends_with(".nash") {
                 let src = read_single_file(path) catch { CompileError.Error(d) => return report_err(d) }
-                let opts = make_opts(release, no_opt, optimize, .Balanced)
-                let t_res = run_source_tests(src, opts) catch {
+                let base_opts = make_opts(release, no_opt, optimize, .Balanced)
+                let test_opts = base_opts
+                test_opts.profile_constraints = profile
+                let warns = lint_source(src) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
-                let f_res = run_source_fuzzes(src, opts, fcfg) catch {
+                emit_file_warnings(warns.view_of(), path, src, quiet)
+                let t_res = run_source_tests(src, test_opts) catch {
+                    CompileError.Error(d) => return report_file_err(d, path, src)
+                }
+                let f_res = run_source_fuzzes(src, base_opts, fcfg) catch {
                     CompileError.Error(d) => return report_file_err(d, path, src)
                 }
                 return emit_test_and_fuzz_results(t_res, f_res)
             }
             let (cfg, units) = load_project_dir(path) catch { CompileError.Error(d) => return report_err(d) }
-            let opts = make_opts(release, no_opt, optimize, cfg.optimize)
-            let store = open_project_store(path, no_cache) catch { CompileError.Error(d) => return report_err(d) }
-            defer { store.close() }
-            let t_res = run_sources_tests_cached(units, opts, mut store) catch {
+            let base_opts = make_opts(release, no_opt, optimize, cfg.optimize)
+            let test_opts = base_opts
+            test_opts.profile_constraints = profile
+            let warns = lint_sources(units) catch {
                 CompileError.Error(d) => return report_units_err(d, units)
             }
-            let f_res = run_sources_fuzzes(units, opts, fcfg) catch {
+            emit_units_warnings(warns.view_of(), units, quiet)
+            let store = open_project_store(path, no_cache || profile) catch { CompileError.Error(d) => return report_err(d) }
+            defer { store.close() }
+            let t_res = run_sources_tests_cached(units, test_opts, mut store) catch {
+                CompileError.Error(d) => return report_units_err(d, units)
+            }
+            let f_res = run_sources_fuzzes(units, base_opts, fcfg) catch {
                 CompileError.Error(d) => return report_units_err(d, units)
             }
             emit_test_and_fuzz_results(t_res, f_res)
@@ -347,11 +395,11 @@ priv fn run_cli(cli_args: NashCli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         biopsy.stdio.StderrSink,
     } {
         if resolved_fmt == .Json {
-            provide { Status.Json } { run_cmd(cli_args.cmd) }
+            provide { Status.Json } { run_cmd(cli_args.cmd, cli_args.quiet) }
         } else if cli_args.quiet {
-            provide { Status.Quiet(status_color) } { run_cmd(cli_args.cmd) }
+            provide { Status.Quiet(status_color) } { run_cmd(cli_args.cmd, cli_args.quiet) }
         } else {
-            provide { Status.Styled(status_color, cli_args.verbose) } { run_cmd(cli_args.cmd) }
+            provide { Status.Styled(status_color, cli_args.verbose) } { run_cmd(cli_args.cmd, cli_args.quiet) }
         }
     }
 }
