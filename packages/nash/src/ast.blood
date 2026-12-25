@@ -125,9 +125,19 @@ pub struct MatchArm {
     pub span: Span,
 }
 
+@derive(Copy, Eq, Show)
+pub enum DecodeMode {
+    /// `let?`: shallow outer tag/layout + exact arity check (lazy on unread fields).
+    Checked,
+    /// `let!`: trusted / unchecked provenance (0 upfront tag/arity checks, zero-copy RawData).
+    Trusted,
+    /// `let*`: deep single-pass recursive validation of every field (including unread fields).
+    Strict,
+}
+
 pub enum Stmt {
     Let { pat: u32, value: u32, span: Span },
-    LetFail { pat: u32, value: u32, span: Span },
+    LetFail { pat: u32, value: u32, mode: DecodeMode, span: Span },
     Assert { cond: u32, msg: str, span: Span },
     Assume { cond: u32, span: Span },
     Expr { expr: u32, span: Span },
@@ -236,7 +246,6 @@ pub enum TypeBody {
 
 pub struct TypeDecl {
     pub is_pub: bool,
-    pub is_trusted: bool,
     pub layout: DataLayout,
     pub name: str,
     pub type_params: Vec<str>,

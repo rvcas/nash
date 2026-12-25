@@ -131,7 +131,7 @@ priv fn mk_cbor_tx16(
 }
 
 test "end-to-end Escrow validator on UPLC 1.2 VM (16-field sparse Data projection + by idx + Value)" {
-    let escrow_src = "type PubKeyHash = distinct Bytes\n\ntype Output:\n  address: PubKeyHash\n  value: Value\n\n@trusted\ntype Tx:\n  inputs: List<Data>\n  ref_inputs: Data\n  outputs: List<Output>\n  fee: Data\n  mint: Value\n  certs: Data\n  wdrl: Data\n  valid_range: Data\n  signatories: List<PubKeyHash>\n  redeemers: Data\n  datums: Data\n  id: Data\n  votes: Data\n  proposals: Data\n  treasury: Data\n  donation: Data\n\n@trusted\ntype ScriptContext:\n  tx: Tx\n  redeemer: Data\n  datum: Data\n\ntype Escrow:\n  seller: PubKeyHash\n  beneficiary: PubKeyHash\n  price: Int\n\ntype Action:\n  Claim(out_idx: Int)\n  Cancel\n\nscript escrow(ctx: ScriptContext):\n  let? datum: Escrow = ctx.datum\n  let? action: Action = ctx.redeemer\n  let tx = ctx.tx\n  match action:\n    Action::Claim(idx) ->\n      assert datum.beneficiary in tx.signatories\n      assert some out in tx.outputs by idx where\n        out.address == datum.seller and\n        out.value[#\"\", #\"\"] >= datum.price\n    Action::Cancel ->\n      assert datum.seller in tx.signatories\n"
+    let escrow_src = "type PubKeyHash = distinct Bytes\n\ntype Output:\n  address: PubKeyHash\n  value: Value\n\ntype Tx:\n  inputs: List<Data>\n  ref_inputs: Data\n  outputs: List<Output>\n  fee: Data\n  mint: Value\n  certs: Data\n  wdrl: Data\n  valid_range: Data\n  signatories: List<PubKeyHash>\n  redeemers: Data\n  datums: Data\n  id: Data\n  votes: Data\n  proposals: Data\n  treasury: Data\n  donation: Data\n\ntype ScriptContext:\n  tx: Tx\n  redeemer: Data\n  datum: Data\n\ntype Escrow:\n  seller: PubKeyHash\n  beneficiary: PubKeyHash\n  price: Int\n\ntype Action:\n  Claim(out_idx: Int)\n  Cancel\n\nscript escrow(ctx: ScriptContext):\n  let? datum: Escrow = ctx.datum\n  let? action: Action = ctx.redeemer\n  let tx = ctx.tx\n  match action:\n    Action::Claim(idx) ->\n      assert datum.beneficiary in tx.signatories\n      assert some out in tx.outputs by idx where\n        out.address == datum.seller and\n        out.value[#\"\", #\"\"] >= datum.price\n    Action::Cancel ->\n      assert datum.seller in tx.signatories\n"
 
     let arts_rel = compile_source_scripts(escrow_src, CodegenOpts.release_balanced())?
     let arts_dev = compile_source_scripts(escrow_src, CodegenOpts.dev())?
@@ -222,7 +222,7 @@ test "end-to-end Escrow validator on UPLC 1.2 VM (16-field sparse Data projectio
 }
 
 test "end-to-end DEX Pool validator with Horizontal Multi-Query Fusion and `only` anti-split" {
-    let pool_src = "type PolicyId = distinct Bytes\ntype Address = distinct Bytes\n\ntype Output:\n  address: Address\n  value: Value\n  datum: Data\n\n@trusted\ntype Tx:\n  inputs: List<Output>\n  ref_inputs: Data\n  outputs: List<Output>\n  fee: Data\n  mint: Value\n  certs: Data\n  wdrl: Data\n  valid_range: Data\n  signatories: List<Bytes>\n  redeemers: Data\n  datums: Data\n  id: Data\n  votes: Data\n  proposals: Data\n  treasury: Data\n  donation: Data\n\n@trusted\ntype ScriptContext:\n  tx: Tx\n  redeemer: Data\n  datum: Data\n\ntype Pool:\n  nft_policy: PolicyId\n  min_fee: Int\n  treasury: Address\n\ntype PoolAction:\n  Swap(in_idx: Int)\n  Close\n\nscript pool(ctx: ScriptContext):\n  let? datum: Pool = ctx.datum\n  let? action: PoolAction = ctx.redeemer\n  let tx = ctx.tx\n  match action:\n    PoolAction::Swap(in_idx) ->\n      let? own_in = tx.inputs[in_idx]\n      let? own_out = only out in tx.outputs where\n        out.address == own_in.address and\n        out.value[datum.nft_policy, #\"\"] == 1\n      let fee_paid = sum out.value[#\"\", #\"\"]\n        for out in tx.outputs\n        where out.address == datum.treasury\n      let? next: Pool = own_out.datum\n      assert next == datum\n      assert fee_paid >= datum.min_fee\n    PoolAction::Close ->\n      assert tx.mint[datum.nft_policy, #\"\"] == -1\n"
+    let pool_src = "type PolicyId = distinct Bytes\ntype Address = distinct Bytes\n\ntype Output:\n  address: Address\n  value: Value\n  datum: Data\n\ntype Tx:\n  inputs: List<Output>\n  ref_inputs: Data\n  outputs: List<Output>\n  fee: Data\n  mint: Value\n  certs: Data\n  wdrl: Data\n  valid_range: Data\n  signatories: List<Bytes>\n  redeemers: Data\n  datums: Data\n  id: Data\n  votes: Data\n  proposals: Data\n  treasury: Data\n  donation: Data\n\ntype ScriptContext:\n  tx: Tx\n  redeemer: Data\n  datum: Data\n\ntype Pool:\n  nft_policy: PolicyId\n  min_fee: Int\n  treasury: Address\n\ntype PoolAction:\n  Swap(in_idx: Int)\n  Close\n\nscript pool(ctx: ScriptContext):\n  let? datum: Pool = ctx.datum\n  let? action: PoolAction = ctx.redeemer\n  let tx = ctx.tx\n  match action:\n    PoolAction::Swap(in_idx) ->\n      let? own_in = tx.inputs[in_idx]\n      let? own_out = only out in tx.outputs where\n        out.address == own_in.address and\n        out.value[datum.nft_policy, #\"\"] == 1\n      let fee_paid = sum out.value[#\"\", #\"\"]\n        for out in tx.outputs\n        where out.address == datum.treasury\n      let? next: Pool = own_out.datum\n      assert next == datum\n      assert fee_paid >= datum.min_fee\n    PoolAction::Close ->\n      assert tx.mint[datum.nft_policy, #\"\"] == -1\n"
 
     let arts = compile_source_scripts(pool_src, CodegenOpts.release_balanced())?
     assert(arts.len() == 1u64)
@@ -351,7 +351,7 @@ test "end-to-end DEX Pool validator with Horizontal Multi-Query Fusion and `only
 }
 
 test "multi-module 3-root imports (stdlib + ~/local + @external)" {
-    let ext_mod = "pub type Pkh = distinct Bytes\n\n@trusted\npub type MiniCtx:\n  signer: Pkh\n  amount: Int\n"
+    let ext_mod = "pub type Pkh = distinct Bytes\n\npub type MiniCtx:\n  signer: Pkh\n  amount: Int\n"
 
     let local_mod = "import @cardano/mini.{Pkh}\n\npub type Policy:\n  owner: Pkh\n  min_amount: Int\n"
 
@@ -1459,43 +1459,61 @@ test \"enum cps validation\":
     assert(!eval_flat_script(arts[0].flat_bytes, mut a6, args6).passed)
 }
 
-test "@trusted elides upfront tag and arity checks with strictly fewer UPLC terms and Flat bytes" {
-    let trusted_src = "@trusted
+test "let! elides upfront tag and arity checks with strictly fewer UPLC terms and Flat bytes than let?" {
+    // 1. Type-level `@trusted` is removed (trust belongs at the bind site via `let!`)
+    let old_attr = "@trusted\ntype Legacy:\n    a: Int\n"
+    let attr_rejected = false
+    let _ = check_source(old_attr) catch {
+        CompileError.Error(d) => {
+            if d.code == .Some("nash::parse::unknown_attribute") { attr_rejected = true }
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    assert(attr_rejected)
+
+    // 2. Same type `Rec`: `let!` (trusted provenance) vs `let?` (shallow checked)
+    let src = "import data
+
 type Rec:
     a: Int
     b: Int
     c: Int
 
-script check(raw: Data):
+script check_trusted(raw: Data):
+    let! r: Rec = raw
+    assert r.a == 9
+
+script check_checked(raw: Data):
     let? r: Rec = raw
     assert r.a == 9
 
-script bind_only(raw: Data):
+script bind_trusted(raw: Data):
+    let! _r: Rec = raw
+    assert true
+
+script bind_checked(raw: Data):
     let? _r: Rec = raw
     assert true
-"
-    let untrusted_src = "type Rec:
-    a: Int
-    b: Int
-    c: Int
 
-script check(raw: Data):
-    let? r: Rec = raw
+script nested_trusted(opt_raw: Option<Data>):
+    let! Option::Some(r: Rec) = opt_raw
     assert r.a == 9
 
-script bind_only(raw: Data):
-    let? _r: Rec = raw
-    assert true
+script nested_checked(opt_raw: Option<Data>):
+    let? Option::Some(r: Rec) = opt_raw
+    assert r.a == 9
 "
-    let t_arts = compile_source_scripts(trusted_src, CodegenOpts.release_balanced())?
-    let u_arts = compile_source_scripts(untrusted_src, CodegenOpts.release_balanced())?
-    assert(t_arts[0].ast.terms.len() < u_arts[0].ast.terms.len())
-    assert(t_arts[0].flat_bytes.len() < u_arts[0].flat_bytes.len())
-    assert(t_arts[1].ast.terms.len() < u_arts[1].ast.terms.len())
-    assert(t_arts[1].flat_bytes.len() < u_arts[1].flat_bytes.len())
+    let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
+    assert(arts.len() == 6u64)
+    // check_trusted < check_checked, bind_trusted < bind_checked, nested_trusted < nested_checked
+    assert(arts[0].ast.terms.len() < arts[1].ast.terms.len())
+    assert(arts[0].flat_bytes.len() < arts[1].flat_bytes.len())
+    assert(arts[2].ast.terms.len() < arts[3].ast.terms.len())
+    assert(arts[2].flat_bytes.len() < arts[3].flat_bytes.len())
+    assert(arts[4].flat_bytes.len() < arts[5].flat_bytes.len())
 
-    // Extra trailing field Constr(0, [9, 2, 3, 4]) is skipped by @trusted (even reading r.a)
-    // but rejected by untrusted!
+    // Extra trailing field Constr(0, [9, 2, 3, 4]) is skipped by `let!` (even reading r.a)
+    // but rejected by `let?`!
     let ate = uplc.VmArena.new()
     let fte = Vec.with_capacity<u32>(4)
     fte.push(ate.mk_data_i64(9i64))
@@ -1504,7 +1522,7 @@ script bind_only(raw: Data):
     fte.push(ate.mk_data_i64(4i64))
     let argste = Vec.with_capacity<uplc.Val>(1)
     argste.push(uplc.Val.from_data(ate.mk_data_constr(0u64, fte)))
-    assert(eval_flat_script(t_arts[0].flat_bytes, mut ate, argste).passed)
+    assert(eval_flat_script(arts[0].flat_bytes, mut ate, argste).passed)
 
     let aue = uplc.VmArena.new()
     let fue = Vec.with_capacity<u32>(4)
@@ -1514,10 +1532,10 @@ script bind_only(raw: Data):
     fue.push(aue.mk_data_i64(4i64))
     let argsue = Vec.with_capacity<uplc.Val>(1)
     argsue.push(uplc.Val.from_data(aue.mk_data_constr(0u64, fue)))
-    assert(!eval_flat_script(u_arts[0].flat_bytes, mut aue, argsue).passed)
+    assert(!eval_flat_script(arts[1].flat_bytes, mut aue, argsue).passed)
 
-    // Wrong tag Constr(1, [9, 2, 3]) on bind_only is skipped by @trusted (0 upfront checks)
-    // but rejected by untrusted!
+    // Wrong tag Constr(1, [9, 2, 3]) on bind_only is skipped by `let!` (0 upfront checks)
+    // but rejected by `let?`!
     let at = uplc.VmArena.new()
     let ft = Vec.with_capacity<u32>(3)
     ft.push(at.mk_data_i64(9i64))
@@ -1525,7 +1543,7 @@ script bind_only(raw: Data):
     ft.push(at.mk_data_i64(3i64))
     let argst = Vec.with_capacity<uplc.Val>(1)
     argst.push(uplc.Val.from_data(at.mk_data_constr(1u64, ft)))
-    assert(eval_flat_script(t_arts[1].flat_bytes, mut at, argst).passed)
+    assert(eval_flat_script(arts[2].flat_bytes, mut at, argst).passed)
 
     let au = uplc.VmArena.new()
     let fu = Vec.with_capacity<u32>(3)
@@ -1534,22 +1552,52 @@ script bind_only(raw: Data):
     fu.push(au.mk_data_i64(3i64))
     let argsu = Vec.with_capacity<uplc.Val>(1)
     argsu.push(uplc.Val.from_data(au.mk_data_constr(1u64, fu)))
-    assert(!eval_flat_script(u_arts[1].flat_bytes, mut au, argsu).passed)
+    assert(!eval_flat_script(arts[3].flat_bytes, mut au, argsu).passed)
+
+    // Nested `let! Option::Some(r: Rec)` skips extra trailing field; `let? Option::Some(r: Rec)` rejects it
+    let ant = uplc.VmArena.new()
+    let fnt = Vec.with_capacity<u32>(4)
+    fnt.push(ant.mk_data_i64(9i64))
+    fnt.push(ant.mk_data_i64(2i64))
+    fnt.push(ant.mk_data_i64(3i64))
+    fnt.push(ant.mk_data_i64(4i64))
+    let some_nt = Vec.with_capacity<u32>(1)
+    some_nt.push(ant.mk_data_constr(0u64, fnt))
+    let argsnt = Vec.with_capacity<uplc.Val>(1)
+    argsnt.push(uplc.Val.from_data(ant.mk_data_constr(0u64, some_nt)))
+    assert(eval_flat_script(arts[4].flat_bytes, mut ant, argsnt).passed)
+
+    let anc = uplc.VmArena.new()
+    let fnc = Vec.with_capacity<u32>(4)
+    fnc.push(anc.mk_data_i64(9i64))
+    fnc.push(anc.mk_data_i64(2i64))
+    fnc.push(anc.mk_data_i64(3i64))
+    fnc.push(anc.mk_data_i64(4i64))
+    let some_nc = Vec.with_capacity<u32>(1)
+    some_nc.push(anc.mk_data_constr(0u64, fnc))
+    let argsnc = Vec.with_capacity<uplc.Val>(1)
+    argsnc.push(uplc.Val.from_data(anc.mk_data_constr(0u64, some_nc)))
+    assert(!eval_flat_script(arts[5].flat_bytes, mut anc, argsnc).passed)
 }
 
-test "recursive validate(d) rejects corrupted unread fields, nested structures, and pure-fn calls" {
-    // 1. Effect checker MUST reject `validate` inside a total `fn`
-    let bad_pure = "type R:\n  a: Int\nfn pure_bad(r: R) -> Unit:\n  validate(r)\n"
-    let rejected = false
-    let _ = check_source(bad_pure) catch {
-        CompileError.Error(d) => {
-            if d.code.is_some() { rejected = true }
-            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+test "let* and data.is_valid(d) recursively validate unread fields, nested structures, and cyclic types" {
+    // 1. Effect checker MUST reject `let?`, `let!`, and `let*` inside a total `fn`
+    let pure_cases = Vec.with_capacity<str>(3)
+    pure_cases.push("type R:\n  a: Int\nfn bad(raw: Data) -> Int:\n  let? r: R = raw\n  r.a\n")
+    pure_cases.push("type R:\n  a: Int\nfn bad(raw: Data) -> Int:\n  let! r: R = raw\n  r.a\n")
+    pure_cases.push("type R:\n  a: Int\nfn bad(raw: Data) -> Int:\n  let* r: R = raw\n  r.a\n")
+    for ci in 0..pure_cases.len() {
+        let rejected = false
+        let _ = check_source(pure_cases[ci]) catch {
+            CompileError.Error(d) => {
+                if d.code.is_some() { rejected = true }
+                CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+            }
         }
+        assert(rejected)
     }
-    assert(rejected)
 
-    // 2. End-to-end recursive validation (including unread fields, @trusted, List, Map, Enum, Option, Bool, String, Value, and recursive types)
+    // 2. End-to-end `let*` (single-pass deep validation) + pure `data.is_valid(d) -> Bool`
     let src = "import data
 
 type Inner:
@@ -1560,7 +1608,6 @@ type Mode:
     Fast(n: Int)
     Slow
 
-@trusted
 type Outer:
     used: Int
     unread: Int
@@ -1574,29 +1621,34 @@ type Node:
     val: Int
     next: Option<Node>
 
+fn is_outer_valid(o: Outer) -> Bool:
+    data.is_valid(o)
+
 script lazy_only(raw: Data):
     let? d: Outer = raw
     assert d.used == 1
 
-script strict_validate(raw: Data):
-    let? d: Outer = raw
-    validate(d)
+script strict_let_star(raw: Data):
+    let* d: Outer = raw
     assert d.used == 1
 
 script check_node(raw: Data):
-    let? n: Node = raw
-    validate(n)
+    let* n: Node = raw
     assert n.val == 5
 
-fn? validate_outer(raw: Data) -> Unit:
-    let? d: Outer = raw
-    validate(d)
+fn? decode_strict_outer(raw: Data) -> Int:
+    let* d: Outer = raw
+    d.used
 
-fn? validate_val(raw: Data) -> Unit:
-    let? v: Value = raw
-    validate(v)
+fn? decode_strict_opt_outer(raw: Option<Data>) -> Int:
+    let* Option::Some(d: Outer) = raw
+    d.used
 
-test \"recursive validate CPS\":
+fn? decode_strict_val(raw: Data) -> Value:
+    let* v: Value = raw
+    v
+
+test \"let* CPS and pure data.is_valid\":
     let valid_outer = data.constr(0, [
         data.int(1),
         data.int(99),
@@ -1651,13 +1703,25 @@ test \"recursive validate CPS\":
         data.constr(1, []),
         data.constr(2, []),
     ])
-    assert holds(validate_outer(valid_outer))
-    assert not holds(validate_outer(bad_unread))
-    assert not holds(validate_outer(bad_list_elem))
-    assert not holds(validate_outer(bad_enum_field))
-    assert not holds(validate_outer(bad_utf8_note))
-    assert not holds(validate_outer(bad_bool))
-    assert not holds(validate_val(data.int(1)))
+    assert holds(decode_strict_outer(valid_outer))
+    assert not holds(decode_strict_outer(bad_unread))
+    assert not holds(decode_strict_outer(bad_list_elem))
+    assert not holds(decode_strict_outer(bad_enum_field))
+    assert not holds(decode_strict_outer(bad_utf8_note))
+    assert not holds(decode_strict_outer(bad_bool))
+    assert not holds(decode_strict_val(data.int(1)))
+
+    -- Nested `let* Option::Some(d: Outer)`
+    assert holds(decode_strict_opt_outer(Option::Some(valid_outer)))
+    assert not holds(decode_strict_opt_outer(Option::Some(bad_unread)))
+
+    -- Pure total `data.is_valid(d) -> Bool` (composable in `fn`, `assert`, `not`, `if`)
+    let! ok_o: Outer = valid_outer
+    let! bad_o: Outer = bad_unread
+    let! bad_u8: Outer = bad_utf8_note
+    assert is_outer_valid(ok_o)
+    assert not is_outer_valid(bad_o)
+    assert not data.is_valid(bad_u8)
 "
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
     assert(results.len() == 1u64)
@@ -1682,12 +1746,12 @@ test \"recursive validate CPS\":
     bad_fs.push(a_bad.mk_data_constr(0u64, Vec.new<u32>()))
     let bad_val = uplc.Val.from_data(a_bad.mk_data_constr(0u64, bad_fs))
 
-    // Without validate(d): passes because `unread` is never decoded
+    // Shallow `let?`: passes because `unread` is never decoded
     let args_lazy = Vec.with_capacity<uplc.Val>(1)
     args_lazy.push(bad_val)
     assert(eval_flat_script(arts[0].flat_bytes, mut a_bad, args_lazy).passed)
 
-    // With validate(d): rejects corrupted unread field even on @trusted Outer!
+    // Deep `let*`: rejects corrupted unread field in a single pass!
     let a_bad2 = uplc.VmArena.new()
     let kv_ok2 = Vec.with_capacity<u32>(2)
     kv_ok2.push(a_bad2.mk_data_bytes(std.bytes.of_str("k")))
@@ -1704,7 +1768,7 @@ test \"recursive validate CPS\":
     args_strict.push(uplc.Val.from_data(a_bad2.mk_data_constr(0u64, bad_fs2)))
     assert(!eval_flat_script(arts[1].flat_bytes, mut a_bad2, args_strict).passed)
 
-    // Corrupted Map value (Bytes where Int expected) rejected by strict_validate
+    // Corrupted Map value (Bytes where Int expected) rejected by `let*`
     let a_map = uplc.VmArena.new()
     let kv_bad = Vec.with_capacity<u32>(2)
     kv_bad.push(a_map.mk_data_bytes(std.bytes.of_str("k")))
@@ -1721,7 +1785,7 @@ test \"recursive validate CPS\":
     args_map.push(uplc.Val.from_data(a_map.mk_data_constr(0u64, m_fs)))
     assert(!eval_flat_script(arts[1].flat_bytes, mut a_map, args_map).passed)
 
-    // Valid nested Outer passes strict_validate
+    // Valid nested Outer passes `let*`
     let a_good = uplc.VmArena.new()
     let in_fs = Vec.with_capacity<u32>(2)
     in_fs.push(a_good.mk_data_i64(3i64))
@@ -1761,7 +1825,7 @@ test \"recursive validate CPS\":
     args_n.push(uplc.Val.from_data(a_node.mk_data_constr(0u64, n_fs)))
     assert(eval_flat_script(arts[2].flat_bytes, mut a_node, args_n).passed)
 
-    // Corrupted depth-2 Node (Bytes where Int expected) is rejected by recursive validate(n)
+    // Corrupted depth-2 Node (Bytes where Int expected) is rejected by recursive `let*`
     let a_node_bad = uplc.VmArena.new()
     let inner_bad_fs = Vec.with_capacity<u32>(2)
     inner_bad_fs.push(a_node_bad.mk_data_bytes(std.bytes.of_str("bad")))
@@ -1864,41 +1928,36 @@ test \"ensure_data, equality, and RecordUpdate across @list, @map, @transparent,
     assert(results[0].passed)
 }
 
-test "@map let? validation, @trusted @map elision, and recursive validate(d)" {
-    let untrusted_src = "@map
-type Meta:
-    name: Bytes
-    total: Int
+test "@map let?, let!, let*, and data.is_valid validation" {
+    let src = "import data
 
-script check_meta(raw: Data):
-    let? m: Meta = raw
-    assert m.total == 5
-
-script validate_meta(raw: Data):
-    let? m: Meta = raw
-    validate(m)
-    assert m.total == 5
-"
-    let trusted_src = "@trusted
 @map
 type Meta:
     name: Bytes
     total: Int
 
-script check_meta(raw: Data):
+script checked_meta(raw: Data):
     let? m: Meta = raw
     assert m.total == 5
 
-script validate_meta(raw: Data):
-    let? m: Meta = raw
-    validate(m)
+script trusted_meta(raw: Data):
+    let! m: Meta = raw
+    assert m.total == 5
+
+script strict_meta(raw: Data):
+    let* m: Meta = raw
+    assert m.total == 5
+
+script is_valid_meta(raw: Data):
+    let! m: Meta = raw
+    assert data.is_valid(m)
     assert m.total == 5
 "
-    let u_arts = compile_source_scripts(untrusted_src, CodegenOpts.release_balanced())?
-    let t_arts = compile_source_scripts(trusted_src, CodegenOpts.release_balanced())?
-    assert(t_arts[0].flat_bytes.len() < u_arts[0].flat_bytes.len())
+    let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
+    // arts[0] = checked_meta, arts[1] = trusted_meta, arts[2] = strict_meta, arts[3] = is_valid_meta
+    assert(arts[1].flat_bytes.len() < arts[0].flat_bytes.len())
 
-    // 1. Canonical order passes both
+    // 1. Canonical order passes checked, trusted, strict, and is_valid
     let a1 = uplc.VmArena.new()
     let kv1 = Vec.with_capacity<u32>(4)
     kv1.push(a1.mk_data_bytes(std.bytes.of_str("name")))
@@ -1907,9 +1966,9 @@ script validate_meta(raw: Data):
     kv1.push(a1.mk_data_i64(5i64))
     let args1 = Vec.with_capacity<uplc.Val>(1)
     args1.push(uplc.Val.from_data(a1.mk_data_map(kv1)))
-    assert(eval_flat_script(u_arts[0].flat_bytes, mut a1, args1).passed)
+    assert(eval_flat_script(arts[0].flat_bytes, mut a1, args1).passed)
 
-    // 2. Reversed key order passes untrusted let? and validate(m)
+    // 2. Reversed key order passes let* and data.is_valid
     let a2 = uplc.VmArena.new()
     let kv2 = Vec.with_capacity<u32>(4)
     kv2.push(a2.mk_data_bytes(std.bytes.of_str("total")))
@@ -1918,9 +1977,9 @@ script validate_meta(raw: Data):
     kv2.push(a2.mk_data_bytes(std.bytes.of_str("ada")))
     let args2 = Vec.with_capacity<uplc.Val>(1)
     args2.push(uplc.Val.from_data(a2.mk_data_map(kv2)))
-    assert(eval_flat_script(u_arts[1].flat_bytes, mut a2, args2).passed)
+    assert(eval_flat_script(arts[2].flat_bytes, mut a2, args2).passed)
 
-    // 3. Extra unknown key rejected by untrusted @map, skipped by @trusted @map
+    // 3. Extra unknown key rejected by let?, skipped by let!
     let a3u = uplc.VmArena.new()
     let kv3u = Vec.with_capacity<u32>(6)
     kv3u.push(a3u.mk_data_bytes(std.bytes.of_str("name")))
@@ -1931,7 +1990,7 @@ script validate_meta(raw: Data):
     kv3u.push(a3u.mk_data_i64(1i64))
     let args3u = Vec.with_capacity<uplc.Val>(1)
     args3u.push(uplc.Val.from_data(a3u.mk_data_map(kv3u)))
-    assert(!eval_flat_script(u_arts[0].flat_bytes, mut a3u, args3u).passed)
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a3u, args3u).passed)
 
     let a3t = uplc.VmArena.new()
     let kv3t = Vec.with_capacity<u32>(6)
@@ -1943,9 +2002,9 @@ script validate_meta(raw: Data):
     kv3t.push(a3t.mk_data_i64(1i64))
     let args3t = Vec.with_capacity<uplc.Val>(1)
     args3t.push(uplc.Val.from_data(a3t.mk_data_map(kv3t)))
-    assert(eval_flat_script(t_arts[0].flat_bytes, mut a3t, args3t).passed)
+    assert(eval_flat_script(arts[1].flat_bytes, mut a3t, args3t).passed)
 
-    // 4. Duplicate key with same length 2 (`total`, `total`, missing `name`) rejected by untrusted @map
+    // 4. Duplicate key with same length 2 (`total`, `total`, missing `name`) rejected by let?
     let a4 = uplc.VmArena.new()
     let kv4 = Vec.with_capacity<u32>(4)
     kv4.push(a4.mk_data_bytes(std.bytes.of_str("total")))
@@ -1954,9 +2013,9 @@ script validate_meta(raw: Data):
     kv4.push(a4.mk_data_i64(9i64))
     let args4 = Vec.with_capacity<uplc.Val>(1)
     args4.push(uplc.Val.from_data(a4.mk_data_map(kv4)))
-    assert(!eval_flat_script(u_arts[0].flat_bytes, mut a4, args4).passed)
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a4, args4).passed)
 
-    // 5. Corrupted unread field (`name` is Int instead of Bytes): passes lazy let?, rejected by validate(m) even on @trusted @map!
+    // 5. Corrupted unread field (`name` is Int instead of Bytes): passes lazy let?, rejected by let* and data.is_valid!
     let a5_lazy = uplc.VmArena.new()
     let kv5l = Vec.with_capacity<u32>(4)
     kv5l.push(a5_lazy.mk_data_bytes(std.bytes.of_str("name")))
@@ -1965,7 +2024,7 @@ script validate_meta(raw: Data):
     kv5l.push(a5_lazy.mk_data_i64(5i64))
     let args5l = Vec.with_capacity<uplc.Val>(1)
     args5l.push(uplc.Val.from_data(a5_lazy.mk_data_map(kv5l)))
-    assert(eval_flat_script(u_arts[0].flat_bytes, mut a5_lazy, args5l).passed)
+    assert(eval_flat_script(arts[0].flat_bytes, mut a5_lazy, args5l).passed)
 
     let a5_strict = uplc.VmArena.new()
     let kv5s = Vec.with_capacity<u32>(4)
@@ -1975,9 +2034,19 @@ script validate_meta(raw: Data):
     kv5s.push(a5_strict.mk_data_i64(5i64))
     let args5s = Vec.with_capacity<uplc.Val>(1)
     args5s.push(uplc.Val.from_data(a5_strict.mk_data_map(kv5s)))
-    assert(!eval_flat_script(t_arts[1].flat_bytes, mut a5_strict, args5s).passed)
+    assert(!eval_flat_script(arts[2].flat_bytes, mut a5_strict, args5s).passed)
 
-    // 6. CPS holds/opt on @map let? and validate(m)
+    let a5_pred = uplc.VmArena.new()
+    let kv5p = Vec.with_capacity<u32>(4)
+    kv5p.push(a5_pred.mk_data_bytes(std.bytes.of_str("name")))
+    kv5p.push(a5_pred.mk_data_i64(999i64))
+    kv5p.push(a5_pred.mk_data_bytes(std.bytes.of_str("total")))
+    kv5p.push(a5_pred.mk_data_i64(5i64))
+    let args5p = Vec.with_capacity<uplc.Val>(1)
+    args5p.push(uplc.Val.from_data(a5_pred.mk_data_map(kv5p)))
+    assert(!eval_flat_script(arts[3].flat_bytes, mut a5_pred, args5p).passed)
+
+    // 6. CPS holds/opt on @map let?, let!, let*, and pure data.is_valid
     let cps_src = "import (
     data,
     map,
@@ -1992,9 +2061,13 @@ fn? decode_meta(raw: Data) -> Int:
     let? m: Meta = raw
     m.a
 
-fn? check_meta_full(raw: Data) -> Unit:
-    let? m: Meta = raw
-    validate(m)
+fn? decode_meta_strict(raw: Data) -> Int:
+    let* m: Meta = raw
+    m.a
+
+fn? decode_meta_trusted_check(raw: Data) -> Bool:
+    let! m: Meta = raw
+    data.is_valid(m)
 
 test \"@map cps holds and opt\":
     let good = data.to_data(map.empty() |> map.insert(#62, data.bytes(#aa)) |> map.insert(#61, data.int(3)))
@@ -2008,8 +2081,11 @@ test \"@map cps holds and opt\":
     assert not holds(decode_meta(data.int(1)))
     assert not holds(decode_meta(data.list([data.int(3), data.bytes(#aa)])))
     assert holds(decode_meta(bad_unread))
-    assert holds(check_meta_full(good))
-    assert not holds(check_meta_full(bad_unread))
+    assert holds(decode_meta_strict(good))
+    assert not holds(decode_meta_strict(bad_unread))
+    assert decode_meta_trusted_check(good)
+    assert not decode_meta_trusted_check(bad_unread)
+    assert not decode_meta_trusted_check(extra)
     match opt(decode_meta(missing)):
         Option::Some(_) ->
             assert false
@@ -2060,9 +2136,9 @@ type Wrap:
     n: Int
 
 fuzz \"all layouts generate valid CBOR Data and roundtrip\"(m: Meta, l: PairL, w: Wrap):
-    validate(m)
-    validate(l)
-    validate(w)
+    assert data.is_valid(m)
+    assert data.is_valid(l)
+    assert data.is_valid(w)
     assert m { score: m.score + 1 }.score == m.score + 1
     assert data.to_data(l) == data.list([data.int(l.x), data.int(l.y)])
     assert data.to_data(w) == data.int(w.n)

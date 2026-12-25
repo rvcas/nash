@@ -136,8 +136,7 @@ priv fn Parser.parse_file(mut p: Parser) fails { CompileError } {
 }
 
 priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
-    // Parse leading attributes (`@trusted`, `@list`, `@map`, `@transparent`, `@budget(...)`)
-    let is_trusted = false
+    // Parse leading attributes (`@list`, `@map`, `@transparent`, `@budget(...)`)
     let layout = DataLayout.DefaultConstr
     let has_budget = false
     let budget = BudgetConstraint.none()
@@ -146,9 +145,7 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
         let at_tok = p.advance()
         let name_tok = p.expect(TK_LOWER_IDENT)?
         let attr_name = p.text(name_tok)
-        if attr_name == "trusted" {
-            is_trusted = true
-        } else if attr_name == "list" {
+        if attr_name == "list" {
             layout = .ListLayout
         } else if attr_name == "map" {
             layout = .MapLayout
@@ -193,7 +190,7 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
                 Diag.new(at_tok.span(p.file_id), "unknown top-level attribute '@${attr_name}'")
                     .with_code("nash::parse::unknown_attribute")
                     .with_label("unrecognized attribute")
-                    .with_help("supported top-level attributes are `@trusted`, `@list`, `@map`, `@transparent`, and `@budget(...)`"),
+                    .with_help("supported top-level attributes are `@list`, `@map`, `@transparent`, and `@budget(...)`"),
             )
         }
         p.skip_newlines()
@@ -219,7 +216,7 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
         return
     }
     if k == TK_KW_TYPE {
-        p.parse_type_decl(is_pub, is_trusted, layout)?
+        p.parse_type_decl(is_pub, layout)?
         return
     }
     if k == TK_KW_CONST {
@@ -491,7 +488,7 @@ priv fn Parser.parse_type_expr(mut p: Parser) -> u32 fails { CompileError } {
     p.add_type_expr(.Named { path, args, span: sp })
 }
 
-priv fn Parser.parse_type_decl(mut p: Parser, is_pub: bool, is_trusted: bool, layout: DataLayout) fails { CompileError } {
+priv fn Parser.parse_type_decl(mut p: Parser, is_pub: bool, layout: DataLayout) fails { CompileError } {
     let sp = p.span()
     let _ = p.expect(TK_KW_TYPE)?
     let name_tok = p.expect(TK_UPPER_IDENT)?
@@ -505,7 +502,6 @@ priv fn Parser.parse_type_decl(mut p: Parser, is_pub: bool, is_trusted: bool, la
             let base = p.parse_type_expr()?
             p.module.types.push(TypeDecl {
                 is_pub,
-                is_trusted,
                 layout,
                 name,
                 type_params,
@@ -517,7 +513,6 @@ priv fn Parser.parse_type_decl(mut p: Parser, is_pub: bool, is_trusted: bool, la
         let aliased = p.parse_type_expr()?
         p.module.types.push(TypeDecl {
             is_pub,
-            is_trusted,
             layout,
             name,
             type_params,
@@ -569,7 +564,6 @@ priv fn Parser.parse_type_decl(mut p: Parser, is_pub: bool, is_trusted: bool, la
         let _ = p.expect(TK_DEDENT)?
         p.module.types.push(TypeDecl {
             is_pub,
-            is_trusted,
             layout,
             name,
             type_params,
@@ -588,7 +582,6 @@ priv fn Parser.parse_type_decl(mut p: Parser, is_pub: bool, is_trusted: bool, la
         let _ = p.expect(TK_DEDENT)?
         p.module.types.push(TypeDecl {
             is_pub,
-            is_trusted,
             layout,
             name,
             type_params,
@@ -749,18 +742,25 @@ priv fn Parser.parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
     let k = p.peek_kind()
     if k == TK_KW_LET {
         let _ = p.advance()
-        let is_fail = false
-        if p.peek_kind() == TK_QUESTION {
+        let fail_mode: Option<DecodeMode> = if p.peek_kind() == TK_QUESTION {
             let _ = p.advance()
-            is_fail = true
+            .Some(.Checked)
+        } else if p.peek_kind() == TK_BANG {
+            let _ = p.advance()
+            .Some(.Trusted)
+        } else if p.peek_kind() == TK_STAR {
+            let _ = p.advance()
+            .Some(.Strict)
+        } else {
+            .None
         }
         let pat = p.parse_pat()?
         let _ = p.expect(TK_EQ)?
         let val = p.parse_expr()?
-        if is_fail {
-            return p.add_stmt(.LetFail { pat, value: val, span: sp })
+        match fail_mode {
+            .Some(mode) => return p.add_stmt(.LetFail { pat, value: val, mode, span: sp })
+            .None => return p.add_stmt(.Let { pat, value: val, span: sp })
         }
-        return p.add_stmt(.Let { pat, value: val, span: sp })
     }
     if k == TK_KW_ASSERT {
         let _ = p.advance()

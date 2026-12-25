@@ -73,6 +73,16 @@ priv struct Codegen {
     pub script_bytes_cache: Map<str, Vec<u8>>,
     /// When true, `assume` emits `Constr(1, [])` (Discard) on false and normal completion emits `Constr(0, [])` (Pass).
     pub fuzz_mode: bool,
+    /// Active stack of `(mod_idx << 32) | fn_idx` keys currently undergoing repr-specialized emission.
+    pub fn_spec_stack: Vec<u64>,
+}
+
+priv fn Codegen.fn_spec_active(g: Codegen, target_mod: u64, fn_idx: u32) -> bool {
+    let key = (target_mod << 32u64) | fn_idx.to_u64()
+    for i in 0..g.fn_spec_stack.len() {
+        if g.fn_spec_stack[i] == key { return true }
+    }
+    false
 }
 
 priv fn Codegen.push_var(mut g: Codegen, name: str, ty: u32, repr: ValRepr) {
@@ -743,12 +753,12 @@ priv fn Codegen.emit_check_map_record_bool(
 }
 
 /// Emit a shallow `Data` shape-check returning `Option<BoolTerm>` (`.None` means no check needed,
-/// e.g. `@trusted` types or `Data`).
-/// - Untrusted `Record` (`DefaultConstr`): validates `Constr`, tag `0`, exact arity `nf`.
-/// - Untrusted `Record` (`ListLayout`): validates `List`, exact length `nf`.
-/// - Untrusted `Record` (`MapLayout`): validates `Map`, exact length `nf`, and every declared field key.
-/// - Untrusted `Record` (`Transparent`): delegates shape check to field 0's type (cycle-guarded).
-/// - Untrusted `Enum`: validates `Constr`, tag in `0..num_variants`, exact variant arity.
+/// e.g. `Data`). Used by `let?` (`DecodeMode.Checked`); skipped by `let!` (`DecodeMode.Trusted`).
+/// - `Record` (`DefaultConstr`): validates `Constr`, tag `0`, exact arity `nf`.
+/// - `Record` (`ListLayout`): validates `List`, exact length `nf`.
+/// - `Record` (`MapLayout`): validates `Map`, exact length `nf`, and every declared field key.
+/// - `Record` (`Transparent`): delegates shape check to field 0's type (cycle-guarded).
+/// - `Enum`: validates `Constr`, tag in `0..num_variants`, exact variant arity.
 /// - `Option<E>` / `Pair<A, B>` / `Bool` / `Unit` / `List<E>` / `Map<K, V>`: validates outer shape.
 /// In CPS mode (`is_cps == true`), uses `chooseData` + `unConstrData` so malformed `Data` never throws `(error)`.
 priv fn Codegen.emit_check_data_shape_bool(
@@ -808,9 +818,6 @@ priv fn Codegen.emit_check_data_shape_bool(
         .List(_) => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(true), g.emit_bool(false), g.emit_bool(false)))
         .Map(_, _) => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(true), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false)))
         .Named(did, _) => {
-            if g.prog.types.defs[did.to_u64()].is_trusted {
-                return .None
-            }
             if visited_contains(visited, did) {
                 return .None
             }
@@ -1191,8 +1198,8 @@ priv fn Codegen.emit_validate_named_def_bool(
     }
 }
 
-/// Real recursive CBOR `Data` validator returning UPLC `Bool` for `validate(d)`.
-/// Validates tags, layouts, exact arity, and ALL fields (including unread fields and `@trusted` types).
+/// Real recursive CBOR `Data` validator returning UPLC `Bool` for `let*` and `data.is_valid(d)`.
+/// Validates tags, layouts, exact arity, and ALL fields (including unread fields).
 /// For recursive/cyclic types, emits a UPLC self-application fixpoint so nested values are validated
 /// to arbitrary depth; non-recursive types stay flat and inline with zero fixpoint overhead.
 priv fn Codegen.emit_validate_data_bool(
@@ -1706,10 +1713,11 @@ priv fn Codegen.emit_bind_pat(
     cont_stmts: [u32],
     cont_from: u64,
     on_fail_msg: str,
+    mode: DecodeMode,
 ) -> (u32, ValRepr) fails { CompileError } {
     let m = g.mod_idx
     if !g.pat_is_simple_flat(pat_id) {
-        return g.emit_general_bind_pat(pat_id, scrut, scrut_ty, scrut_repr, cont_stmts, cont_from, on_fail_msg)?
+        return g.emit_general_bind_pat(pat_id, scrut, scrut_ty, scrut_repr, cont_stmts, cont_from, on_fail_msg, mode)?
     }
     match g.prog.modules[m].parsed.pats[pat_id.to_u64()] {
         .Wildcard { span: _ } => {
@@ -1723,15 +1731,26 @@ priv fn Codegen.emit_bind_pat(
         .Bind { name, ty: ann_te, span: _ } => {
             let bname = name.clone()
             let target_ty = g.prog.modules[m].pat_tys[pat_id.to_u64()]
-            // Typed Data decode (`let? datum: Pool = raw_data`):
-            // - `@trusted` types: 0 extra instructions, keep zero-copy `RawData`.
-            // - Untrusted records/enums: validate tag/layout + exact arity, keep `RawData`.
-            // - Primitives (`Int`, `Bytes`, `String`, `Value`, `Bool`, `Unit`): decode to `Native`.
-            if ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty) {
+            // Typed Data decode or strict validation:
+            // - `let!` (`.Trusted`): 0 upfront tag/arity checks, keep zero-copy `RawData`.
+            // - `let?` (`.Checked`): validate outer tag/layout + exact arity, keep `RawData`.
+            // - `let*` (`.Strict`): single-pass deep recursive validation of every field.
+            if (ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty))
+                || (mode == .Strict && scrut_repr == .RawData)
+            {
                 let scopy = Vec.with_capacity<u32>(cont_stmts.len())
                 for i in 0..cont_stmts.len() { scopy.push(cont_stmts[i]) }
                 let tail = BindTail.Cont(PatCont.StmtChain { stmts: scopy, from: cont_from })
-                return g.emit_bind_typed_data(bname, target_ty, scrut, tail, "", on_fail_msg)?
+                return g.emit_bind_typed_data(bname, target_ty, scrut, tail, "", on_fail_msg, mode)?
+            }
+            if mode == .Strict && (scrut_repr == .DataElemList || scrut_repr == .DataPairList) {
+                g.push_var(bname, target_ty, scrut_repr)
+                let ok_b = g.emit_validate_value_bool(g.ast.add_var(1u32), target_ty, scrut_repr, false)
+                let fail_t = g.emit_fail(on_fail_msg)
+                let (body, brepr) = g.emit_stmt_chain(cont_stmts, cont_from)?
+                let checked = g.emit_case_bool(ok_b, fail_t, body)
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
             }
             g.push_var(bname, target_ty, scrut_repr)
             let (body, brepr) = g.emit_stmt_chain(cont_stmts, cont_from)?
@@ -1757,6 +1776,9 @@ priv fn Codegen.emit_bind_pat(
             (g.emit_case_pair(p_term, lam2), brepr)
         }
         .Ctor { path, args, span: _ } => {
+            if mode == .Strict {
+                return g.emit_general_bind_pat(pat_id, scrut, scrut_ty, scrut_repr, cont_stmts, cont_from, on_fail_msg, mode)?
+            }
             let pcopy = Vec.with_capacity<str>(path.len())
             for i in 0..path.len() { pcopy.push(path[i].clone()) }
             let acopy = Vec.with_capacity<u32>(args.len())
@@ -1806,7 +1828,7 @@ priv fn Codegen.emit_bind_pat(
             (g.ast.add_case(scrut, brs), out_repr)
         }
         _ => {
-            g.emit_general_bind_pat(pat_id, scrut, scrut_ty, scrut_repr, cont_stmts, cont_from, on_fail_msg)?
+            g.emit_general_bind_pat(pat_id, scrut, scrut_ty, scrut_repr, cont_stmts, cont_from, on_fail_msg, mode)?
         }
     }
 }
@@ -1818,7 +1840,8 @@ priv fn Codegen.pat_is_simple_flat(g: Codegen, pat_id: u32) -> bool {
         .Ctor { path: _, args, span: _ } => {
             for i in 0..args.len() {
                 match g.prog.modules[m].parsed.pats[args[i].to_u64()] {
-                    .Wildcard { span: _ } | .Bind { name: _, ty: _, span: _ } => {}
+                    .Wildcard { span: _ } => {}
+                    .Bind { name: _, ty, span: _ } if ty == NO_NODE => {}
                     _ => return false
                 }
             }
@@ -1833,6 +1856,7 @@ priv struct PatWork {
     pub var_name: str,
     pub ty: u32,
     pub repr: ValRepr,
+    pub mode: DecodeMode,
 }
 
 priv fn clone_pat_work(items: [PatWork]) -> Vec<PatWork> {
@@ -1843,6 +1867,7 @@ priv fn clone_pat_work(items: [PatWork]) -> Vec<PatWork> {
             var_name: items[i].var_name.clone(),
             ty: items[i].ty,
             repr: items[i].repr,
+            mode: items[i].mode,
         })
     }
     out
@@ -1967,13 +1992,14 @@ priv fn Codegen.emit_bind_typed_data(
     tail: BindTail,
     fail_var: str,
     err_msg: str,
+    mode: DecodeMode,
 ) -> (u32, ValRepr) fails { CompileError } {
     let is_cps = fail_var != ""
     let tu = g.prog.types.underlying(target_ty)
     let lvl = std.text.show(g.env.len())
     match g.prog.types.tys[tu.to_u64()] {
         .Int => {
-            if !is_cps {
+            if !is_cps || mode == .Trusted {
                 let bound = g.emit_app1(uplc.BI_UN_I_DATA, scrut)
                 g.push_var(bname, target_ty, .Native)
                 let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
@@ -1992,7 +2018,7 @@ priv fn Codegen.emit_bind_typed_data(
             (g.ast.add_apply(g.ast.add_lam(chosen), scrut), brepr)
         }
         .Bytes => {
-            if !is_cps {
+            if !is_cps || mode == .Trusted {
                 let bound = g.emit_app1(uplc.BI_UN_B_DATA, scrut)
                 g.push_var(bname, target_ty, .Native)
                 let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
@@ -2011,7 +2037,7 @@ priv fn Codegen.emit_bind_typed_data(
             (g.ast.add_apply(g.ast.add_lam(chosen), scrut), brepr)
         }
         .String => {
-            if !is_cps {
+            if !is_cps || mode == .Trusted {
                 let bound = g.emit_app1(uplc.BI_DECODE_UTF8, g.emit_app1(uplc.BI_UN_B_DATA, scrut))
                 g.push_var(bname, target_ty, .Native)
                 let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
@@ -2037,7 +2063,7 @@ priv fn Codegen.emit_bind_typed_data(
             (g.ast.add_apply(g.ast.add_lam(chosen), scrut), brepr)
         }
         .Value => {
-            if !is_cps {
+            if !is_cps || mode == .Trusted {
                 let bound = g.emit_app1(uplc.BI_UN_VALUE_DATA, scrut)
                 g.push_var(bname, target_ty, .Native)
                 let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
@@ -2057,6 +2083,16 @@ priv fn Codegen.emit_bind_typed_data(
             (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
         }
         .Bool => {
+            if mode == .Trusted {
+                let brs = Vec.with_capacity<u32>(2)
+                brs.push(g.ast.add_lam(g.emit_bool(false)))
+                brs.push(g.ast.add_lam(g.emit_bool(true)))
+                let decoded = g.ast.add_case(scrut, brs)
+                g.push_var(bname, target_ty, .Native)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), decoded), brepr)
+            }
             let dv_name = "__dv_${lvl}"
             g.push_var(dv_name, TY_NASH_DATA, .RawData)
             let visited = Vec.new<u32>()
@@ -2078,6 +2114,12 @@ priv fn Codegen.emit_bind_typed_data(
             (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
         }
         .Unit => {
+            if mode == .Trusted {
+                g.push_var(bname, target_ty, .Native)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), g.emit_unit()), brepr)
+            }
             let dv_name = "__dv_${lvl}"
             g.push_var(dv_name, TY_NASH_DATA, .RawData)
             let visited = Vec.new<u32>()
@@ -2095,12 +2137,23 @@ priv fn Codegen.emit_bind_typed_data(
             (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
         }
         .Named(did, _) => {
-            if g.prog.types.defs[did.to_u64()].is_trusted {
-                // @trusted: elide upfront tag and arity checks (0 extra instructions).
+            if mode == .Trusted {
+                // `let!`: trusted provenance — elide upfront tag and arity checks (0 extra instructions).
                 g.push_var(bname, target_ty, .RawData)
                 let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
                 g.pop_vars(1u64)
                 return (g.ast.add_apply(g.ast.add_lam(body), scrut), brepr)
+            }
+            if mode == .Strict {
+                // `let*`: single-pass deep recursive validation of every field.
+                g.push_var(bname, target_ty, .RawData)
+                let rec_fns = Vec.new<ValidateRec>()
+                let cond = g.emit_validate_data_bool(bname, target_ty, mut rec_fns, is_cps)
+                let fail_t = g.emit_pat_fail(fail_var, err_msg)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                let checked = g.emit_case_bool(cond, fail_t, body)
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
             }
             let layout = g.prog.types.defs[did.to_u64()].layout
             let direct_rec_nf: Option<u64> = match g.prog.types.defs[did.to_u64()].kind {
@@ -2137,6 +2190,22 @@ priv fn Codegen.emit_bind_typed_data(
             (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
         }
         .List(_) | .Map(_, _) | .Option(_) | .Pair(_, _) => {
+            if mode == .Trusted {
+                g.push_var(bname, target_ty, .RawData)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), scrut), brepr)
+            }
+            if mode == .Strict {
+                g.push_var(bname, target_ty, .RawData)
+                let rec_fns = Vec.new<ValidateRec>()
+                let cond = g.emit_validate_data_bool(bname, target_ty, mut rec_fns, is_cps)
+                let fail_t = g.emit_pat_fail(fail_var, err_msg)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                let checked = g.emit_case_bool(cond, fail_t, body)
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
+            }
             g.push_var(bname, target_ty, .RawData)
             let visited = Vec.new<u32>()
             let chk = g.emit_check_data_shape_bool(bname, target_ty, is_cps, mut visited)
@@ -2169,13 +2238,14 @@ priv fn Codegen.emit_general_bind_pat(
     cont_stmts: [u32],
     cont_from: u64,
     err_msg: str,
+    mode: DecodeMode,
 ) -> (u32, ValRepr) fails { CompileError } {
     let scopy = Vec.with_capacity<u32>(cont_stmts.len())
     for i in 0..cont_stmts.len() { scopy.push(cont_stmts[i]) }
     let vname = "__ps_${std.text.show(g.env.len())}"
     g.push_var(vname, scrut_ty, scrut_repr)
     let work = Vec.with_capacity<PatWork>(4)
-    work.push(PatWork { pat: pat_id, var_name: vname, ty: scrut_ty, repr: scrut_repr })
+    work.push(PatWork { pat: pat_id, var_name: vname, ty: scrut_ty, repr: scrut_repr, mode })
     let (body, repr) = g.emit_pat_work(work, 0u64, .StmtChain { stmts: scopy, from: cont_from }, "", err_msg)?
     g.pop_vars(1u64)
     (g.ast.add_apply(g.ast.add_lam(body), scrut), repr)
@@ -2199,6 +2269,7 @@ priv fn Codegen.emit_pat_work(
     let vname = work[widx].var_name.clone()
     let scrut_ty = work[widx].ty
     let scrut_repr = work[widx].repr
+    let mode = work[widx].mode
     let scrut_var = match g.lookup_env(vname) {
         .Some((db, _, _, _)) => g.ast.add_var(db)
         .None => return (g.emit_pat_fail(fail_var, err_msg), .Native)
@@ -2211,10 +2282,22 @@ priv fn Codegen.emit_pat_work(
         .Bind { name, ty: ann_te, span: _ } => {
             let bname = name.clone()
             let target_ty = g.prog.modules[m].pat_tys[pat_id.to_u64()]
-            if ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty) {
+            if (ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty))
+                || (mode == .Strict && scrut_repr == .RawData)
+            {
                 let next_work = clone_pat_work(work)
                 let tail = BindTail.Work { work: next_work, next_widx: widx + 1u64, cont: clone_pat_cont(cont) }
-                return g.emit_bind_typed_data(bname, target_ty, scrut_var, tail, fail_var, err_msg)?
+                return g.emit_bind_typed_data(bname, target_ty, scrut_var, tail, fail_var, err_msg, mode)?
+            }
+            if mode == .Strict && (scrut_repr == .DataElemList || scrut_repr == .DataPairList) {
+                let is_cps = fail_var != ""
+                g.push_var(bname, target_ty, scrut_repr)
+                let ok_b = g.emit_validate_value_bool(g.ast.add_var(1u32), target_ty, scrut_repr, is_cps)
+                let fail_t = g.emit_pat_fail(fail_var, err_msg)
+                let (rest, brepr) = g.emit_pat_work(work, widx + 1u64, cont, fail_var, err_msg)?
+                let checked = g.emit_case_bool(ok_b, fail_t, rest)
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(checked), scrut_var), brepr)
             }
             g.push_var(bname, target_ty, scrut_repr)
             let (rest, brepr) = g.emit_pat_work(work, widx + 1u64, cont, fail_var, err_msg)?
@@ -2251,11 +2334,13 @@ priv fn Codegen.emit_pat_work(
             }
             let na = "__pa_${std.text.show(g.env.len())}"
             let nb = "__pb_${std.text.show(g.env.len() + 1u64)}"
-            g.push_var(na, a_ty, .Native)
-            g.push_var(nb, b_ty, .Native)
+            let ra = if g.is_data_ty(a_ty) { ValRepr.RawData } else { ValRepr.Native }
+            let rb = if g.is_data_ty(b_ty) { ValRepr.RawData } else { ValRepr.Native }
+            g.push_var(na, a_ty, ra)
+            g.push_var(nb, b_ty, rb)
             let next_work = clone_pat_work(work)
-            next_work.push(PatWork { pat: fst, var_name: na, ty: a_ty, repr: .Native })
-            next_work.push(PatWork { pat: snd, var_name: nb, ty: b_ty, repr: .Native })
+            next_work.push(PatWork { pat: fst, var_name: na, ty: a_ty, repr: ra, mode })
+            next_work.push(PatWork { pat: snd, var_name: nb, ty: b_ty, repr: rb, mode })
             let (body, brepr) = g.emit_pat_work(next_work, widx + 1u64, cont, fail_var, err_msg)?
             g.pop_vars(2u64)
             (g.emit_case_pair(p_term, g.ast.add_lam(g.ast.add_lam(body))), brepr)
@@ -2281,6 +2366,7 @@ priv fn Codegen.emit_pat_work(
                 list_repr,
                 elem_ty,
                 elem_repr,
+                mode,
                 work,
                 widx + 1u64,
                 cont,
@@ -2304,7 +2390,7 @@ priv fn Codegen.emit_pat_work(
                         let fvar_name = "__cf_${std.text.show(g.env.len())}"
                         g.push_var(fvar_name, TY_NASH_DATA, .DataElemList)
                         let fv = g.ast.add_var(1u32)
-                        let (b, r) = g.emit_pat_data_ctor_peel(acopy, ftys, 0u64, fv, work, widx + 1u64, cont, fail_var, err_msg)?
+                        let (b, r) = g.emit_pat_data_ctor_peel(acopy, ftys, 0u64, fv, mode, work, widx + 1u64, cont, fail_var, err_msg)?
                         out_repr = r
                         g.pop_vars(1u64)
                         brs.push(g.ast.add_lam(b))
@@ -2326,9 +2412,10 @@ priv fn Codegen.emit_pat_work(
                     let next_work = clone_pat_work(work)
                     for k in 0..nf {
                         let fty = if k < ftys.len() { ftys[k] } else { TY_NASH_DATA }
+                        let frepr = if g.is_data_ty(fty) { ValRepr.RawData } else { ValRepr.Native }
                         let sname = "__sf_${std.text.show(g.env.len())}"
-                        g.push_var(sname, fty, .Native)
-                        next_work.push(PatWork { pat: acopy[k], var_name: sname, ty: fty, repr: .Native })
+                        g.push_var(sname, fty, frepr)
+                        next_work.push(PatWork { pat: acopy[k], var_name: sname, ty: fty, repr: frepr, mode })
                     }
                     let (b, r) = g.emit_pat_work(next_work, widx + 1u64, cont, fail_var, err_msg)?
                     out_repr = r
@@ -2354,6 +2441,7 @@ priv fn Codegen.emit_pat_list_peel(
     list_repr: ValRepr,
     elem_ty: u32,
     elem_repr: ValRepr,
+    mode: DecodeMode,
     work: [PatWork],
     next_widx: u64,
     cont: PatCont,
@@ -2375,7 +2463,7 @@ priv fn Codegen.emit_pat_list_peel(
         let tvar = "__ptl_${std.text.show(g.env.len())}"
         g.push_var(tvar, list_ty, list_repr)
         let next_work = clone_pat_work(work)
-        next_work.push(PatWork { pat: tail, var_name: tvar, ty: list_ty, repr: list_repr })
+        next_work.push(PatWork { pat: tail, var_name: tvar, ty: list_ty, repr: list_repr, mode })
         let (rest, brepr) = g.emit_pat_work(next_work, next_widx, cont, fail_var, err_msg)?
         g.pop_vars(1u64)
         return (g.ast.add_apply(g.ast.add_lam(rest), list_var), brepr)
@@ -2386,7 +2474,7 @@ priv fn Codegen.emit_pat_list_peel(
     g.push_var(tname, list_ty, list_repr)
     let tl_v = g.ast.add_var(1u32)
     let next_work = clone_pat_work(work)
-    next_work.push(PatWork { pat: elems[eidx], var_name: hname, ty: elem_ty, repr: elem_repr })
+    next_work.push(PatWork { pat: elems[eidx], var_name: hname, ty: elem_ty, repr: elem_repr, mode })
     let (cons_body, brepr) = g.emit_pat_list_peel(
         elems,
         eidx + 1u64,
@@ -2396,6 +2484,7 @@ priv fn Codegen.emit_pat_list_peel(
         list_repr,
         elem_ty,
         elem_repr,
+        mode,
         next_work,
         next_widx,
         cont,
@@ -2414,6 +2503,7 @@ priv fn Codegen.emit_pat_data_ctor_peel(
     ftys: [u32],
     aidx: u64,
     list_var: u32,
+    mode: DecodeMode,
     work: [PatWork],
     next_widx: u64,
     cont: PatCont,
@@ -2430,12 +2520,13 @@ priv fn Codegen.emit_pat_data_ctor_peel(
     g.push_var(tname, TY_NASH_DATA, .DataElemList)
     let tl_v = g.ast.add_var(1u32)
     let next_work = clone_pat_work(work)
-    next_work.push(PatWork { pat: args[aidx], var_name: hname, ty: fty, repr: .RawData })
+    next_work.push(PatWork { pat: args[aidx], var_name: hname, ty: fty, repr: .RawData, mode })
     let (cons_body, brepr) = g.emit_pat_data_ctor_peel(
         args,
         ftys,
         aidx + 1u64,
         tl_v,
+        mode,
         next_work,
         next_widx,
         cont,
@@ -2474,7 +2565,7 @@ priv fn Codegen.emit_match_general(
         let fvar = "__mf_${std.text.show(g.env.len())}"
         g.push_var(fvar, TY_NASH_UNIT, .Native)
         let work = Vec.with_capacity<PatWork>(2)
-        work.push(PatWork { pat: pats[ai], var_name: sname.clone(), ty: scrut_ty, repr: scrut_repr })
+        work.push(PatWork { pat: pats[ai], var_name: sname.clone(), ty: scrut_ty, repr: scrut_repr, mode: .Checked })
         let cont = if is_cps {
             PatCont.ExprBodyCps { body: bodies[ai], res_ty, k_ok: k_ok.clone(), k_fail: k_fail.clone() }
         } else {
@@ -2777,7 +2868,10 @@ priv fn Codegen.try_fuse_only_and_sum(
     let m = g.mod_idx
     // Statement 0: `let? a = only x in src where P1`
     let (a_name, a_ty, q1_kind, q1_var, q1_src, q1_pred, q1_span) = match g.prog.modules[m].parsed.stmts[stmts[idx].to_u64()] {
-        .LetFail { pat, value, span } => {
+        .LetFail { pat, value, mode, span } => {
+            if mode == .Strict {
+                return .None
+            }
             let bn = match g.prog.modules[m].parsed.pats[pat.to_u64()] {
                 .Bind { name, ty: _, span: _ } => name.clone()
                 _ => return .None
@@ -2996,13 +3090,18 @@ priv fn Codegen.emit_stmt_chain(mut g: Codegen, stmts: [u32], idx: u64) -> (u32,
             let vty = g.prog.modules[m].expr_meta[value.to_u64()].ty
             let (vt, vr) = g.emit_expr(value)?
             let msg = "line ${std.text.show(span.line)}: pattern match failed"
-            g.emit_bind_pat(pat, vt, vty, vr, stmts, idx + 1u64, msg)?
+            g.emit_bind_pat(pat, vt, vty, vr, stmts, idx + 1u64, msg, .Checked)?
         }
-        .LetFail { pat, value, span } => {
+        .LetFail { pat, value, mode, span } => {
             let vty = g.prog.modules[m].expr_meta[value.to_u64()].ty
             let (vt, vr) = g.emit_expr(value)?
-            let msg = "line ${std.text.show(span.line)}: let? failed"
-            g.emit_bind_pat(pat, vt, vty, vr, stmts, idx + 1u64, msg)?
+            let kw = match mode {
+                .Checked => "let?"
+                .Trusted => "let!"
+                .Strict => "let*"
+            }
+            let msg = "line ${std.text.show(span.line)}: ${kw} failed"
+            g.emit_bind_pat(pat, vt, vty, vr, stmts, idx + 1u64, msg, mode)?
         }
         .Assert { cond, msg, span } => {
             let err_text = if msg != "" {
@@ -3657,6 +3756,10 @@ priv fn Codegen.emit_stdlib_special(
     }
     if sid == SP_DATA_TO_DATA {
         return (g.ensure_data(terms[0], tys[0], reprs[0])?, .RawData)
+    }
+    if sid == SP_DATA_IS_VALID {
+        // Pure total Bool predicate: never throws UPLC (error) even on invalid UTF-8 / Value Data.
+        return (g.emit_validate_value_bool(terms[0], tys[0], reprs[0], true), .Native)
     }
     if sid == SP_INT_ABS {
         let (x, _) = g.ensure_native(terms[0], TY_NASH_INT, reprs[0])
@@ -4915,13 +5018,6 @@ priv fn Codegen.emit_call_expr(
             return (g.ast.add_apply(g.ast.add_apply(lam, kok_lam), kf_thunk), .Native)
         }
         .Prelude(2u8) => return (g.emit_fail("line ${std.text.show(span.line)}: explicit fail()"), .Native)
-        .Prelude(3u8) => {
-            let arg_ty = g.prog.modules[m].expr_meta[args[0].to_u64()].ty
-            let (arg_t, arg_r) = g.emit_expr(args[0])?
-            let ok_b = g.emit_validate_value_bool(arg_t, arg_ty, arg_r, false)
-            let fail_t = g.emit_fail("line ${std.text.show(span.line)}: validate() failed")
-            return (g.emit_case_bool(ok_b, fail_t, g.emit_unit()), .Native)
-        }
         .Prelude(4u8) => {
             // Compile-time `script_bytes(target_script)`: compiles dependency script in DAG order
             // (rejecting cycles statically!) and splices its Flat bytes as a literal Bytes constant.
@@ -4969,6 +5065,49 @@ priv fn Codegen.emit_call_expr(
                 cur = g.ast.add_apply(cur, ed)
             }
             return (cur, .Native)
+        }
+        .ModuleFn(tmod, fidx) => {
+            let tm = tmod.to_u64()
+            let fname = g.prog.modules[tm].parsed.fns[fidx.to_u64()].name.clone()
+            let is_self_call = match g.lookup_env(fname) {
+                .Some((_, _, _, is_self)) => is_self
+                .None => false
+            }
+            let np = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_tys.len()
+            let is_mono = g.prog.modules[tm].fn_sigs[fidx.to_u64()].type_param_vars.is_empty()
+            if !is_self_call && is_mono && args.len() == np && !g.fn_spec_active(tm, fidx) {
+                let na = args.len()
+                let arg_ts = Vec.with_capacity<u32>(na)
+                let arg_tys = Vec.with_capacity<u32>(na)
+                let arg_reprs = Vec.with_capacity<ValRepr>(na)
+                let has_non_default = false
+                for i in 0..na {
+                    let ety = g.prog.modules[m].expr_meta[args[i].to_u64()].ty
+                    let (et, er) = g.emit_expr(args[i])?
+                    let pt = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_tys[i]
+                    if er != g.stdlib_param_repr(pt) {
+                        has_non_default = true
+                    }
+                    arg_ts.push(et)
+                    arg_tys.push(ety)
+                    arg_reprs.push(er)
+                }
+                if has_non_default {
+                    let (fn_t, ret_r) = g.emit_fn_specialized_in(tm, fidx, arg_reprs.view_of(), false)?
+                    let cur = fn_t
+                    for i in 0..na {
+                        cur = g.ast.add_apply(cur, arg_ts[i])
+                    }
+                    return (cur, ret_r)
+                }
+                let (ct, _) = g.emit_expr(callee)?
+                let cur = ct
+                for i in 0..na {
+                    let (en, _) = g.ensure_native(arg_ts[i], arg_tys[i], arg_reprs[i])
+                    cur = g.ast.add_apply(cur, en)
+                }
+                return (cur, .Native)
+            }
         }
         _ => {}
     }
@@ -5954,9 +6093,10 @@ priv fn Codegen.expr_may_fail(g: Codegen, expr_id: u32) -> bool {
             }
             for i in 0..stmts.len() {
                 match g.prog.modules[m].parsed.stmts[stmts[i].to_u64()] {
-                    .Let { pat: _, value, span: _ } | .LetFail { pat: _, value, span: _ } => {
+                    .Let { pat: _, value, span: _ } => {
                         if g.expr_may_fail(value) { return true }
                     }
+                    .LetFail { pat: _, value: _, mode: _, span: _ } => return true
                     .Assert { cond: _, msg: _, span: _ } => return true
                     .Assume { cond, span: _ } => {
                         if g.expr_may_fail(cond) { return true }
@@ -6553,9 +6693,33 @@ priv fn Codegen.emit_call_args_cps(
         }
         .ModuleFn(tmod, fidx) => {
             let tm = tmod.to_u64()
+            let fname = g.prog.modules[tm].parsed.fns[fidx.to_u64()].name.clone()
+            let is_self_call = match g.lookup_env(fname) {
+                .Some((_, _, _, is_self)) => is_self
+                .None => false
+            }
             let is_failable = g.prog.modules[tm].fn_sigs[fidx.to_u64()].is_failable
+            let np = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_names.len()
+            let is_mono = g.prog.modules[tm].fn_sigs[fidx.to_u64()].type_param_vars.is_empty()
+            let has_non_default = false
+            if !is_self_call && is_mono && arg_names.len() == np && !g.fn_spec_active(tm, fidx) {
+                for i in 0..np {
+                    let pt = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_tys[i]
+                    if arg_reprs[i] != g.stdlib_param_repr(pt) {
+                        has_non_default = true
+                    }
+                }
+            }
             if !is_failable {
-                let fn_t = g.emit_fn_value_in(tm, fidx)?
+                if has_non_default {
+                    let (fn_t, _) = g.emit_fn_specialized_in(tm, fidx, arg_reprs.view_of(), true)?
+                    let cur = fn_t
+                    for i in 0..arg_names.len() {
+                        cur = g.ast.add_apply(cur, g.env_var(arg_names[i]))
+                    }
+                    return g.emit_cps_ok(k_ok, cur)
+                }
+                let (fn_t, _) = g.emit_expr(callee)?
                 let cur = fn_t
                 for i in 0..arg_names.len() {
                     let (en, _) = g.ensure_native(g.env_var(arg_names[i]), arg_tys[i], arg_reprs[i])
@@ -6565,12 +6729,15 @@ priv fn Codegen.emit_call_args_cps(
             }
             let arg_terms = Vec.with_capacity<u32>(arg_names.len())
             for i in 0..arg_names.len() {
-                let (en, _) = g.ensure_native(g.env_var(arg_names[i]), arg_tys[i], arg_reprs[i])
-                arg_terms.push(en)
+                if has_non_default {
+                    arg_terms.push(g.env_var(arg_names[i]))
+                } else {
+                    let (en, _) = g.ensure_native(g.env_var(arg_names[i]), arg_tys[i], arg_reprs[i])
+                    arg_terms.push(en)
+                }
             }
             let saved_mod = g.mod_idx
             g.mod_idx = tm
-            let np = g.prog.modules[tm].fn_sigs[fidx.to_u64()].param_names.len()
             let pnames = Vec.with_capacity<str>(np)
             let ptys = Vec.with_capacity<u32>(np)
             for i in 0..np {
@@ -6579,12 +6746,15 @@ priv fn Codegen.emit_call_args_cps(
             }
             let ret_ty = g.prog.modules[tm].fn_sigs[fidx.to_u64()].ret_ty
             let body_id = g.prog.modules[tm].parsed.fns[fidx.to_u64()].body
+            let spec_key = (tm << 32u64) | fidx.to_u64()
+            if has_non_default { g.fn_spec_stack.push(spec_key) }
             for i in 0..np {
-                let pr = g.stdlib_param_repr(ptys[i])
+                let pr = if has_non_default { arg_reprs[i] } else { g.stdlib_param_repr(ptys[i]) }
                 g.push_var(pnames[i], ptys[i], pr)
             }
             let body_cps = g.emit_cps(body_id, k_ok, k_fail, ret_ty)?
             g.pop_vars(np)
+            if has_non_default { let _ = g.fn_spec_stack.pop() catch { NotFound => 0u64 } }
             g.mod_idx = saved_mod
             let lam = body_cps
             for _ in 0..np { lam = g.ast.add_lam(lam) }
@@ -6696,31 +6866,6 @@ priv fn Codegen.emit_call_cps(
 
     match target {
         .Prelude(2u8) => g.emit_cps_fail(k_fail)
-        .Prelude(3u8) => {
-            let arg_meta = g.prog.modules[m].expr_meta[acopy[0].to_u64()]
-            let arg_ty = arg_meta.ty
-            if !g.expr_may_fail(acopy[0]) {
-                let (arg_t, arg_r) = g.emit_expr(acopy[0])?
-                let ok_b = g.emit_validate_value_bool(arg_t, arg_ty, arg_r, true)
-                let fail_t = g.emit_cps_fail(k_fail)
-                let ok_t = g.emit_cps_ok(k_ok, g.emit_unit())
-                return g.emit_case_bool(ok_b, fail_t, ok_t)
-            }
-            let val_repr = g.infer_cps_val_repr(acopy[0], arg_ty)
-            let lvl = std.text.show(g.env.len())
-            g.push_var("__cps_vv_${lvl}", arg_ty, val_repr)
-            let ok_b = g.emit_validate_value_bool(g.ast.add_var(1u32), arg_ty, val_repr, true)
-            let fail_t = g.emit_cps_fail(k_fail)
-            let ok_t = g.emit_cps_ok(k_ok, g.emit_unit())
-            let k_val_body = g.emit_case_bool(ok_b, fail_t, ok_t)
-            g.pop_vars(1u64)
-            let k_val_lam = g.ast.add_lam(k_val_body)
-            let k_val = "__cps_ok_${std.text.show(g.env.len())}"
-            g.push_var(k_val, TY_NASH_UNIT, .Native)
-            let arg_cps = g.emit_cps(acopy[0], k_val, k_fail, arg_ty)?
-            g.pop_vars(1u64)
-            g.ast.add_apply(g.ast.add_lam(arg_cps), k_val_lam)
-        }
         .Prelude(0u8) | .Prelude(1u8) | .Prelude(4u8) => {
             // Nested `holds(...)`, `opt(...)`, or compile-time `script_bytes(...)` are total.
             let (t, r) = g.emit_expr(expr_id)?
@@ -7180,19 +7325,38 @@ priv fn Codegen.emit_stmt_chain_cps(
     let m = g.mod_idx
     let is_last = idx + 1u64 == stmts.len()
     match g.prog.modules[m].parsed.stmts[stmts[idx].to_u64()] {
-        .Let { pat, value, span: _ } | .LetFail { pat, value, span: _ } => {
+        .Let { pat, value, span: _ } => {
+            let vmeta = g.prog.modules[m].expr_meta[value.to_u64()]
+            let vty = vmeta.ty
+            if !g.expr_may_fail(value) {
+                let (vt, vr) = g.emit_expr(value)?
+                return g.emit_bind_pat_cps(pat, vt, vty, vr, stmts, idx + 1u64, k_ok, k_fail, res_ty, .Checked)?
+            }
+            let val_repr = g.infer_cps_val_repr(value, vty)
+            g.push_var("__cps_v", vty, val_repr)
+            let vref = g.ast.add_var(1u32)
+            let rest_cps = g.emit_bind_pat_cps(pat, vref, vty, val_repr, stmts, idx + 1u64, k_ok, k_fail, res_ty, .Checked)?
+            g.pop_vars(1u64)
+            let k_val_lam = g.ast.add_lam(rest_cps)
+            let k_val = "__cps_ok_${std.text.show(g.env.len())}"
+            g.push_var(k_val, TY_NASH_UNIT, .Native)
+            let lhs_cps = g.emit_cps(value, k_val, k_fail, vty)?
+            g.pop_vars(1u64)
+            g.ast.add_apply(g.ast.add_lam(lhs_cps), k_val_lam)
+        }
+        .LetFail { pat, value, mode, span: _ } => {
             let vmeta = g.prog.modules[m].expr_meta[value.to_u64()]
             let vty = vmeta.ty
             if !g.expr_may_fail(value) {
                 // Pure RHS: keep exact `ValRepr` (e.g. `RawData` for zero-copy record/enum patterns)!
                 let (vt, vr) = g.emit_expr(value)?
-                return g.emit_bind_pat_cps(pat, vt, vty, vr, stmts, idx + 1u64, k_ok, k_fail, res_ty)?
+                return g.emit_bind_pat_cps(pat, vt, vty, vr, stmts, idx + 1u64, k_ok, k_fail, res_ty, mode)?
             }
             // Failable RHS: determine exact representation delivered to `k_val`
             let val_repr = g.infer_cps_val_repr(value, vty)
             g.push_var("__cps_v", vty, val_repr)
             let vref = g.ast.add_var(1u32)
-            let rest_cps = g.emit_bind_pat_cps(pat, vref, vty, val_repr, stmts, idx + 1u64, k_ok, k_fail, res_ty)?
+            let rest_cps = g.emit_bind_pat_cps(pat, vref, vty, val_repr, stmts, idx + 1u64, k_ok, k_fail, res_ty, mode)?
             g.pop_vars(1u64)
             let k_val_lam = g.ast.add_lam(rest_cps)
             let k_val = "__cps_ok_${std.text.show(g.env.len())}"
@@ -7463,25 +7627,32 @@ priv fn Codegen.emit_bind_pat_cps(
     k_ok: str,
     k_fail: str,
     res_ty: u32,
+    mode: DecodeMode,
 ) -> u32 fails { CompileError } {
     let m = g.mod_idx
-    if !g.pat_is_simple_flat(pat_id) {
-        let scopy = Vec.with_capacity<u32>(cont_stmts.len())
-        for i in 0..cont_stmts.len() { scopy.push(cont_stmts[i]) }
-        let vname = "__psc_${std.text.show(g.env.len())}"
-        g.push_var(vname, scrut_ty, scrut_repr)
-        let work = Vec.with_capacity<PatWork>(4)
-        work.push(PatWork { pat: pat_id, var_name: vname, ty: scrut_ty, repr: scrut_repr })
-        let cont = PatCont.StmtChainCps {
-            stmts: scopy,
-            from: cont_from,
-            k_ok: k_ok.clone(),
-            k_fail: k_fail.clone(),
-            res_ty,
+    if !g.pat_is_simple_flat(pat_id) || mode == .Strict {
+        let is_simple_bind = match g.prog.modules[m].parsed.pats[pat_id.to_u64()] {
+            .Bind { name: _, ty: _, span: _ } => true
+            _ => false
         }
-        let (body, _) = g.emit_pat_work(work, 0u64, cont, k_fail, "cps pattern failed")?
-        g.pop_vars(1u64)
-        return g.ast.add_apply(g.ast.add_lam(body), scrut)
+        if !g.pat_is_simple_flat(pat_id) || !is_simple_bind {
+            let scopy = Vec.with_capacity<u32>(cont_stmts.len())
+            for i in 0..cont_stmts.len() { scopy.push(cont_stmts[i]) }
+            let vname = "__psc_${std.text.show(g.env.len())}"
+            g.push_var(vname, scrut_ty, scrut_repr)
+            let work = Vec.with_capacity<PatWork>(4)
+            work.push(PatWork { pat: pat_id, var_name: vname, ty: scrut_ty, repr: scrut_repr, mode })
+            let cont = PatCont.StmtChainCps {
+                stmts: scopy,
+                from: cont_from,
+                k_ok: k_ok.clone(),
+                k_fail: k_fail.clone(),
+                res_ty,
+            }
+            let (body, _) = g.emit_pat_work(work, 0u64, cont, k_fail, "cps pattern failed")?
+            g.pop_vars(1u64)
+            return g.ast.add_apply(g.ast.add_lam(body), scrut)
+        }
     }
     match g.prog.modules[m].parsed.pats[pat_id.to_u64()] {
         .Wildcard { span: _ } => {
@@ -7493,7 +7664,9 @@ priv fn Codegen.emit_bind_pat_cps(
         .Bind { name, ty: ann_te, span: _ } => {
             let bname = name.clone()
             let target_ty = g.prog.modules[m].pat_tys[pat_id.to_u64()]
-            if ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty) {
+            if (ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty))
+                || (mode == .Strict && scrut_repr == .RawData)
+            {
                 let scopy = Vec.with_capacity<u32>(cont_stmts.len())
                 for i in 0..cont_stmts.len() { scopy.push(cont_stmts[i]) }
                 let tail = BindTail.Cont(PatCont.StmtChainCps {
@@ -7503,8 +7676,17 @@ priv fn Codegen.emit_bind_pat_cps(
                     k_fail: k_fail.clone(),
                     res_ty,
                 })
-                let (t, _) = g.emit_bind_typed_data(bname, target_ty, scrut, tail, k_fail, "cps pattern failed")?
+                let (t, _) = g.emit_bind_typed_data(bname, target_ty, scrut, tail, k_fail, "cps pattern failed", mode)?
                 return t
+            }
+            if mode == .Strict && (scrut_repr == .DataElemList || scrut_repr == .DataPairList) {
+                g.push_var(bname, target_ty, scrut_repr)
+                let ok_b = g.emit_validate_value_bool(g.ast.add_var(1u32), target_ty, scrut_repr, true)
+                let fail_t = g.emit_cps_fail(k_fail)
+                let body = g.emit_stmt_chain_cps(cont_stmts, cont_from, k_ok, k_fail, res_ty)?
+                let checked = g.emit_case_bool(ok_b, fail_t, body)
+                g.pop_vars(1u64)
+                return g.ast.add_apply(g.ast.add_lam(checked), scrut)
             }
             g.push_var(bname, target_ty, scrut_repr)
             let body = g.emit_stmt_chain_cps(cont_stmts, cont_from, k_ok, k_fail, res_ty)?
@@ -7946,6 +8128,59 @@ priv fn Codegen.emit_const_in(mut g: Codegen, target_mod: u64, const_idx: u32) -
     res
 }
 
+/// Emit a closed repr-specialized UPLC 1.2 lambda for a monomorphic `ModuleFn`, preserving
+/// `RawData` / `DataElemList` / `DataPairList` arguments without eagerly decoding to `Native`.
+priv fn Codegen.emit_fn_specialized_in(
+    mut g: Codegen,
+    target_mod: u64,
+    fn_idx: u32,
+    arg_reprs: [ValRepr],
+    force_native_ret: bool,
+) -> (u32, ValRepr) fails { CompileError } {
+    let saved_mod = g.mod_idx
+    g.mod_idx = target_mod
+    let m = target_mod
+    let body_id = g.prog.modules[m].parsed.fns[fn_idx.to_u64()].body
+    let np = g.prog.modules[m].fn_sigs[fn_idx.to_u64()].param_names.len()
+    let pnames = Vec.with_capacity<str>(np)
+    let ptys = Vec.with_capacity<u32>(np)
+    for i in 0..np {
+        pnames.push(g.prog.modules[m].fn_sigs[fn_idx.to_u64()].param_names[i].clone())
+        ptys.push(g.prog.modules[m].fn_sigs[fn_idx.to_u64()].param_tys[i])
+    }
+    let ret_ty = g.prog.modules[m].fn_sigs[fn_idx.to_u64()].ret_ty
+
+    // Temporarily isolate `g.env` so this closed top-level lambda cannot shadow/capture caller locals.
+    let saved_env = Vec.with_capacity<EnvEntry>(g.env.len())
+    while !g.env.is_empty() {
+        let ent = g.env.pop() catch { NotFound => break }
+        saved_env.push(ent)
+    }
+    let spec_key = (target_mod << 32u64) | fn_idx.to_u64()
+    g.fn_spec_stack.push(spec_key)
+    for i in 0..np {
+        g.push_var(pnames[i], ptys[i], arg_reprs[i])
+    }
+    let (bt, br) = g.emit_expr(body_id)?
+    let (out_t, out_r) = if force_native_ret {
+        let (bn, _) = g.ensure_native(bt, ret_ty, br)
+        (bn, ValRepr.Native)
+    } else {
+        (bt, br)
+    }
+    g.pop_vars(np)
+    let _ = g.fn_spec_stack.pop() catch { NotFound => 0u64 }
+    while !saved_env.is_empty() {
+        let ent = saved_env.pop() catch { NotFound => break }
+        g.env.push(ent)
+    }
+    g.mod_idx = saved_mod
+
+    let lam = out_t
+    for _ in 0..np { lam = g.ast.add_lam(lam) }
+    (lam, out_r)
+}
+
 /// Emit a closed UPLC 1.2 function value in `target_mod` (using bare self-application for recursion!).
 priv fn Codegen.emit_fn_value_in(mut g: Codegen, target_mod: u64, fn_idx: u32) -> u32 fails { CompileError } {
     let saved_mod = g.mod_idx
@@ -8183,6 +8418,7 @@ priv fn Codegen.new_state(move prog: CheckedProgram, mod_idx: u64, opts: Codegen
         script_stack: Vec.with_capacity<str>(8),
         script_bytes_cache: Map.new<str, Vec<u8>>(),
         fuzz_mode: false,
+        fn_spec_stack: Vec.with_capacity<u64>(8),
     }
 }
 

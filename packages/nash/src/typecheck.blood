@@ -962,7 +962,6 @@ priv fn Checker.register_type_headers(mut c: Checker) {
         for ti in 0..nt {
             let tname = c.modules[m].parsed.types[ti].name.clone()
             let is_pub = c.modules[m].parsed.types[ti].is_pub
-            let is_trusted = c.modules[m].parsed.types[ti].is_trusted
             let layout = c.modules[m].parsed.types[ti].layout
             let tps = Vec.with_capacity<str>(c.modules[m].parsed.types[ti].type_params.len())
             for k in 0..c.modules[m].parsed.types[ti].type_params.len() {
@@ -974,7 +973,6 @@ priv fn Checker.register_type_headers(mut c: Checker) {
                 module_path: mpath.clone(),
                 name: tname,
                 is_pub,
-                is_trusted,
                 layout,
                 type_params: tps,
                 kind: .Record(Vec.new<ResolvedField>()),
@@ -1308,10 +1306,10 @@ priv fn Checker.check_pat(mut c: Checker, pat_id: u32, expected_ty: u32, is_refu
                         if !is_refutable_ok {
                             let target_ty = c.types.format_ty(ann_ty)
                             fail .Error(
-                                Diag.new(span, "decoding `Data` into `${target_ty}` can fail; use `let?`")
+                                Diag.new(span, "decoding `Data` into `${target_ty}` can fail; use `let?`, `let!`, or `let*`")
                                     .with_code("nash::type::failable_decode")
                                     .with_label("cannot narrow `Data` with total `let`")
-                                    .with_help("replace `let` with `let?` inside a failable context (`fn?`, `script`, or `test`)"),
+                                    .with_help("replace `let` with `let?` (checked), `let!` (trusted), or `let*` (strict) inside a failable context (`fn?`, `script`, or `test`)"),
                             )
                         }
                         c.modules[m].pat_tys[pat_id.to_u64()] = ann_ty
@@ -1386,8 +1384,13 @@ priv fn Checker.check_stmt(mut c: Checker, stmt_id: u32, is_last: bool) -> (u32,
             c.check_pat(pat, vty, false)?
             (TY_NASH_UNIT, vfail)
         }
-        .LetFail { pat, value, span } => {
-            c.require_fail_ctx(span, "`let?`")?
+        .LetFail { pat, value, mode, span } => {
+            let kw = match mode {
+                .Checked => "`let?`"
+                .Trusted => "`let!`"
+                .Strict => "`let*`"
+            }
+            c.require_fail_ctx(span, kw)?
             let (vty, _) = c.check_expr(value)?
             c.check_pat(pat, vty, true)?
             (TY_NASH_UNIT, true)
@@ -1527,15 +1530,6 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 let fty = c.types.mk_fn(Vec.new<u32>(), tv, true)
                 c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
                 c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(2u8)
-                return (fty, false)
-            }
-            if vname == "validate" {
-                let tv = c.types.fresh_var()
-                let ps = Vec.new<u32>()
-                ps.push(tv)
-                let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
-                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(3u8)
                 return (fty, false)
             }
             if vname == "script_bytes" {

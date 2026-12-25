@@ -529,6 +529,7 @@ pub fn lex(file_id: u32, src: str) -> LexOutput fails { CompileError } {
             46 => push_tok(mut toks, TK_DOT, start, 1u64, line, start_col)
             58 => push_tok(mut toks, TK_COLON, start, 1u64, line, start_col)
             63 => push_tok(mut toks, TK_QUESTION, start, 1u64, line, start_col)
+            33 => push_tok(mut toks, TK_BANG, start, 1u64, line, start_col)
             64 => push_tok(mut toks, TK_AT, start, 1u64, line, start_col)
             126 => push_tok(mut toks, TK_TILDE, start, 1u64, line, start_col)
             43 => push_tok(mut toks, TK_PLUS, start, 1u64, line, start_col)

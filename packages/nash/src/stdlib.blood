@@ -62,6 +62,7 @@ pub const SP_OPTION_AND_THEN: u16 = 43u16
 pub const SP_OPTION_FILTER: u16 = 44u16
 pub const SP_OPTION_OR_ELSE: u16 = 45u16
 pub const SP_OPTION_TO_LIST: u16 = 46u16
+pub const SP_DATA_IS_VALID: u16 = 47u16
 
 /// Simple descriptor for a bundled stdlib function signature.
 /// Type codes: 'I'=Int, 'B'=Bytes, 'b'=Bool, 'S'=String, 'D'=Data, 'U'=Unit, 'V'=Value,
@@ -220,6 +221,7 @@ pub fn bundled_stdlib_specs() -> Vec<StdFnSpec> {
 
     // --- data ---
     v.push(sf("data", "to_data", false, "a", "D", .Special(SP_DATA_TO_DATA)))
+    v.push(sf("data", "is_valid", false, "a", "b", .Special(SP_DATA_IS_VALID)))
     v.push(sf("data", "serialise", false, "D", "B", .Direct(uplc.BI_SERIALISE_DATA)))
     v.push(sf("data", "equals", false, "DD", "b", .Direct(uplc.BI_EQUALS_DATA)))
     v.push(sf("data", "constr", false, "Id", "D", .Direct(uplc.BI_CONSTR_DATA)))
@@ -531,7 +533,6 @@ pub type ScriptPurpose:
     Voting(voter: Voter)
     Proposing(index: Int, proposal: ProposalProcedure)
 
-@trusted
 pub type Tx:
     inputs: List<Input>
     reference_inputs: List<Input>
@@ -568,7 +569,6 @@ pub type ScriptInfo:
     Voting(voter: Voter)
     Proposing(index: Int, proposal: ProposalProcedure)
 
-@trusted
 pub type ScriptContext:
     tx: Tx
     redeemer: Data

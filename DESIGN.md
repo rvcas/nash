@@ -210,7 +210,9 @@ const POOL_HASH: Bytes = v4.script_hash(script_bytes(pool.pool))
 ### 3.4 Expressions, Operators, Pipe, & Partial Application
 - **Bindings**:
   - `let pat = expr` — total, irrefutable binding (valid everywhere).
-  - `let? pat = expr` — failable binding: refutable pattern match, typed `Data` decode (`let? d: Pool = raw`), witness query (`some`/`only`), indexed lookup (`xs[i]`), or calling a `fn?`. Only valid inside `fn?`, `script`, or a local recovery (`holds`/`opt`/`else`).
+  - `let? pat = expr` — shallow / lazy checked failable binding: refutable pattern match, typed `Data` decode (`let? d: Pool = raw`), witness query (`some`/`only`), indexed lookup (`xs[i]`), or calling a `fn?`. Only valid inside `fn?`, `script`, or a local recovery (`holds`/`opt`/`else`).
+  - `let! pat = expr` — trusted / unchecked failable binding (`let! d: Pool = raw`): skips upfront outer tag/layout/arity checks for zero-copy `RawData` when provenance is already established. Only valid inside `fn?`, `script`, or a local recovery.
+  - `let* pat = expr` — strict / deep recursive failable binding (`let* d: Pool = raw`): validates every field recursively (including unread fields and cyclic types) in one pass. Only valid inside `fn?`, `script`, or a local recovery.
 - **Assertions**:
   - `assert expr` — aborts to `(error)` if `expr` is `false` (or fails). Optional custom trace label: `assert expr ? "insufficient fee"`.
   - Discarded non-`Unit` expressions are **always** a compile error.
@@ -246,7 +248,7 @@ const POOL_HASH: Bytes = v4.script_hash(script_bytes(pool.pool))
 
 ### 4.2 1-Bit Failure Effect (`total` vs `fail`)
 Every function and expression has a 1-bit effect:
-- `fn name(...) -> T` — **total** (cannot invoke `assert`, `let?`, `fail`, or failable builtins without handling failure).
+- `fn name(...) -> T` — **total** (cannot invoke `assert`, `let?`, `let!`, `let*`, `fail`, or failable builtins without handling failure).
 - `fn? name(...) -> T` — **failable** (may yield `T` or abort).
 - `script name(...)` — top-level failable entry point returning `Unit` (success = `()`, failure = UPLC `(error)`).
 - **Effect subtyping**: `total <: fail` (a `fn(A) -> B` can always be passed where a `fn?(A) -> B` is expected).
@@ -261,7 +263,7 @@ Every function and expression has a 1-bit effect:
 
 ---
 
-## 5. CBOR `Data` Encoding & `@trusted` Projection
+## 5. CBOR `Data` Encoding & Provenance-Driven Decoding
 
 ### 5.1 Canonical Default Encoding
 | Nash Type | CBOR `Data` Representation |
@@ -281,9 +283,16 @@ Optional layout attributes for custom on-chain protocols:
 - `@map` — record encodes as `Map [(B("field"), val), ...]`.
 - `@transparent` — single-field record/wrapper encodes directly as its inner field.
 
-### 5.2 Lazy Validation & `@trusted` Schemas
-- **Untrusted `Data` (default)** — e.g. `let? d: Escrow = raw_datum`: validates the constructor tag, field arity, and the type of every field actually read by the script. Unread fields are skipped without decoding; call `validate(d)` explicitly if full recursive validation of unread fields is required.
-- **`@trusted` types** — e.g. `@cardano/v4`'s `ScriptContext` and `Tx`, which are constructed by the host ledger: the compiler may elide single-constructor tag checks, arity checks, and all unread fields, jumping straight to accessed fields via `dropList` + UPLC 1.2 `case`.
+### 5.2 Provenance-Driven Decoding (`let`, `let!`, `let?`, `let*`)
+Trust is a property of **provenance at the decode site**, not the type's schema. The same type `PoolDatum` can be deeply validated once at creation or in a withdraw-zero coordinator, and trusted zero-copy in downstream spending scripts once the NFT or withdrawal presence is verified:
+
+- **`let x = e`** — **total**: never fails; allowed everywhere including pure `fn`.
+- **`let! d: PoolDatum = raw`** — **trusted / unchecked** (failable context only): elides upfront tag/layout/arity checks (0 extra instructions, zero-copy `RawData`).
+- **`let? d: PoolDatum = raw`** — **shallow / lazy checked** (failable context only, default): validates the outer constructor tag / layout and exact field arity, skipping unread fields; CPS-safe inside `holds` / `opt` / `else`.
+- **`let* d: PoolDatum = raw`** — **deep / recursive checked** (failable context only): single-pass recursive validation of every field (including unread fields and cyclic types via UPLC fixpoints); CPS-safe inside `holds` / `opt` / `else`.
+- **`data.is_valid(d) -> Bool`** — pure total predicate for composable checks (`assert data.is_valid(d)`, `if data.is_valid(d): ...`, queries, and tests).
+
+Ledger-constructed `script` parameters (e.g. `ctx: ScriptContext`) enter directly as zero-copy `RawData` without going through `let?`, while untrusted payloads inside `ctx` (`ctx.redeemer`, `InlineDatum(raw)`, `tx.datums`) remain typed as `Data` until explicitly decoded.
 
 ---
 
@@ -314,7 +323,7 @@ Total aggregate queries:
 
 All bundled modules use a uniform **data-last** argument order (matching `|>` pipe-to-last) and inline directly to UPLC 1.2 builtins with zero wrapper overhead.
 
-**Implicit Prelude**: `Int`, `Bytes`, `Bool`, `String`, `Data`, `Unit`, `Value`, `List<T>`, `Array<T>`, `Pair<A, B>`, `Option<T>`, `holds`, `opt`, `fail`, `validate`, `script_bytes`.
+**Implicit Prelude**: `Int`, `Bytes`, `Bool`, `String`, `Data`, `Unit`, `Value`, `List<T>`, `Array<T>`, `Pair<A, B>`, `Option<T>`, `holds`, `opt`, `fail`, `script_bytes`.
 
 | Module | Contents (UPLC 1.2 Builtins Wrapped) |
 | :--- | :--- |
@@ -326,14 +335,14 @@ All bundled modules use a uniform **data-last** argument order (matching `|>` pi
 | `array` | `from_list`, `length`, `index(i, arr)`, `multi_index(idxs, arr)`, `map`, `foldl` |
 | `pair` | `fst`, `snd`, `swap`, `map_fst`, `map_snd` (all 1-step UPLC 1.2 `case`) |
 | `value` | `empty`, `coin(p, t, n)`, `lookup(p, t, v)`, `insert(p, t, n, v)`, `union`, `contains`, `scale(k, v)`, `sub`, `to_data`, `from_data` |
-| `data` | `serialise`, `equals`, `constr`, `map`, `list`, `int`, `bytes`, `un_constr`, `un_map`, `un_list`, `un_int`, `un_bytes` |
+| `data` | `to_data`, `is_valid`, `serialise`, `equals`, `constr`, `map`, `list`, `int`, `bytes`, `un_constr`, `un_map`, `un_list`, `un_int`, `un_bytes` |
 | `crypto` | Re-exports `crypto/hash.*` and `crypto/sig.*` |
 | `crypto/hash` | `blake2b_256`, `blake2b_224`, `sha2_256`, `sha3_256`, `keccak_256`, `ripemd_160` |
 | `crypto/sig` | `verify_ed25519`, `verify_ecdsa_secp256k1`, `verify_schnorr_secp256k1` |
 | `crypto/bls12_381` | `MlResult`, `miller_loop`, `mul_ml_result`, `final_verify` (plus `pub import` of `g1`, `g2`) |
 | `crypto/bls12_381/g1` | `G1`, `add`, `neg`, `scale`, `msm`, `compress`, `uncompress`, `hash_to_group`, `equal` |
 | `crypto/bls12_381/g2` | `G2`, `add`, `neg`, `scale`, `msm`, `compress`, `uncompress`, `hash_to_group`, `equal` |
-| `option` | `map`, `and_then`, `unwrap_or`, `is_some`, `is_none` |
+| `option` | `is_some`, `is_none`, `unwrap`, `unwrap_or`, `map`, `and_then`, `filter`, `or_else`, `to_list` |
 | `debug` | `trace(msg, val)` (stripped in `--release`), `trace_always(msg, val)` |
 
 ---
@@ -376,7 +385,7 @@ Whole-program dataflow over monomorphic Core IR classifies every `Data`-originat
    - `.nash/store.db` (gitignored local/CI store, built on Blood's pure-Blood `bsqlite` package): atomic, crash-safe storage for `(core_hash, profile, cost_model_hash)` artifacts, reverse-dependency invalidation, LRU eviction, and historical `nash test` CPU/Mem/size deltas — zero C dependencies and WASM-compatible.
 
 ### 8.4 Dev vs Release Traces
-- **Dev / Test**: Every `assert` and `let?` automatically emits `file:line: <expr> failed` (or custom `? "msg"` label) via UPLC `trace` before `(error)`.
+- **Dev / Test**: Every `assert`, `let?`, `let!`, and `let*` automatically emits `file:line: <expr> failed` (or custom `? "msg"` label) via UPLC `trace` before `(error)`.
 - **Release**: All automatic traces and `debug.trace` calls strip cleanly to bare `(error)` with zero ExBudget or script-size tax.
 
 ---
@@ -412,6 +421,6 @@ fuzz "escrow rejects unsigned spends" (datum: Escrow, action: Action, tx: Tx):
 ## 10. Phased Implementation Roadmap (When Ready)
 
 1. **Milestone 1 — Frontend & Vertical Slice**: `nash.json`, module resolver, indent-aware lexer/parser, HM type + 1-bit effect checker, monomorphizer, direct UPLC 1.2 codegen (native `case`, `Value`, `Array`, self-app `fix`, bundled stdlib), `nash test` running on `packages/uplc`.
-2. **Milestone 2 — Query & Representation Engine**: First-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`), vertical + horizontal fusion, demand-driven `RawData` / `Projected` / `Native` inference, `@trusted` / `@list` / `@map` / `@transparent` codecs.
+2. **Milestone 2 — Query & Representation Engine**: First-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`), vertical + horizontal fusion, demand-driven `RawData` / `Projected` / `Native` inference, provenance-driven `let` / `let!` / `let?` / `let*` + `data.is_valid`, and `@list` / `@map` / `@transparent` codecs.
 3. **Milestone 3 — Slotted E-Graph & Content Addressing**: Slotted E-Graph optimizer with `CostModel`-weighted extraction (`balanced | budget | size`), semantic IR hashing, build/test caching, `script_bytes` compile-time DAG, `nash fmt`.
 4. **Milestone 4 — DX, Fuzzing, & Ecosystem**: `@budget` + `--profile` attribution, type-driven `fuzz` with shrinking, CIP-57 blueprint output, `@cardano/v4` reference package, and head-to-head ExBudget benchmarks against Aiken/Plinth on real mainnet contracts.

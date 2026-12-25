@@ -55,7 +55,6 @@ pub struct ResolvedTypeDef {
     pub module_path: str,
     pub name: str,
     pub is_pub: bool,
-    pub is_trusted: bool,
     pub layout: DataLayout,
     pub type_params: Vec<str>,
     pub kind: ResolvedTypeKind,
@@ -84,7 +83,7 @@ pub enum CallTarget {
     ModuleConst(u32, u32),
     Script(u32, u32),
     StdlibFn(u32),
-    /// Prelude builtin: 0=holds, 1=opt, 2=fail, 3=validate, 4=script_bytes
+    /// Prelude builtin: 0=holds, 1=opt, 2=fail, 4=script_bytes
     Prelude(u8),
     /// Constructor: `(type_def_id, variant_tag)` (for Record, tag = 0)
     Ctor(u32, u64),
