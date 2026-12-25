@@ -192,7 +192,7 @@ script pool(ctx: ScriptContext):
 ### 3.3 Parameterized Scripts & Compile-Time Cross-Script Hashing
 Parameterized scripts curry their on-chain parameters before the runtime context argument:
 ```nash
-script vault(owner: PubKeyHash)(ctx: ScriptContext):
+script vault(owner: PubKeyHash, ctx: ScriptContext):
   assert owner in ctx.tx.signatories
 ```
 

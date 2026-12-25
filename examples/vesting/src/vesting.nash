@@ -1,9 +1,8 @@
-pub type PubKeyHash = distinct Bytes
-
-pub type Bound:
-    NegInf
-    Finite(time: Int)
-    PosInf
+import (
+    cardano,
+    cardano.{Bound, PubKeyHash, ScriptContext, ScriptInfo},
+    data,
+)
 
 pub type VestingDatum:
     owner: PubKeyHash
@@ -14,38 +13,53 @@ pub type VestingAction:
     Claim
     Reclaim
 
-script vesting(
-    datum: VestingDatum,
-    action: VestingAction,
-    lower_bound: Option<Bound>,
-    signatories: List<PubKeyHash>,
-):
+script vesting(ctx: ScriptContext):
+    let? ScriptInfo::Spending(_, Option::Some(raw_datum)) = ctx.info
+    let? datum: VestingDatum = raw_datum
+    let? action: VestingAction = ctx.redeemer
+    let tx = ctx.tx
     match action:
         VestingAction::Claim ->
-            assert datum.beneficiary in signatories
-            let? Option::Some(Bound::Finite(now)) = lower_bound
+            assert datum.beneficiary in tx.signatories
+            let? Bound::Finite(now) = tx.valid_range.lower.bound
             assert now >= datum.lock_until
         VestingAction::Reclaim ->
-            assert datum.owner in signatories
+            assert datum.owner in tx.signatories
 
-test "vesting nested pattern match and time-lock checks":
-    @budget(cpu: 40_000_000, mem: 150_000)
+test "vesting time-lock and nested ScriptInfo with real ScriptContext":
+    @budget(cpu: 250_000_000, mem: 800_000)
     let owner = PubKeyHash(#aa)
     let ben = PubKeyHash(#bb)
     let d = VestingDatum { owner: owner, beneficiary: ben, lock_until: 1_700_000_000 }
+    let d_data = data.to_data(d)
+    let claim_r = data.to_data(VestingAction::Claim)
+    let reclaim_r = data.to_data(VestingAction::Reclaim)
 
     -- Unlocked after lock_until
-    assert holds(vesting(d, VestingAction::Claim, Option::Some(Bound::Finite(1_700_000_000)), [ben]))
+    let unlocked_tx = cardano.mock_tx() {
+        valid_range: cardano.interval_after(1_700_000_000),
+        signatories: [ben],
+    }
+    assert holds(vesting(cardano.spend_ctx(unlocked_tx, d_data, claim_r)))
+
     -- Locked before lock_until
-    assert not holds(vesting(d, VestingAction::Claim, Option::Some(Bound::Finite(1_699_999_999)), [ben]))
-    -- Unbounded lower bound (NegInf or None) rejected
-    assert not holds(vesting(d, VestingAction::Claim, Option::Some(Bound::NegInf), [ben]))
-    assert not holds(vesting(d, VestingAction::Claim, Option::None, [ben]))
-    -- Owner can reclaim
-    assert holds(vesting(d, VestingAction::Reclaim, Option::None, [owner]))
+    let early_tx = unlocked_tx { valid_range: cardano.interval_after(1_699_999_999) }
+    assert not holds(vesting(cardano.spend_ctx(early_tx, d_data, claim_r)))
+
+    -- Unbounded lower bound (NegInf) rejected
+    let unbounded_tx = cardano.mock_tx() { signatories: [ben] }
+    assert not holds(vesting(cardano.spend_ctx(unbounded_tx, d_data, claim_r)))
+
+    -- Owner can reclaim regardless of time
+    let reclaim_tx = cardano.mock_tx() { signatories: [owner] }
+    assert holds(vesting(cardano.spend_ctx(reclaim_tx, d_data, reclaim_r)))
 
 fuzz "vesting claim succeeds whenever now >= lock_until"(lock_until: Int, delta: Int, ben_bs: Bytes):
     assume delta >= 0
     let ben = PubKeyHash(ben_bs)
     let d = VestingDatum { owner: PubKeyHash(#00), beneficiary: ben, lock_until: lock_until }
-    assert holds(vesting(d, VestingAction::Claim, Option::Some(Bound::Finite(lock_until + delta)), [ben]))
+    let tx = cardano.mock_tx() {
+        valid_range: cardano.interval_after(lock_until + delta),
+        signatories: [ben],
+    }
+    assert holds(vesting(cardano.spend_ctx(tx, data.to_data(d), data.to_data(VestingAction::Claim))))

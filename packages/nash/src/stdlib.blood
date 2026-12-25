@@ -42,6 +42,7 @@ pub const SP_VALUE_COIN: u16 = 23u16
 pub const SP_VALUE_SUB: u16 = 24u16
 pub const SP_DEBUG_TRACE: u16 = 25u16
 pub const SP_DEBUG_TRACE_ALWAYS: u16 = 26u16
+pub const SP_DATA_TO_DATA: u16 = 27u16
 
 /// Simple descriptor for a bundled stdlib function signature.
 /// Type codes: 'I'=Int, 'B'=Bytes, 'b'=Bool, 'S'=String, 'D'=Data, 'U'=Unit, 'V'=Value,
@@ -77,6 +78,7 @@ pub fn is_bundled_module(path: str) -> bool {
         || path == "crypto/bls12_381/g2"
         || path == "option"
         || path == "debug"
+        || path == "cardano"
 }
 
 priv fn sf(module: str, name: str, failable: bool, param_codes: str, ret_code: str, lower: StdLower) -> StdFnSpec {
@@ -177,6 +179,7 @@ pub fn bundled_stdlib_specs() -> Vec<StdFnSpec> {
     v.push(sf("value", "drop_policies", true, "kV", "V", .Direct(uplc.BI_DROP_POLICIES)))
 
     // --- data ---
+    v.push(sf("data", "to_data", false, "a", "D", .Special(SP_DATA_TO_DATA)))
     v.push(sf("data", "serialise", false, "D", "B", .Direct(uplc.BI_SERIALISE_DATA)))
     v.push(sf("data", "equals", false, "DD", "b", .Direct(uplc.BI_EQUALS_DATA)))
     v.push(sf("data", "constr", false, "Id", "D", .Direct(uplc.BI_CONSTR_DATA)))
@@ -260,6 +263,176 @@ pub fn lookup_stdlib_fn(module: str, name: str) -> Option<StdFnSpec> {
                 lower: all[i].lower,
             })
         }
+    }
+    .None
+}
+
+/// Return the embedded Nash source for bundled stdlib modules written in Nash itself
+/// (currently `cardano`, providing Plutus V3/V4 ledger types & test builders).
+pub fn bundled_stdlib_source(path: str) -> Option<str> {
+    if path == "cardano" {
+        return .Some("import (
+    data,
+    value,
+)
+
+pub type PubKeyHash = distinct Bytes
+pub type ScriptHash = distinct Bytes
+pub type PolicyId = distinct Bytes
+pub type AssetName = distinct Bytes
+pub type TxId = distinct Bytes
+pub type DatumHash = distinct Bytes
+pub type PosixTime = distinct Int
+
+pub type Credential:
+    PubKey(hash: PubKeyHash)
+    Script(hash: ScriptHash)
+
+pub type StakingCredential:
+    StakingHash(cred: Credential)
+    StakingPtr(slot: Int, tx_idx: Int, cert_idx: Int)
+
+pub type Address:
+    payment: Credential
+    staking: Option<StakingCredential>
+
+pub type OutRef:
+    tx_id: TxId
+    output_index: Int
+
+pub type OutputDatum:
+    NoDatum
+    DatumHash(hash: DatumHash)
+    InlineDatum(datum: Data)
+
+pub type Output:
+    address: Address
+    value: Value
+    datum: OutputDatum
+    reference_script: Option<ScriptHash>
+
+pub type Input:
+    out_ref: OutRef
+    output: Output
+
+pub type Bound:
+    NegInf
+    Finite(time: Int)
+    PosInf
+
+pub type IntervalBound:
+    bound: Bound
+    is_inclusive: Bool
+
+pub type Interval:
+    lower: IntervalBound
+    upper: IntervalBound
+
+pub type ScriptInfo:
+    Minting(policy_id: PolicyId)
+    Spending(out_ref: OutRef, datum: Option<Data>)
+    Rewarding(cred: Credential)
+    Certifying(index: Int, cert: Data)
+    Voting(voter: Data)
+    Proposing(index: Int, proposal: Data)
+
+@trusted
+pub type Tx:
+    inputs: List<Input>
+    reference_inputs: List<Input>
+    outputs: List<Output>
+    fee: Int
+    mint: Value
+    certificates: List<Data>
+    withdrawals: Data
+    valid_range: Interval
+    signatories: List<PubKeyHash>
+    redeemers: Data
+    datums: Data
+    id: TxId
+    votes: Data
+    proposal_procedures: List<Data>
+    current_treasury_amount: Option<Int>
+    treasury_donation: Option<Int>
+
+@trusted
+pub type ScriptContext:
+    tx: Tx
+    redeemer: Data
+    info: ScriptInfo
+
+pub fn pub_key_address(pkh: PubKeyHash) -> Address:
+    Address { payment: Credential::PubKey(pkh), staking: Option::None }
+
+pub fn script_address(sh: ScriptHash) -> Address:
+    Address { payment: Credential::Script(sh), staking: Option::None }
+
+pub fn always_interval() -> Interval:
+    Interval {
+        lower: IntervalBound { bound: Bound::NegInf, is_inclusive: true },
+        upper: IntervalBound { bound: Bound::PosInf, is_inclusive: true },
+    }
+
+pub fn interval_after(time: Int) -> Interval:
+    Interval {
+        lower: IntervalBound { bound: Bound::Finite(time), is_inclusive: true },
+        upper: IntervalBound { bound: Bound::PosInf, is_inclusive: true },
+    }
+
+pub fn mock_out_ref() -> OutRef:
+    OutRef { tx_id: TxId(#00), output_index: 0 }
+
+pub fn mock_output(address: Address, val: Value) -> Output:
+    Output {
+        address: address,
+        value: val,
+        datum: OutputDatum::NoDatum,
+        reference_script: Option::None,
+    }
+
+pub fn mock_inline_output(address: Address, val: Value, datum: Data) -> Output:
+    Output {
+        address: address,
+        value: val,
+        datum: OutputDatum::InlineDatum(datum),
+        reference_script: Option::None,
+    }
+
+pub fn mock_tx() -> Tx:
+    let empty_map = data.map([])
+    Tx {
+        inputs: [],
+        reference_inputs: [],
+        outputs: [],
+        fee: 200_000,
+        mint: value.empty(),
+        certificates: [],
+        withdrawals: empty_map,
+        valid_range: always_interval(),
+        signatories: [],
+        redeemers: empty_map,
+        datums: empty_map,
+        id: TxId(#00),
+        votes: empty_map,
+        proposal_procedures: [],
+        current_treasury_amount: Option::None,
+        treasury_donation: Option::None,
+    }
+
+pub fn spend_ctx(tx: Tx, datum: Data, redeemer: Data) -> ScriptContext:
+    ScriptContext {
+        tx: tx,
+        redeemer: redeemer,
+        info: ScriptInfo::Spending(mock_out_ref(), Option::Some(datum)),
+    }
+
+pub fn mint_ctx(tx: Tx, policy_id: PolicyId, redeemer: Data) -> ScriptContext:
+    ScriptContext {
+        tx: tx,
+        redeemer: redeemer,
+        info: ScriptInfo::Minting(policy_id),
+    }
+")
     }
     .None
 }

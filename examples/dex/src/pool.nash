@@ -1,15 +1,66 @@
-import ~.*
+import (
+    cardano,
+    cardano.{OutputDatum, PubKeyHash, ScriptContext, ScriptHash, ScriptInfo},
+    data,
+    value,
+
+    ~.*,
+)
 
 -- Constant-product AMM Pool validator:
--- 1. Sparse 16-field `Tx` Data projection (reads only `tx.outputs`)
+-- 1. Uses bundled `cardano::ScriptContext` with sparse 16-field `Tx` Data projection (reads only `tx.outputs`)
 -- 2. Horizontal multi-query fusion: `only` + `sum` over `tx.outputs` fuse into ONE single UPLC 1.2 `case` loop!
 script pool(ctx: ScriptContext):
-    let? datum: PoolDatum = ctx.datum
+    let? ScriptInfo::Spending(_, Option::Some(raw_datum)) = ctx.info
+    let? datum: PoolDatum = raw_datum
     let tx = ctx.tx
-    let? next_pool = only o in tx.outputs where o.address == datum.pool_addr
-    let total_fees = sum o.fee_paid for o in tx.outputs where o.fee_paid > 0
-    assert preserves_k(datum.reserve_a, datum.reserve_b, next_pool.reserve_a, next_pool.reserve_b)
+    let? next_out = only o in tx.outputs where o.address == datum.pool_addr
+    let total_fees = sum o.value[#"", #""] for o in tx.outputs where o.address == datum.fee_addr
+    let? OutputDatum::InlineDatum(raw_next) = next_out.datum
+    let? next_datum: PoolDatum = raw_next
+    assert preserves_k(datum.reserve_a, datum.reserve_b, next_datum.reserve_a, next_datum.reserve_b)
     assert total_fees >= datum.min_fee
+
+test "AMM pool swap with fused only+sum query on real ScriptContext":
+    @budget(cpu: 250_000_000, mem: 800_000)
+    let pool_addr = cardano.script_address(ScriptHash(#aa01))
+    let fee_addr = cardano.pub_key_address(PubKeyHash(#bb02))
+    let old_datum = PoolDatum {
+        pool_addr: pool_addr,
+        fee_addr: fee_addr,
+        reserve_a: 1000,
+        reserve_b: 1000,
+        min_fee: 300_000,
+    }
+    let next_datum = old_datum { reserve_a: 1100, reserve_b: 910 }
+    let bad_datum = old_datum { reserve_a: 1100, reserve_b: 800 }
+
+    let pool_out = cardano.mock_inline_output(
+        pool_addr,
+        value.insert(#"", #"", 2_000_000, value.empty()),
+        data.to_data(next_datum),
+    )
+    let bad_pool_out = cardano.mock_inline_output(
+        pool_addr,
+        value.insert(#"", #"", 2_000_000, value.empty()),
+        data.to_data(bad_datum),
+    )
+    let fee_out = cardano.mock_output(fee_addr, value.insert(#"", #"", 500_000, value.empty()))
+
+    let ok_tx = cardano.mock_tx() { outputs: [pool_out, fee_out] }
+    assert holds(pool(cardano.spend_ctx(ok_tx, data.to_data(old_datum), data.int(0))))
+
+    -- Violating constant-product invariant fails
+    let bad_k_tx = cardano.mock_tx() { outputs: [bad_pool_out, fee_out] }
+    assert not holds(pool(cardano.spend_ctx(bad_k_tx, data.to_data(old_datum), data.int(0))))
+
+    -- Missing fee fails
+    let no_fee_tx = cardano.mock_tx() { outputs: [pool_out] }
+    assert not holds(pool(cardano.spend_ctx(no_fee_tx, data.to_data(old_datum), data.int(0))))
+
+    -- Duplicate pool output fails `only` uniqueness check
+    let dup_tx = cardano.mock_tx() { outputs: [pool_out, pool_out, fee_out] }
+    assert not holds(pool(cardano.spend_ctx(dup_tx, data.to_data(old_datum), data.int(0))))
 
 fuzz "AMM k-invariant holds under positive swap"(a: Int, b: Int, da: Int):
     assume a > 0 and b > 0 and da >= 0

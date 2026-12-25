@@ -32,18 +32,43 @@ pub struct SourceUnit {
 
 /// Parse and typecheck a single Nash source string as root module `~`.
 pub fn check_source(src: str) -> CheckedProgram fails { CompileError } {
-    let parsed = parse_module(0u32, "~", src)?
-    let mods = Vec.new<ParsedModule>()
-    mods.push(move parsed)
-    check_modules(move mods)?
+    let units = Vec.with_capacity<SourceUnit>(1)
+    units.push(SourceUnit { module_path: "~", src: src.clone() })
+    check_sources(units)?
 }
 
-/// Parse and typecheck multiple Nash modules together.
+/// Parse and typecheck multiple Nash modules together, automatically loading any
+/// bundled Nash-source stdlib modules (such as `cardano`) that are imported.
 pub fn check_sources(units: [SourceUnit]) -> CheckedProgram fails { CompileError } {
-    let mods = Vec.with_capacity<ParsedModule>(units.len())
+    let mods = Vec.with_capacity<ParsedModule>(units.len() + 1u64)
     for i in 0..units.len() {
         let pm = parse_module(i.to_u32(), units[i].module_path, units[i].src)?
         mods.push(move pm)
+    }
+    // Load any imported bundled Nash-source stdlib modules (e.g. `cardano`)
+    let scan: u64 = 0u64
+    while scan < mods.len() {
+        let n_imp = mods[scan].imports.len()
+        for ii in 0..n_imp {
+            if mods[scan].imports[ii].root == .Stdlib {
+                let ipath = mods[scan].imports[ii].path.clone()
+                match bundled_stdlib_source(ipath) {
+                    .Some(bsrc) => {
+                        for k in 0..mods.len() {
+                            if mods[k].module_path == ipath {
+                                break
+                            }
+                        } else {
+                            let fid = mods.len().to_u32()
+                            let bm = parse_module(fid, ipath, bsrc)?
+                            mods.push(move bm)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        scan += 1u64
     }
     check_modules(move mods)?
 }

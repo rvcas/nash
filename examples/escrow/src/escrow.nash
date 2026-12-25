@@ -1,11 +1,15 @@
 import (
+    cardano,
+    cardano.{Credential, PubKeyHash, ScriptContext, ScriptInfo},
+    data,
     value,
 
     ~/types.*,
 )
 
 script escrow(ctx: ScriptContext):
-    let? datum: EscrowDatum = ctx.datum
+    let? ScriptInfo::Spending(_, Option::Some(raw_datum)) = ctx.info
+    let? datum: EscrowDatum = raw_datum
     let? action: EscrowAction = ctx.redeemer
     let tx = ctx.tx
     match action:
@@ -15,47 +19,46 @@ script escrow(ctx: ScriptContext):
                 out.address == datum.seller and
                 out.value[#"", #""] >= datum.price
         EscrowAction::Cancel ->
-            assert datum.seller in tx.signatories
+            let? Credential::PubKey(seller_pkh) = datum.seller.payment
+            assert seller_pkh in tx.signatories
 
-script escrow_direct(datum: EscrowDatum, action: EscrowAction, outputs: List<Output>, sigs: List<PubKeyHash>):
-    match action:
-        EscrowAction::Claim(idx) ->
-            assert datum.beneficiary in sigs
-            assert some out in outputs by idx where
-                out.address == datum.seller and
-                out.value[#"", #""] >= datum.price
-        EscrowAction::Cancel ->
-            assert datum.seller in sigs
-
-test "escrow claim and cancel with CPS holds":
-    @budget(cpu: 50_000_000, mem: 200_000)
-    let seller = PubKeyHash(#aa01)
+test "escrow claim and cancel with real ScriptContext":
+    @budget(cpu: 250_000_000, mem: 800_000)
+    let seller_pkh = PubKeyHash(#aa01)
+    let seller_addr = cardano.pub_key_address(seller_pkh)
     let buyer = PubKeyHash(#bb02)
     let thief = PubKeyHash(#cc03)
-    let datum = EscrowDatum { seller: seller, beneficiary: buyer, price: 5_000_000 }
-    let pay_out = Output {
-        address: seller,
-        value: value.insert(#"", #"", 5_000_000, value.empty()),
-    }
-    let short_out = Output {
-        address: seller,
-        value: value.insert(#"", #"", 1_000_000, value.empty()),
-    }
-    -- Valid claim at index 1
-    assert holds(escrow_direct(datum, EscrowAction::Claim(1), [short_out, pay_out], [buyer]))
+    let datum = EscrowDatum { seller: seller_addr, beneficiary: buyer, price: 5_000_000 }
+    let pay_out = cardano.mock_output(seller_addr, value.insert(#"", #"", 5_000_000, value.empty()))
+    let short_out = cardano.mock_output(seller_addr, value.insert(#"", #"", 1_000_000, value.empty()))
+
+    -- Valid claim at output index 1
+    let claim_tx = cardano.mock_tx() { outputs: [short_out, pay_out], signatories: [buyer] }
+    assert holds(escrow(cardano.spend_ctx(claim_tx, data.to_data(datum), data.to_data(EscrowAction::Claim(1)))))
     -- Underpaid output at index 0 fails
-    assert not holds(escrow_direct(datum, EscrowAction::Claim(0), [short_out, pay_out], [buyer]))
+    assert not holds(escrow(cardano.spend_ctx(claim_tx, data.to_data(datum), data.to_data(EscrowAction::Claim(0)))))
     -- Unsigned by beneficiary fails
-    assert not holds(escrow_direct(datum, EscrowAction::Claim(1), [short_out, pay_out], [thief]))
+    let bad_sig_tx = claim_tx { signatories: [thief] }
+    assert not holds(escrow(cardano.spend_ctx(bad_sig_tx, data.to_data(datum), data.to_data(EscrowAction::Claim(1)))))
     -- Valid cancel by seller
-    assert holds(escrow_direct(datum, EscrowAction::Cancel, [], [seller]))
+    let cancel_tx = cardano.mock_tx() { signatories: [seller_pkh] }
+    assert holds(escrow(cardano.spend_ctx(cancel_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
     -- Cancel by non-seller fails
-    assert not holds(escrow_direct(datum, EscrowAction::Cancel, [], [buyer]))
+    let bad_cancel_tx = cardano.mock_tx() { signatories: [buyer] }
+    assert not holds(escrow(cardano.spend_ctx(bad_cancel_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+    -- Non-spending ScriptInfo fails
+    assert not holds(escrow(cardano.mint_ctx(cancel_tx, cardano::PolicyId(#dd04), data.to_data(EscrowAction::Cancel))))
 
 fuzz "escrow cancel requires seller signature"(seller_bs: Bytes, other_bs: Bytes, price: Int):
     assume seller_bs != other_bs
-    let seller = PubKeyHash(seller_bs)
-    let other = PubKeyHash(other_bs)
-    let datum = EscrowDatum { seller: seller, beneficiary: other, price: price }
-    assert holds(escrow_direct(datum, EscrowAction::Cancel, [], [seller]))
-    assert not holds(escrow_direct(datum, EscrowAction::Cancel, [], [other]))
+    let seller_pkh = PubKeyHash(seller_bs)
+    let other_pkh = PubKeyHash(other_bs)
+    let datum = EscrowDatum {
+        seller: cardano.pub_key_address(seller_pkh),
+        beneficiary: other_pkh,
+        price: price,
+    }
+    let ok_tx = cardano.mock_tx() { signatories: [seller_pkh] }
+    let bad_tx = cardano.mock_tx() { signatories: [other_pkh] }
+    assert holds(escrow(cardano.spend_ctx(ok_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))
+    assert not holds(escrow(cardano.spend_ctx(bad_tx, data.to_data(datum), data.to_data(EscrowAction::Cancel))))

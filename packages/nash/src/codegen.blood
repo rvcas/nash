@@ -1673,7 +1673,7 @@ priv fn Codegen.emit_stdlib_call(mut g: Codegen, std_idx: u32, arg_exprs: [u32])
             let (n2, _) = g.ensure_native(a_terms[2], a_tys[2], a_reprs[2])
             (g.emit_app3(btag, n2, n0, n1), .Native)
         }
-        .Special(sid) => g.emit_stdlib_special(sid, a_terms, a_tys, a_reprs)
+        .Special(sid) => g.emit_stdlib_special(sid, a_terms, a_tys, a_reprs)?
     }
 }
 
@@ -1683,7 +1683,10 @@ priv fn Codegen.emit_stdlib_special(
     terms: [u32],
     tys: [u32],
     reprs: [ValRepr],
-) -> (u32, ValRepr) {
+) -> (u32, ValRepr) fails { CompileError } {
+    if sid == SP_DATA_TO_DATA {
+        return (g.ensure_data(terms[0], tys[0], reprs[0])?, .RawData)
+    }
     if sid == SP_INT_ABS {
         let (x, _) = g.ensure_native(terms[0], TY_NASH_INT, reprs[0])
         g.push_var("__x", TY_NASH_INT, .Native)

@@ -1,5 +1,5 @@
-pub type KeyHash = distinct Bytes
+import cardano.{PubKeyHash}
 
 pub type MultisigConfig:
-    signers: List<KeyHash>
+    signers: List<PubKeyHash>
     threshold: Int

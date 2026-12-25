@@ -240,15 +240,12 @@ priv fn Checker.traverse_namespace_path(c: Checker, mod_idx: u64, segs: [str]) -
         .None => return .None
     }
     for i in 1..segs.len() {
-        match cur.0 {
-            .Stdlib => return .None
-            .Local | .External => match c.find_module_by_path(cur.1) {
-                .Some(tm) => match c.find_pub_namespace(tm, segs[i]) {
-                    .Some(next) => { cur = next }
-                    .None => return .None
-                }
+        match c.find_module_by_path(cur.1) {
+            .Some(tm) => match c.find_pub_namespace(tm, segs[i]) {
+                .Some(next) => { cur = next }
                 .None => return .None
             }
+            .None => return .None
         }
     }
     .Some(cur)
@@ -267,8 +264,8 @@ priv fn Checker.resolve_pub_type_in_module(c: Checker, mod_path: str, name: str)
     }
     match c.find_module_by_path(mod_path) {
         .Some(tm) => match c.find_pub_imported_sym(tm, name) {
-            .Some((.Local | .External, src_mod, orig)) => c.find_type_def(src_mod, orig)
-            _ => .None
+            .Some((_, src_mod, orig)) => c.find_type_def(src_mod, orig)
+            .None => .None
         }
         .None => .None
     }
@@ -282,11 +279,11 @@ priv fn Checker.resolve_expr_namespace(c: Checker, mod_idx: u64, expr_id: u32) -
             .None => c.find_namespace(mod_idx, vn)
         }
         .Field { target, name, span: _ } => match c.resolve_expr_namespace(mod_idx, target) {
-            .Some((.Local | .External, fp)) => match c.find_module_by_path(fp) {
+            .Some((_, fp)) => match c.find_module_by_path(fp) {
                 .Some(tm) => c.find_pub_namespace(tm, name)
                 .None => .None
             }
-            _ => .None
+            .None => .None
         }
         _ => .None
     }
@@ -532,12 +529,20 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
             .None => fail .Error(Diag.new(span, "unknown module namespace `${segs[0]}`"))
         }
     } else {
-        // Check if segs[0] is a namespace alias (`v4::Spend`)
+        // Check if segs[0] is a namespace alias (`v4::Spend`, `cardano::PubKeyHash`)
         match c.find_namespace(mod_idx, segs[0]) {
             .Some((_, fp)) => {
                 for d in 0..c.types.defs.len() {
                     if c.types.defs[d].module_path == fp && c.types.defs[d].is_pub {
                         match c.types.defs[d].kind {
+                            .Distinct(base) => {
+                                if c.types.defs[d].name == var_name {
+                                    let fs = Vec.new<u32>()
+                                    fs.push(base)
+                                    let rty = c.types.alloc(.Named(d.to_u32(), Vec.new<u32>()))
+                                    return (.DistinctWrap(d.to_u32()), fs, rty)
+                                }
+                            }
                             .Enum(vars) => {
                                 for v in 0..vars.len() {
                                     if vars[v].name == var_name {
@@ -732,118 +737,114 @@ priv fn Checker.resolve_all_imports(mut c: Checker) fails { CompileError } {
                                 orig.clone()
                             }
                             let isp = c.modules[m].parsed.imports[ii].names[ni].span
-                            match root {
-                                .Stdlib => {
-                                    if c.add_imported_sym(m, local, root, path, orig, is_pub, isp)? {
-                                        changed = true
-                                    }
-                                }
-                                .Local | .External => {
-                                    match c.find_module_by_path(path) {
-                                        .Some(tm) => {
-                                            // Check direct pub declaration in `tm`
-                                            let direct_pub = c.has_direct_pub_item(tm, orig)
-                                            if direct_pub {
-                                                if c.add_imported_sym(m, local, root, path, orig, is_pub, isp)? {
+                            match c.find_module_by_path(path) {
+                                .Some(tm) => {
+                                    // Check direct pub declaration in `tm`
+                                    let direct_pub = c.has_direct_pub_item(tm, orig)
+                                    if direct_pub {
+                                        if c.add_imported_sym(m, local, root, path, orig, is_pub, isp)? {
+                                            changed = true
+                                        }
+                                    } else {
+                                        // Check `pub import` re-exported symbol (retaining original identity!)
+                                        match c.find_pub_imported_sym(tm, orig) {
+                                            .Some((oroot, omod, oname)) => {
+                                                if c.add_imported_sym(m, local, oroot, omod, oname, is_pub, isp)? {
                                                     changed = true
                                                 }
-                                            } else {
-                                                // Check `pub import` re-exported symbol (retaining original identity!)
-                                                match c.find_pub_imported_sym(tm, orig) {
-                                                    .Some((oroot, omod, oname)) => {
-                                                        if c.add_imported_sym(m, local, oroot, omod, oname, is_pub, isp)? {
+                                            }
+                                            .None => {
+                                                // Check `pub import` re-exported namespace
+                                                match c.find_pub_namespace(tm, orig) {
+                                                    .Some((nroot, npath)) => {
+                                                        if c.add_namespace(m, local, nroot, npath, is_pub, isp)? {
                                                             changed = true
                                                         }
                                                     }
                                                     .None => {
-                                                        // Check `pub import` re-exported namespace
-                                                        match c.find_pub_namespace(tm, orig) {
-                                                            .Some((nroot, npath)) => {
-                                                                if c.add_namespace(m, local, nroot, npath, is_pub, isp)? {
-                                                                    changed = true
-                                                                }
-                                                            }
-                                                            .None => {
-                                                                if is_final {
-                                                                    fail .Error(Diag.new(isp, "item `${orig}` is private or not exported by `${path}`"))
-                                                                }
-                                                            }
+                                                        if is_final {
+                                                            fail .Error(Diag.new(isp, "item `${orig}` is private or not exported by `${path}`"))
                                                         }
                                                     }
                                                 }
                                             }
                                         }
-                                        .None => {}
                                     }
+                                }
+                                .None => match root {
+                                    .Stdlib => {
+                                        if c.add_imported_sym(m, local, root, path, orig, is_pub, isp)? {
+                                            changed = true
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
                     }
                     .Glob => {
-                        match root {
-                            .Stdlib => {
-                                for si in 0..c.stdlib.len() {
-                                    if c.stdlib[si].module == path {
-                                        let sname = c.stdlib[si].name.clone()
-                                        if c.add_imported_sym(m, sname, root, path, sname, is_pub, sp)? {
-                                            changed = true
-                                        }
+                        match c.find_module_by_path(path) {
+                            .Some(tm) => {
+                                let nt = c.modules[tm].parsed.types.len()
+                                for ti in 0..nt {
+                                    if c.modules[tm].parsed.types[ti].is_pub {
+                                        let tn = c.modules[tm].parsed.types[ti].name.clone()
+                                        if c.add_imported_sym(m, tn, root, path, tn, is_pub, sp)? { changed = true }
+                                    }
+                                }
+                                let nf = c.modules[tm].parsed.fns.len()
+                                for fi in 0..nf {
+                                    if c.modules[tm].parsed.fns[fi].is_pub {
+                                        let fn_n = c.modules[tm].parsed.fns[fi].name.clone()
+                                        if c.add_imported_sym(m, fn_n, root, path, fn_n, is_pub, sp)? { changed = true }
+                                    }
+                                }
+                                let nc = c.modules[tm].parsed.consts.len()
+                                for ci in 0..nc {
+                                    if c.modules[tm].parsed.consts[ci].is_pub {
+                                        let cn = c.modules[tm].parsed.consts[ci].name.clone()
+                                        if c.add_imported_sym(m, cn, root, path, cn, is_pub, sp)? { changed = true }
+                                    }
+                                }
+                                // All scripts are implicitly public!
+                                let ns = c.modules[tm].parsed.scripts.len()
+                                for si in 0..ns {
+                                    let sn = c.modules[tm].parsed.scripts[si].name.clone()
+                                    if c.add_imported_sym(m, sn, root, path, sn, is_pub, sp)? { changed = true }
+                                }
+                                // Transitive `pub import` re-exported symbols & namespaces of `tm`
+                                let nrs = c.modules[tm].imported_syms.len()
+                                for rsi in 0..nrs {
+                                    if c.modules[tm].imported_syms[rsi].is_pub {
+                                        let ln = c.modules[tm].imported_syms[rsi].local_name.clone()
+                                        let rr = c.modules[tm].imported_syms[rsi].root
+                                        let sm = c.modules[tm].imported_syms[rsi].source_module.clone()
+                                        let on = c.modules[tm].imported_syms[rsi].orig_name.clone()
+                                        if c.add_imported_sym(m, ln, rr, sm, on, is_pub, sp)? { changed = true }
+                                    }
+                                }
+                                let nrn = c.modules[tm].namespaces.len()
+                                for rni in 0..nrn {
+                                    if c.modules[tm].namespaces[rni].is_pub {
+                                        let al = c.modules[tm].namespaces[rni].alias.clone()
+                                        let nr = c.modules[tm].namespaces[rni].root
+                                        let fp = c.modules[tm].namespaces[rni].full_path.clone()
+                                        if c.add_namespace(m, al, nr, fp, is_pub, sp)? { changed = true }
                                     }
                                 }
                             }
-                            .Local | .External => {
-                                match c.find_module_by_path(path) {
-                                    .Some(tm) => {
-                                        let nt = c.modules[tm].parsed.types.len()
-                                        for ti in 0..nt {
-                                            if c.modules[tm].parsed.types[ti].is_pub {
-                                                let tn = c.modules[tm].parsed.types[ti].name.clone()
-                                                if c.add_imported_sym(m, tn, root, path, tn, is_pub, sp)? { changed = true }
-                                            }
-                                        }
-                                        let nf = c.modules[tm].parsed.fns.len()
-                                        for fi in 0..nf {
-                                            if c.modules[tm].parsed.fns[fi].is_pub {
-                                                let fn_n = c.modules[tm].parsed.fns[fi].name.clone()
-                                                if c.add_imported_sym(m, fn_n, root, path, fn_n, is_pub, sp)? { changed = true }
-                                            }
-                                        }
-                                        let nc = c.modules[tm].parsed.consts.len()
-                                        for ci in 0..nc {
-                                            if c.modules[tm].parsed.consts[ci].is_pub {
-                                                let cn = c.modules[tm].parsed.consts[ci].name.clone()
-                                                if c.add_imported_sym(m, cn, root, path, cn, is_pub, sp)? { changed = true }
-                                            }
-                                        }
-                                        // All scripts are implicitly public!
-                                        let ns = c.modules[tm].parsed.scripts.len()
-                                        for si in 0..ns {
-                                            let sn = c.modules[tm].parsed.scripts[si].name.clone()
-                                            if c.add_imported_sym(m, sn, root, path, sn, is_pub, sp)? { changed = true }
-                                        }
-                                        // Transitive `pub import` re-exported symbols & namespaces of `tm`
-                                        let nrs = c.modules[tm].imported_syms.len()
-                                        for rsi in 0..nrs {
-                                            if c.modules[tm].imported_syms[rsi].is_pub {
-                                                let ln = c.modules[tm].imported_syms[rsi].local_name.clone()
-                                                let rr = c.modules[tm].imported_syms[rsi].root
-                                                let sm = c.modules[tm].imported_syms[rsi].source_module.clone()
-                                                let on = c.modules[tm].imported_syms[rsi].orig_name.clone()
-                                                if c.add_imported_sym(m, ln, rr, sm, on, is_pub, sp)? { changed = true }
-                                            }
-                                        }
-                                        let nrn = c.modules[tm].namespaces.len()
-                                        for rni in 0..nrn {
-                                            if c.modules[tm].namespaces[rni].is_pub {
-                                                let al = c.modules[tm].namespaces[rni].alias.clone()
-                                                let nr = c.modules[tm].namespaces[rni].root
-                                                let fp = c.modules[tm].namespaces[rni].full_path.clone()
-                                                if c.add_namespace(m, al, nr, fp, is_pub, sp)? { changed = true }
+                            .None => match root {
+                                .Stdlib => {
+                                    for si in 0..c.stdlib.len() {
+                                        if c.stdlib[si].module == path {
+                                            let sname = c.stdlib[si].name.clone()
+                                            if c.add_imported_sym(m, sname, root, path, sname, is_pub, sp)? {
+                                                changed = true
                                             }
                                         }
                                     }
-                                    .None => {}
                                 }
+                                _ => {}
                             }
                         }
                     }
@@ -1501,59 +1502,55 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             // 6. Imported symbol (stdlib fn, module fn, const, or script)
             match c.find_imported_sym(m, vname) {
                 .Some((root, src_mod, orig)) => {
-                    match root {
-                        .Stdlib => {
-                            match c.find_stdlib_index(src_mod, orig) {
-                                .Some(si) => {
-                                    let (fty, _) = c.instantiate_std_fn(si)
+                    if root == .Stdlib {
+                        match c.find_stdlib_index(src_mod, orig) {
+                            .Some(si) => {
+                                let (fty, _) = c.instantiate_std_fn(si)
+                                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                c.modules[m].expr_meta[expr_id.to_u64()].target = .StdlibFn(si)
+                                return (fty, false)
+                            }
+                            .None => {}
+                        }
+                    }
+                    match c.find_module_by_path(src_mod) {
+                        .Some(tm) => {
+                            match c.lookup_const(tm, orig) {
+                                .Some(cidx) => {
+                                    let cty = c.modules[tm].const_tys[cidx.to_u64()]
+                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
+                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleConst(tm.to_u32(), cidx)
+                                    return (cty, false)
+                                }
+                                .None => {}
+                            }
+                            match c.lookup_module_fn(tm, orig) {
+                                .Some((_, fidx)) => {
+                                    let fty = c.instantiate_fn_sig(tm, fidx)
                                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .StdlibFn(si)
+                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleFn(tm.to_u32(), fidx)
+                                    return (fty, false)
+                                }
+                                .None => {}
+                            }
+                            match c.lookup_script(tm, orig) {
+                                .Some(sidx) => {
+                                    let ps = Vec.new<u32>()
+                                    for i in 0..c.modules[tm].script_param_tys[sidx.to_u64()].len() {
+                                        ps.push(c.modules[tm].script_param_tys[sidx.to_u64()][i])
+                                    }
+                                    for i in 0..c.modules[tm].script_ctx_tys[sidx.to_u64()].len() {
+                                        ps.push(c.modules[tm].script_ctx_tys[sidx.to_u64()][i])
+                                    }
+                                    let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
+                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(tm.to_u32(), sidx)
                                     return (fty, false)
                                 }
                                 .None => {}
                             }
                         }
-                        .Local | .External => {
-                            match c.find_module_by_path(src_mod) {
-                                .Some(tm) => {
-                                    match c.lookup_const(tm, orig) {
-                                        .Some(cidx) => {
-                                            let cty = c.modules[tm].const_tys[cidx.to_u64()]
-                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
-                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleConst(tm.to_u32(), cidx)
-                                            return (cty, false)
-                                        }
-                                        .None => {}
-                                    }
-                                    match c.lookup_module_fn(tm, orig) {
-                                        .Some((_, fidx)) => {
-                                            let fty = c.instantiate_fn_sig(tm, fidx)
-                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleFn(tm.to_u32(), fidx)
-                                            return (fty, false)
-                                        }
-                                        .None => {}
-                                    }
-                                    match c.lookup_script(tm, orig) {
-                                        .Some(sidx) => {
-                                            let ps = Vec.new<u32>()
-                                            for i in 0..c.modules[tm].script_param_tys[sidx.to_u64()].len() {
-                                                ps.push(c.modules[tm].script_param_tys[sidx.to_u64()][i])
-                                            }
-                                            for i in 0..c.modules[tm].script_ctx_tys[sidx.to_u64()].len() {
-                                                ps.push(c.modules[tm].script_ctx_tys[sidx.to_u64()][i])
-                                            }
-                                            let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
-                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(tm.to_u32(), sidx)
-                                            return (fty, false)
-                                        }
-                                        .None => {}
-                                    }
-                                }
-                                .None => {}
-                            }
-                        }
+                        .None => {}
                     }
                 }
                 .None => {}
@@ -1609,123 +1606,126 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             let maybe_ns = c.resolve_expr_namespace(m, target)
             match maybe_ns {
                 .Some((root, full_path)) => {
-                    match root {
-                        .Stdlib => {
-                            match c.find_stdlib_index(full_path, fname) {
-                                .Some(si) => {
-                                    let (fty, _) = c.instantiate_std_fn(si)
+                    if root == .Stdlib {
+                        match c.find_stdlib_index(full_path, fname) {
+                            .Some(si) => {
+                                let (fty, _) = c.instantiate_std_fn(si)
+                                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                c.modules[m].expr_meta[expr_id.to_u64()].target = .StdlibFn(si)
+                                return (fty, false)
+                            }
+                            .None => {}
+                        }
+                    }
+                    match c.find_module_by_path(full_path) {
+                        .Some(tm) => {
+                            match c.lookup_const(tm, fname) {
+                                .Some(cidx) => {
+                                    if !c.modules[tm].parsed.consts[cidx.to_u64()].is_pub {
+                                        fail .Error(Diag.new(span, "const `${fname}` in `${full_path}` is private"))
+                                    }
+                                    let cty = c.modules[tm].const_tys[cidx.to_u64()]
+                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
+                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleConst(tm.to_u32(), cidx)
+                                    return (cty, false)
+                                }
+                                .None => {}
+                            }
+                            match c.lookup_module_fn(tm, fname) {
+                                .Some((_, fidx)) => {
+                                    if !c.modules[tm].fn_sigs[fidx.to_u64()].is_pub {
+                                        fail .Error(Diag.new(span, "function `${fname}` in `${full_path}` is private"))
+                                    }
+                                    let fty = c.instantiate_fn_sig(tm, fidx)
                                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .StdlibFn(si)
+                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleFn(tm.to_u32(), fidx)
                                     return (fty, false)
                                 }
-                                .None => fail .Error(Diag.new(span, "unknown member `${fname}` in stdlib module `${full_path}`"))
+                                .None => {}
                             }
-                        }
-                        .Local | .External => {
-                            match c.find_module_by_path(full_path) {
-                                .Some(tm) => {
-                                    match c.lookup_const(tm, fname) {
-                                        .Some(cidx) => {
-                                            if !c.modules[tm].parsed.consts[cidx.to_u64()].is_pub {
-                                                fail .Error(Diag.new(span, "const `${fname}` in `${full_path}` is private"))
-                                            }
-                                            let cty = c.modules[tm].const_tys[cidx.to_u64()]
-                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
-                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleConst(tm.to_u32(), cidx)
-                                            return (cty, false)
-                                        }
-                                        .None => {}
+                            match c.lookup_script(tm, fname) {
+                                .Some(sidx) => {
+                                    let ps = Vec.new<u32>()
+                                    for i in 0..c.modules[tm].script_param_tys[sidx.to_u64()].len() {
+                                        ps.push(c.modules[tm].script_param_tys[sidx.to_u64()][i])
                                     }
-                                    match c.lookup_module_fn(tm, fname) {
-                                        .Some((_, fidx)) => {
-                                            if !c.modules[tm].fn_sigs[fidx.to_u64()].is_pub {
-                                                fail .Error(Diag.new(span, "function `${fname}` in `${full_path}` is private"))
-                                            }
-                                            let fty = c.instantiate_fn_sig(tm, fidx)
-                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleFn(tm.to_u32(), fidx)
-                                            return (fty, false)
-                                        }
-                                        .None => {}
+                                    for i in 0..c.modules[tm].script_ctx_tys[sidx.to_u64()].len() {
+                                        ps.push(c.modules[tm].script_ctx_tys[sidx.to_u64()][i])
                                     }
-                                    match c.lookup_script(tm, fname) {
-                                        .Some(sidx) => {
-                                            let ps = Vec.new<u32>()
-                                            for i in 0..c.modules[tm].script_param_tys[sidx.to_u64()].len() {
-                                                ps.push(c.modules[tm].script_param_tys[sidx.to_u64()][i])
+                                    let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
+                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(tm.to_u32(), sidx)
+                                    return (fty, false)
+                                }
+                                .None => {}
+                            }
+                            // Check `pub import` re-exported symbol on `tm`!
+                            match c.find_pub_imported_sym(tm, fname) {
+                                .Some((oroot, omod, oname)) => {
+                                    if oroot == .Stdlib {
+                                        match c.find_stdlib_index(omod, oname) {
+                                            .Some(si) => {
+                                                let (fty, _) = c.instantiate_std_fn(si)
+                                                c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                                c.modules[m].expr_meta[expr_id.to_u64()].target = .StdlibFn(si)
+                                                return (fty, false)
                                             }
-                                            for i in 0..c.modules[tm].script_ctx_tys[sidx.to_u64()].len() {
-                                                ps.push(c.modules[tm].script_ctx_tys[sidx.to_u64()][i])
-                                            }
-                                            let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
-                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(tm.to_u32(), sidx)
-                                            return (fty, false)
+                                            .None => {}
                                         }
-                                        .None => {}
                                     }
-                                    // Check `pub import` re-exported symbol on `tm`!
-                                    match c.find_pub_imported_sym(tm, fname) {
-                                        .Some((oroot, omod, oname)) => match oroot {
-                                            .Stdlib => match c.find_stdlib_index(omod, oname) {
-                                                .Some(si) => {
-                                                    let (fty, _) = c.instantiate_std_fn(si)
+                                    match c.find_module_by_path(omod) {
+                                        .Some(om) => {
+                                            match c.lookup_const(om, oname) {
+                                                .Some(cidx) => {
+                                                    let cty = c.modules[om].const_tys[cidx.to_u64()]
+                                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
+                                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleConst(om.to_u32(), cidx)
+                                                    return (cty, false)
+                                                }
+                                                .None => {}
+                                            }
+                                            match c.lookup_module_fn(om, oname) {
+                                                .Some((_, fidx)) => {
+                                                    let fty = c.instantiate_fn_sig(om, fidx)
                                                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .StdlibFn(si)
+                                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleFn(om.to_u32(), fidx)
                                                     return (fty, false)
                                                 }
                                                 .None => {}
                                             }
-                                            .Local | .External => match c.find_module_by_path(omod) {
-                                                .Some(om) => {
-                                                    match c.lookup_const(om, oname) {
-                                                        .Some(cidx) => {
-                                                            let cty = c.modules[om].const_tys[cidx.to_u64()]
-                                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
-                                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleConst(om.to_u32(), cidx)
-                                                            return (cty, false)
-                                                        }
-                                                        .None => {}
+                                            match c.lookup_script(om, oname) {
+                                                .Some(sidx) => {
+                                                    let ps = Vec.new<u32>()
+                                                    for i in 0..c.modules[om].script_param_tys[sidx.to_u64()].len() {
+                                                        ps.push(c.modules[om].script_param_tys[sidx.to_u64()][i])
                                                     }
-                                                    match c.lookup_module_fn(om, oname) {
-                                                        .Some((_, fidx)) => {
-                                                            let fty = c.instantiate_fn_sig(om, fidx)
-                                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .ModuleFn(om.to_u32(), fidx)
-                                                            return (fty, false)
-                                                        }
-                                                        .None => {}
+                                                    for i in 0..c.modules[om].script_ctx_tys[sidx.to_u64()].len() {
+                                                        ps.push(c.modules[om].script_ctx_tys[sidx.to_u64()][i])
                                                     }
-                                                    match c.lookup_script(om, oname) {
-                                                        .Some(sidx) => {
-                                                            let ps = Vec.new<u32>()
-                                                            for i in 0..c.modules[om].script_param_tys[sidx.to_u64()].len() {
-                                                                ps.push(c.modules[om].script_param_tys[sidx.to_u64()][i])
-                                                            }
-                                                            for i in 0..c.modules[om].script_ctx_tys[sidx.to_u64()].len() {
-                                                                ps.push(c.modules[om].script_ctx_tys[sidx.to_u64()][i])
-                                                            }
-                                                            let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
-                                                            c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
-                                                            c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(om.to_u32(), sidx)
-                                                            return (fty, false)
-                                                        }
-                                                        .None => {}
-                                                    }
+                                                    let fty = c.types.mk_fn(ps, TY_NASH_UNIT, true)
+                                                    c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
+                                                    c.modules[m].expr_meta[expr_id.to_u64()].target = .Script(om.to_u32(), sidx)
+                                                    return (fty, false)
                                                 }
                                                 .None => {}
                                             }
                                         }
                                         .None => {}
                                     }
-                                    // Modules are not first-class record values!
-                                    match c.find_pub_namespace(tm, fname) {
-                                        .Some(_) => fail .Error(Diag.new(span, "namespace `${fname}` in `${full_path}` is not a first-class value; access a member with `.` or type with `::`"))
-                                        .None => fail .Error(Diag.new(span, "unknown member `${fname}` in module `${full_path}`"))
-                                    }
                                 }
-                                .None => fail .Error(Diag.new(span, "module `${full_path}` not loaded"))
+                                .None => {}
                             }
+                            // Modules are not first-class record values!
+                            match c.find_pub_namespace(tm, fname) {
+                                .Some(_) => fail .Error(Diag.new(span, "namespace `${fname}` in `${full_path}` is not a first-class value; access a member with `.` or type with `::`"))
+                                .None => fail .Error(Diag.new(span, "unknown member `${fname}` in module `${full_path}`"))
+                            }
+                        }
+                        .None => {
+                            if root == .Stdlib {
+                                fail .Error(Diag.new(span, "unknown member `${fname}` in stdlib module `${full_path}`"))
+                            }
+                            fail .Error(Diag.new(span, "module `${full_path}` not loaded"))
                         }
                     }
                 }

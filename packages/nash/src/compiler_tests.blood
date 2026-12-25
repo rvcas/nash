@@ -355,7 +355,7 @@ test "multi-module 3-root imports (stdlib + ~/local + @external)" {
 
     let local_mod = "import @cardano/mini.{Pkh}\n\npub type Policy:\n  owner: Pkh\n  min_amount: Int\n"
 
-    let root_mod = "import (\n  bytes,\n  ~/policy.{Policy},\n  @cardano/mini.{MiniCtx},\n)\n\nscript check_policy(p: Policy)(ctx: MiniCtx):\n  assert ctx.signer == p.owner\n  assert ctx.amount >= p.min_amount\n"
+    let root_mod = "import (\n  bytes,\n  ~/policy.{Policy},\n  @cardano/mini.{MiniCtx},\n)\n\nscript check_policy(p: Policy, ctx: MiniCtx):\n  assert ctx.signer == p.owner\n  assert ctx.amount >= p.min_amount\n"
 
     let units = Vec.with_capacity<SourceUnit>(3)
     units.push(SourceUnit { module_path: "@cardano/mini", src: ext_mod })
@@ -455,9 +455,9 @@ test "Slotted E-Graph rewrites: VM constant folding, not-flip, Data<->Native can
 }
 
 test "semantic IR hash is invariant to comments, formatting, and local renames" {
-    let src_a = "script check_pos(owner: Bytes)(x: Int):\n  let threshold = 10\n  assert x > threshold\n"
-    let src_b = "-- refactored with comments and renamed locals\nscript check_pos(admin_pkh: Bytes)(amount: Int):\n  let min_val = 10\n  assert amount > min_val\n"
-    let src_c = "script check_pos(owner: Bytes)(x: Int):\n  let threshold = 11\n  assert x > threshold\n"
+    let src_a = "script check_pos(owner: Bytes, x: Int):\n  let threshold = 10\n  assert x > threshold\n"
+    let src_b = "-- refactored with comments and renamed locals\nscript check_pos(admin_pkh: Bytes, amount: Int):\n  let min_val = 10\n  assert amount > min_val\n"
+    let src_c = "script check_pos(owner: Bytes, x: Int):\n  let threshold = 11\n  assert x > threshold\n"
 
     let a = compile_source_scripts(src_a, CodegenOpts.release_balanced())?
     let b = compile_source_scripts(src_b, CodegenOpts.release_balanced())?
@@ -853,4 +853,51 @@ test \"pub import traversal\":
     assert(rejected)
 }
 
+test "bundled cardano stdlib (ScriptContext, ScriptInfo, Tx, mock_tx) and data.to_data" {
+    let src = "
+import (
+    cardano,
+    cardano.{PubKeyHash, ScriptContext, ScriptInfo},
+    data,
+    value,
+)
 
+type SpendDatum:
+    owner: PubKeyHash
+    min_lovelace: Int
+
+script spend_check(ctx: ScriptContext):
+    let? ScriptInfo::Spending(_, Option::Some(raw_datum)) = ctx.info
+    let? datum: SpendDatum = raw_datum
+    let tx = ctx.tx
+    assert datum.owner in tx.signatories
+    let owner_addr = cardano.pub_key_address(datum.owner)
+    assert some out in tx.outputs where
+        out.address == owner_addr and
+        out.value[#\"\", #\"\"] >= datum.min_lovelace
+
+test \"cardano ScriptContext end-to-end\":
+    let owner = PubKeyHash(#aa01)
+    let other = PubKeyHash(#bb02)
+    let datum = SpendDatum { owner: owner, min_lovelace: 2_000_000 }
+    let pay_out = cardano.mock_output(
+        cardano.pub_key_address(owner),
+        value.insert(#\"\", #\"\", 2_500_000, value.empty()),
+    )
+    let good_tx = cardano.mock_tx() { outputs: [pay_out], signatories: [owner] }
+    let good_ctx = cardano.spend_ctx(good_tx, data.to_data(datum), data.int(0))
+    assert holds(spend_check(good_ctx))
+
+    -- Unsigned fails
+    let bad_tx = good_tx { signatories: [other] }
+    let bad_ctx = cardano.spend_ctx(bad_tx, data.to_data(datum), data.int(0))
+    assert not holds(spend_check(bad_ctx))
+
+    -- Minting ScriptInfo fails Spending match
+    let mint_ctx = cardano.mint_ctx(good_tx, cardano::PolicyId(#cc03), data.int(0))
+    assert not holds(spend_check(mint_ctx))
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}

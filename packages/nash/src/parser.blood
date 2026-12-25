@@ -573,14 +573,8 @@ priv fn Parser.parse_script_decl(mut p: Parser) fails { CompileError } {
     let sp = p.span()
     let _ = p.expect(TK_KW_SCRIPT)?
     let ntok = p.expect(TK_LOWER_IDENT)?
-    let first_params = p.parse_param_list()?
+    let ctx_params = p.parse_param_list()?
     let script_params = Vec.new<Param>()
-    let ctx_params = first_params
-    // Support curried script parameters: `script vault(owner: PubKeyHash)(ctx: ScriptContext):`
-    if p.peek_kind() == TK_LPAREN {
-        script_params = move ctx_params
-        ctx_params = p.parse_param_list()?
-    }
     let _ = p.expect(TK_COLON)?
     let body = p.parse_suite()?
     p.module.scripts.push(ScriptDecl {
