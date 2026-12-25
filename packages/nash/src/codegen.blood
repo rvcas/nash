@@ -200,6 +200,1024 @@ priv fn Codegen.emit_case_pair(mut g: Codegen, pair_term: u32, body_lam2: u32) -
     g.ast.add_case(pair_term, brs)
 }
 
+/// Emit `force (chooseData d (delay constr_br) (delay map_br) (delay list_br) (delay i_br) (delay b_br))`.
+/// Safe against wrong-kind `Data` in CPS mode (`holds` / `opt` / `else`) without throwing UPLC `(error)`.
+priv fn Codegen.emit_choose_data(
+    mut g: Codegen,
+    d: u32,
+    constr_br: u32,
+    map_br: u32,
+    list_br: u32,
+    i_br: u32,
+    b_br: u32,
+) -> u32 {
+    let b = g.emit_builtin(uplc.BI_CHOOSE_DATA)
+    let t = g.ast.add_apply(b, d)
+    t = g.ast.add_apply(t, g.ast.add_delay(constr_br))
+    t = g.ast.add_apply(t, g.ast.add_delay(map_br))
+    t = g.ast.add_apply(t, g.ast.add_delay(list_br))
+    t = g.ast.add_apply(t, g.ast.add_delay(i_br))
+    t = g.ast.add_apply(t, g.ast.add_delay(b_br))
+    g.ast.add_force(t)
+}
+
+/// Short-circuiting boolean conjunction: `case a [false, b]`.
+priv fn Codegen.emit_and_bool(mut g: Codegen, a: u32, b: u32) -> u32 {
+    let f = g.emit_bool(false)
+    g.emit_case_bool(a, f, b)
+}
+
+/// Return a UPLC `Bool` checking exact list length `len(xs) == expected_len`.
+/// Note: CIP-0158 `dropList k xs` returns `[]` when `len(xs) <= k`, so for `expected_len >= 1`
+/// we drop `expected_len - 1` and verify there is strictly 1 remaining element (`cons _ nil`).
+priv fn Codegen.emit_check_list_len_bool(mut g: Codegen, xs: u32, expected_len: u64) -> u32 {
+    if expected_len == 0u64 {
+        let not_nil = g.ast.add_lam(g.ast.add_lam(g.emit_bool(false)))
+        return g.emit_case_list(xs, not_nil, g.emit_bool(true))
+    }
+    let tail_from_last = if expected_len == 1u64 {
+        xs
+    } else {
+        let k = g.emit_int((expected_len - 1u64).to_i64())
+        g.emit_app2(uplc.BI_DROP_LIST, k, xs)
+    }
+    // case tl [λ_ _. false, true]
+    let extra_lam = g.ast.add_lam(g.ast.add_lam(g.emit_bool(false)))
+    let tl_check = g.emit_case_list(g.ast.add_var(1u32), extra_lam, g.emit_bool(true))
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(tl_check))
+    g.emit_case_list(tail_from_last, cons_lam, g.emit_bool(false))
+}
+
+/// Emit `lo <= byte_term && byte_term <= hi` where `byte_term` is evaluated via a variable name.
+priv fn Codegen.emit_int_in_range(mut g: Codegen, val_term: u32, lo: i64, hi: i64) -> u32 {
+    let vname = "__ir_${std.text.show(g.env.len())}"
+    g.push_var(vname, TY_NASH_INT, .Native)
+    let v1 = g.ast.add_var(1u32)
+    let v2 = g.ast.add_var(1u32)
+    let ge = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.emit_int(lo), v1)
+    let le = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, v2, g.emit_int(hi))
+    let body = g.emit_and_bool(ge, le)
+    g.pop_vars(1u64)
+    g.ast.add_apply(g.ast.add_lam(body), val_term)
+}
+
+/// Check `bs[idx]` is in `[lo, hi]` assuming `idx` is already known to be `< len(bs)`.
+priv fn Codegen.emit_byte_at_in_range(mut g: Codegen, bs_name: str, idx_term: u32, lo: i64, hi: i64) -> u32 {
+    let bs_v = match g.lookup_env(bs_name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => return g.emit_bool(false)
+    }
+    let bv = g.emit_app2(uplc.BI_INDEX_BYTESTRING, bs_v, idx_term)
+    g.emit_int_in_range(bv, lo, hi)
+}
+
+priv fn Codegen.env_var(mut g: Codegen, name: str) -> u32 {
+    match g.lookup_env(name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => g.ast.add_error()
+    }
+}
+
+priv struct Utf8Loop {
+    pub bs_name: str,
+    pub len_name: str,
+    pub f_name: str,
+    pub i_name: str,
+}
+
+priv fn Codegen.emit_utf8_rec(mut g: Codegen, f_name: str, i_name: str, step: i64) -> u32 {
+    let fv1 = g.env_var(f_name)
+    let fv2 = g.env_var(f_name)
+    let iv = g.env_var(i_name)
+    let ni = g.emit_app2(uplc.BI_ADD_INTEGER, iv, g.emit_int(step))
+    g.ast.add_apply(g.ast.add_apply(fv1, fv2), ni)
+}
+
+priv fn Codegen.emit_utf8_seq(
+    mut g: Codegen,
+    ctx: Utf8Loop,
+    count: i64,
+    lo1: i64,
+    hi1: i64,
+) -> u32 {
+    let iv0 = g.env_var(ctx.i_name)
+    let lv = g.env_var(ctx.len_name)
+    let end_i = g.emit_app2(uplc.BI_ADD_INTEGER, iv0, g.emit_int(count))
+    let has = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, end_i, lv)
+    let acc = g.emit_utf8_rec(ctx.f_name, ctx.i_name, count)
+    let k = count - 1i64
+    while k >= 1i64 {
+        let ivk = g.env_var(ctx.i_name)
+        let idx = g.emit_app2(uplc.BI_ADD_INTEGER, ivk, g.emit_int(k))
+        let lo = if k == 1i64 { lo1 } else { 0x80i64 }
+        let hi = if k == 1i64 { hi1 } else { 0xBFi64 }
+        let c = g.emit_byte_at_in_range(ctx.bs_name, idx, lo, hi)
+        acc = g.emit_and_bool(c, acc)
+        k -= 1i64
+    }
+    g.emit_and_bool(has, acc)
+}
+
+/// Pure-UPLC RFC 3629 UTF-8 validator returning `Bool` without throwing `InvalidUtf8` in CPS mode.
+priv fn Codegen.emit_is_valid_utf8(mut g: Codegen, bs_term: u32) -> u32 {
+    let lvl = std.text.show(g.env.len())
+    let bs_name = "__ubs_${lvl}"
+    let len_name = "__ulen_${lvl}"
+    let f_name = "__uf_${lvl}"
+    let i_name = "__ui_${lvl}"
+    let b_name = "__ub0_${lvl}"
+    let ctx = Utf8Loop {
+        bs_name: bs_name.clone(),
+        len_name: len_name.clone(),
+        f_name: f_name.clone(),
+        i_name: i_name.clone(),
+    }
+
+    g.push_var(bs_name, TY_NASH_BYTES, .Native)
+    g.push_var(len_name, TY_NASH_INT, .Native)
+    g.push_var(f_name, TY_NASH_UNIT, .Native)
+    g.push_var(i_name, TY_NASH_INT, .Native)
+
+    // Done check: i >= len -> true
+    let done = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.env_var(len_name), g.env_var(i_name))
+
+    // Bind b0 = indexByteString bs i
+    let b0_val = g.emit_app2(uplc.BI_INDEX_BYTESTRING, g.env_var(bs_name), g.env_var(i_name))
+    g.push_var(b_name, TY_NASH_INT, .Native)
+
+    // 4-byte branches (checked backwards)
+    let r4_f4 = g.emit_utf8_seq(ctx, 4i64, 0x80i64, 0x8Fi64)
+    let eq_f4 = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0xF4i64))
+    let br_f4 = g.emit_case_bool(eq_f4, g.emit_bool(false), r4_f4)
+
+    let r4_f1_f3 = g.emit_utf8_seq(ctx, 4i64, 0x80i64, 0xBFi64)
+    let le_f3 = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0xF3i64))
+    let br_f1_f3 = g.emit_case_bool(le_f3, br_f4, r4_f1_f3)
+
+    let r4_f0 = g.emit_utf8_seq(ctx, 4i64, 0x90i64, 0xBFi64)
+    let eq_f0 = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0xF0i64))
+    let br_f0 = g.emit_case_bool(eq_f0, br_f1_f3, r4_f0)
+
+    // 3-byte branches
+    let r3_other = g.emit_utf8_seq(ctx, 3i64, 0x80i64, 0xBFi64)
+    let r3_ed = g.emit_utf8_seq(ctx, 3i64, 0x80i64, 0x9Fi64)
+    let r3_e0 = g.emit_utf8_seq(ctx, 3i64, 0xA0i64, 0xBFi64)
+    let eq_ed = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0xEDi64))
+    let br_3_ed = g.emit_case_bool(eq_ed, r3_other, r3_ed)
+    let eq_e0 = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0xE0i64))
+    let br_3_e0 = g.emit_case_bool(eq_e0, br_3_ed, r3_e0)
+    let le_ef = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0xEFi64))
+    let br_3 = g.emit_case_bool(le_ef, br_f0, br_3_e0)
+
+    // 2-byte branch (0xC2..=0xDF)
+    let r2 = g.emit_utf8_seq(ctx, 2i64, 0x80i64, 0xBFi64)
+    let le_df = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0xDFi64))
+    let br_2 = g.emit_case_bool(le_df, br_3, r2)
+
+    // Reject 0x80..=0xC1
+    let le_c1 = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0xC1i64))
+    let br_c1 = g.emit_case_bool(le_c1, br_2, g.emit_bool(false))
+
+    // Accept ASCII 0x00..=0x7F
+    let le_7f = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.env_var(b_name), g.emit_int(0x7Fi64))
+    let body_b0 = g.emit_case_bool(le_7f, br_c1, g.emit_utf8_rec(f_name, i_name, 1i64))
+
+    g.pop_vars(1u64) // b_name
+    let check_b0 = g.ast.add_apply(g.ast.add_lam(body_b0), b0_val)
+    let loop_body = g.emit_case_bool(done, check_b0, g.emit_bool(true))
+
+    g.pop_vars(2u64) // f_name, i_name
+    let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+    let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+    let run = g.ast.add_apply(g.ast.add_apply(fix, loop_fn), g.emit_int(0i64))
+    let len_val = g.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, g.ast.add_var(1u32))
+    let with_len = g.ast.add_apply(g.ast.add_lam(run), len_val)
+    g.pop_vars(2u64) // bs_name, len_name
+    g.ast.add_apply(g.ast.add_lam(with_len), bs_term)
+}
+
+/// Emit `2^127` as a UPLC integer expression (`2^62 * 2^62 * 8`).
+priv fn Codegen.emit_two_pow_127(mut g: Codegen) -> u32 {
+    let p62 = g.emit_int(4611686018427387904i64)
+    let p62_b = g.emit_int(4611686018427387904i64)
+    let p124 = g.emit_app2(uplc.BI_MULTIPLY_INTEGER, p62, p62_b)
+    g.emit_app2(uplc.BI_MULTIPLY_INTEGER, p124, g.emit_int(8i64))
+}
+
+/// Pure-UPLC CIP-0153 `unValueData` precondition check returning `Bool` without throwing in CPS mode.
+/// Checks: outer `Map` of strictly ascending `B <= 32B` keys -> non-empty inner `Map` of strictly
+/// ascending `B <= 32B` keys -> non-zero `I` in `[-2^127, 2^127 - 1]`.
+priv fn Codegen.emit_is_valid_value_data(mut g: Codegen, d_name: str) -> u32 {
+    let dv = match g.lookup_env(d_name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => return g.emit_bool(false)
+    }
+    let lvl = std.text.show(g.env.len())
+
+    // Helper: validate inner token map (non-empty list of (B<=32B strictly asc, I != 0 in I128))
+    let of_name = "__vof_${lvl}"
+    let oxs_name = "__voxs_${lvl}"
+    let ohp_name = "__vohp_${lvl}"
+    let opk_name = "__vopk_${lvl}"
+    let op_name = "__vop_${lvl}"
+    let otl_name = "__votl_${lvl}"
+    let ok_name = "__vok_${lvl}"
+    let ov_name = "__vov_${lvl}"
+    let okb_name = "__vokb_${lvl}"
+
+    g.push_var(of_name, TY_NASH_UNIT, .Native)
+    g.push_var(oxs_name, TY_NASH_DATA, .DataPairList)
+    g.push_var(ohp_name, TY_NASH_BOOL, .Native)
+    g.push_var(opk_name, TY_NASH_BYTES, .Native)
+
+    g.push_var(op_name, TY_NASH_DATA, .Native)
+    g.push_var(otl_name, TY_NASH_DATA, .DataPairList)
+    g.push_var(ok_name, TY_NASH_DATA, .RawData)
+    g.push_var(ov_name, TY_NASH_DATA, .RawData)
+
+    let ok_v = g.ast.add_var(2u32)
+    let okb_val = g.emit_app1(uplc.BI_UN_B_DATA, ok_v)
+    g.push_var(okb_name, TY_NASH_BYTES, .Native)
+
+    // Key check: len <= 32 && (!has_prev || prev_key < cur_key)
+    let cur_k1 = g.ast.add_var(1u32)
+    let len_ok = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, cur_k1), g.emit_int(32i64))
+    let hp_v = match g.lookup_env(ohp_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let pk_v = match g.lookup_env(opk_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let cur_k2 = g.ast.add_var(1u32)
+    let asc_ok = g.emit_case_bool(hp_v, g.emit_bool(true), g.emit_app2(uplc.BI_LESS_THAN_BYTESTRING, pk_v, cur_k2))
+
+    // Inner token map loop on `ov`
+    let inner_map_check = {
+        let ov_v = match g.lookup_env(ov_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let if_name = "__vif_${lvl}"
+        let ixs_name = "__vixs_${lvl}"
+        let ihp_name = "__vihp_${lvl}"
+        let ipk_name = "__vipk_${lvl}"
+        let ip_name = "__vip_${lvl}"
+        let itl_name = "__vitl_${lvl}"
+        let ik_name = "__vik_${lvl}"
+        let iv_name = "__viv_${lvl}"
+        let ikb_name = "__vikb_${lvl}"
+        let iq_name = "__viq_${lvl}"
+
+        g.push_var(if_name, TY_NASH_UNIT, .Native)
+        g.push_var(ixs_name, TY_NASH_DATA, .DataPairList)
+        g.push_var(ihp_name, TY_NASH_BOOL, .Native)
+        g.push_var(ipk_name, TY_NASH_BYTES, .Native)
+
+        g.push_var(ip_name, TY_NASH_DATA, .Native)
+        g.push_var(itl_name, TY_NASH_DATA, .DataPairList)
+        g.push_var(ik_name, TY_NASH_DATA, .RawData)
+        g.push_var(iv_name, TY_NASH_DATA, .RawData)
+
+        let ik_v = g.ast.add_var(2u32)
+        let ikb_val = g.emit_app1(uplc.BI_UN_B_DATA, ik_v)
+        g.push_var(ikb_name, TY_NASH_BYTES, .Native)
+
+        let ilen_ok = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.emit_app1(uplc.BI_LENGTH_OF_BYTESTRING, g.ast.add_var(1u32)), g.emit_int(32i64))
+        let ihp_v = match g.lookup_env(ihp_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let ipk_v = match g.lookup_env(ipk_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let iasc_ok = g.emit_case_bool(ihp_v, g.emit_bool(true), g.emit_app2(uplc.BI_LESS_THAN_BYTESTRING, ipk_v, g.ast.add_var(1u32)))
+
+        // Quantity check: I && qty != 0 && -2^127 <= qty && qty <= 2^127 - 1
+        let iv_v = match g.lookup_env(iv_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let iq_val = g.emit_app1(uplc.BI_UN_I_DATA, iv_v)
+        g.push_var(iq_name, TY_NASH_INT, .Native)
+        let iq_nz = g.emit_case_bool(g.emit_app2(uplc.BI_EQUALS_INTEGER, g.ast.add_var(1u32), g.emit_int(0i64)), g.emit_bool(true), g.emit_bool(false))
+        let min128 = g.emit_app2(uplc.BI_SUBTRACT_INTEGER, g.emit_int(0i64), g.emit_two_pow_127())
+        let max128 = g.emit_app2(uplc.BI_SUBTRACT_INTEGER, g.emit_two_pow_127(), g.emit_int(1i64))
+        let ge_min = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, min128, g.ast.add_var(1u32))
+        let le_max = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.ast.add_var(1u32), max128)
+        let if1 = match g.lookup_env(if_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let if2 = match g.lookup_env(if_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let itl_v = match g.lookup_env(itl_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let ikb_v = match g.lookup_env(ikb_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let irec = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(if1, if2), itl_v), g.emit_bool(true)), ikb_v)
+        let iq_rest = g.emit_and_bool(le_max, irec)
+        let iq_rest2 = g.emit_and_bool(ge_min, iq_rest)
+        let iq_ok = g.emit_and_bool(iq_nz, iq_rest2)
+        g.pop_vars(1u64) // iq_name
+        let i_qty_br = g.ast.add_apply(g.ast.add_lam(iq_ok), iq_val)
+        let iv_v2 = match g.lookup_env(iv_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let iv_chk = g.emit_choose_data(iv_v2, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), i_qty_br, g.emit_bool(false))
+        let ik_rest = g.emit_and_bool(iasc_ok, iv_chk)
+        let ik_all = g.emit_and_bool(ilen_ok, ik_rest)
+        g.pop_vars(1u64) // ikb_name
+        let ik_b_br = g.ast.add_apply(g.ast.add_lam(ik_all), ikb_val)
+        let ik_v2 = match g.lookup_env(ik_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        let ik_chk = g.emit_choose_data(ik_v2, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), ik_b_br)
+        let ip_lam = g.ast.add_lam(g.ast.add_lam(ik_chk))
+        let icons_body = g.emit_case_pair(g.ast.add_var(2u32), ip_lam)
+        g.pop_vars(4u64) // ip, itl, ik, iv
+        let icons_lam = g.ast.add_lam(g.ast.add_lam(icons_body))
+        let iloop_body = g.emit_case_list(g.ast.add_var(3u32), icons_lam, g.emit_bool(true))
+        g.pop_vars(4u64) // if, ixs, ihp, ipk
+        let iloop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(iloop_body))))
+        let ifix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        let inner_list = g.emit_app1(uplc.BI_UN_MAP_DATA, ov_v)
+        let il_name = "__vil_${lvl}"
+        g.push_var(il_name, TY_NASH_DATA, .DataElemList)
+        let non_empty = g.ast.add_lam(g.ast.add_lam(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(ifix, iloop_fn), g.ast.add_var(3u32)), g.emit_bool(false)), g.emit_bytes(Vec.new<u8>()))))
+        let il_chk = g.emit_case_list(g.ast.add_var(1u32), non_empty, g.emit_bool(false))
+        g.pop_vars(1u64)
+        let inner_m_br = g.ast.add_apply(g.ast.add_lam(il_chk), inner_list)
+        let ov_v2 = match g.lookup_env(ov_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+        g.emit_choose_data(ov_v2, g.emit_bool(false), inner_m_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+    }
+
+    let of1 = match g.lookup_env(of_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let of2 = match g.lookup_env(of_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let otl_v = match g.lookup_env(otl_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let okb_v = match g.lookup_env(okb_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let orec = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(of1, of2), otl_v), g.emit_bool(true)), okb_v)
+    let ok_r1 = g.emit_and_bool(inner_map_check, orec)
+    let ok_r2 = g.emit_and_bool(asc_ok, ok_r1)
+    let ok_all = g.emit_and_bool(len_ok, ok_r2)
+    g.pop_vars(1u64) // okb_name
+    let ok_b_br = g.ast.add_apply(g.ast.add_lam(ok_all), okb_val)
+    let ok_v2 = match g.lookup_env(ok_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let ok_chk = g.emit_choose_data(ok_v2, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), ok_b_br)
+    let op_lam = g.ast.add_lam(g.ast.add_lam(ok_chk))
+    let ocons_body = g.emit_case_pair(g.ast.add_var(2u32), op_lam)
+    g.pop_vars(4u64) // op, otl, ok, ov
+    let ocons_lam = g.ast.add_lam(g.ast.add_lam(ocons_body))
+    let oloop_body = g.emit_case_list(g.ast.add_var(3u32), ocons_lam, g.emit_bool(true))
+    g.pop_vars(4u64) // of, oxs, ohp, opk
+    let oloop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(oloop_body))))
+    let ofix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+    let outer_map_br = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(ofix, oloop_fn), g.emit_app1(uplc.BI_UN_MAP_DATA, dv)), g.emit_bool(false)), g.emit_bytes(Vec.new<u8>()))
+    let dv2 = match g.lookup_env(d_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    g.emit_choose_data(dv2, g.emit_bool(false), outer_map_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+}
+
+priv fn Codegen.is_data_ty(g: Codegen, ty: u32) -> bool {
+    let r = g.prog.types.resolve(ty)
+    match g.prog.types.tys[r.to_u64()] {
+        .Data => true
+        _ => false
+    }
+}
+
+priv fn visited_contains(visited: [u32], did: u32) -> bool {
+    for i in 0..visited.len() {
+        if visited[i] == did {
+            return true
+        }
+    }
+    false
+}
+
+priv struct ValidateRec {
+    pub did: u32,
+    pub fn_name: str,
+}
+
+priv fn find_validate_rec(recs: [ValidateRec], did: u32) -> Option<str> {
+    for i in 0..recs.len() {
+        if recs[i].did == did {
+            return .Some(recs[i].fn_name.clone())
+        }
+    }
+    .None
+}
+
+priv fn Codegen.ty_reaches_did(
+    g: Codegen,
+    ty: u32,
+    target_did: u32,
+    active_recs: [ValidateRec],
+    mut seen: Vec<u32>,
+) -> bool {
+    let u = g.prog.types.underlying(ty)
+    match g.prog.types.tys[u.to_u64()] {
+        .List(e) | .Option(e) | .Array(e) => g.ty_reaches_did(e, target_did, active_recs, mut seen)
+        .Pair(a, b) | .Map(a, b) => {
+            g.ty_reaches_did(a, target_did, active_recs, mut seen)
+                || g.ty_reaches_did(b, target_did, active_recs, mut seen)
+        }
+        .Named(did, _) => {
+            if did == target_did {
+                return true
+            }
+            if find_validate_rec(active_recs, did).is_some() || visited_contains(seen, did) {
+                return false
+            }
+            seen.push(did)
+            g.def_reaches_did(did, target_did, active_recs, mut seen)
+        }
+        _ => false
+    }
+}
+
+priv fn Codegen.def_reaches_did(
+    g: Codegen,
+    did: u32,
+    target_did: u32,
+    active_recs: [ValidateRec],
+    mut seen: Vec<u32>,
+) -> bool {
+    match g.prog.types.defs[did.to_u64()].kind {
+        .Distinct(base) => g.ty_reaches_did(base, target_did, active_recs, mut seen)
+        .Record(fields) => {
+            let ftys = Vec.with_capacity<u32>(fields.len())
+            for i in 0..fields.len() { ftys.push(fields[i].ty) }
+            for i in 0..ftys.len() {
+                if g.ty_reaches_did(ftys[i], target_did, active_recs, mut seen) {
+                    return true
+                }
+            }
+            false
+        }
+        .Enum(vars) => {
+            let ftys = Vec.new<u32>()
+            for vi in 0..vars.len() {
+                for fi in 0..vars[vi].fields.len() {
+                    ftys.push(vars[vi].fields[fi].ty)
+                }
+            }
+            for i in 0..ftys.len() {
+                if g.ty_reaches_did(ftys[i], target_did, active_recs, mut seen) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Emit a shallow `Data` shape-check returning `Option<BoolTerm>` (`.None` means no check needed,
+/// e.g. `@trusted` types or `Data`).
+/// - Untrusted `Record` (`DefaultConstr`): validates `Constr`, tag `0`, exact arity `nf`.
+/// - Untrusted `Record` (`ListLayout`): validates `List`, exact length `nf`.
+/// - Untrusted `Record` (`Transparent`): delegates shape check to field 0's type (cycle-guarded).
+/// - Untrusted `Enum`: validates `Constr`, tag in `0..num_variants`, exact variant arity.
+/// - `Option<E>` / `Pair<A, B>` / `Bool` / `Unit` / `List<E>` / `Map<K, V>`: validates outer shape.
+/// In CPS mode (`is_cps == true`), uses `chooseData` + `unConstrData` so malformed `Data` never throws `(error)`.
+priv fn Codegen.emit_check_data_shape_bool(
+    mut g: Codegen,
+    d_name: str,
+    ty: u32,
+    is_cps: bool,
+    mut visited: Vec<u32>,
+) -> Option<u32> {
+    let dv = match g.lookup_env(d_name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => return .Some(g.emit_bool(false))
+    }
+    let u = g.prog.types.underlying(ty)
+    match g.prog.types.tys[u.to_u64()] {
+        .Int => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(true), g.emit_bool(false)))
+        .Bytes => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(true)))
+        .String => {
+            if is_cps {
+                let bs = g.emit_app1(uplc.BI_UN_B_DATA, dv)
+                let ok_utf8 = g.emit_is_valid_utf8(bs)
+                return .Some(g.emit_choose_data(g.env_var(d_name), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), ok_utf8))
+            }
+            let bs = g.emit_app1(uplc.BI_UN_B_DATA, dv)
+            let dec = g.emit_app1(uplc.BI_DECODE_UTF8, bs)
+            .Some(g.ast.add_apply(g.ast.add_lam(g.emit_bool(true)), dec))
+        }
+        .Value => {
+            if is_cps {
+                return .Some(g.emit_is_valid_value_data(d_name))
+            }
+            let uv = g.emit_app1(uplc.BI_UN_VALUE_DATA, dv)
+            .Some(g.ast.add_apply(g.ast.add_lam(g.emit_bool(true)), uv))
+        }
+        .Bool => {
+            let arities = Vec.with_capacity<u64>(2)
+            arities.push(0u64)
+            arities.push(0u64)
+            .Some(g.emit_check_constr_arities_bool(d_name, arities, is_cps))
+        }
+        .Unit => {
+            let arities = Vec.with_capacity<u64>(1)
+            arities.push(0u64)
+            .Some(g.emit_check_constr_arities_bool(d_name, arities, is_cps))
+        }
+        .Option(_) => {
+            let arities = Vec.with_capacity<u64>(2)
+            arities.push(1u64)
+            arities.push(0u64)
+            .Some(g.emit_check_constr_arities_bool(d_name, arities, is_cps))
+        }
+        .Pair(_, _) => {
+            let arities = Vec.with_capacity<u64>(1)
+            arities.push(2u64)
+            .Some(g.emit_check_constr_arities_bool(d_name, arities, is_cps))
+        }
+        .List(_) => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(true), g.emit_bool(false), g.emit_bool(false)))
+        .Map(_, _) => .Some(g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(true), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false)))
+        .Named(did, _) => {
+            if g.prog.types.defs[did.to_u64()].is_trusted {
+                return .None
+            }
+            if visited_contains(visited, did) {
+                return .None
+            }
+            let layout = g.prog.types.defs[did.to_u64()].layout
+            match g.prog.types.defs[did.to_u64()].kind {
+                .Record(fields) => {
+                    if layout == .Transparent {
+                        if fields.is_empty() {
+                            return .None
+                        }
+                        let inner_ty = fields[0].ty
+                        visited.push(did)
+                        let res = g.emit_check_data_shape_bool(d_name, inner_ty, is_cps, mut visited)
+                        let _ = visited.pop() catch { NotFound => 0u32 }
+                        return res
+                    }
+                    let nf = fields.len()
+                    if layout == .ListLayout {
+                        if is_cps {
+                            let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, dv)
+                            let lchk = g.emit_check_list_len_bool(ls, nf)
+                            let dv2 = match g.lookup_env(d_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+                            return .Some(g.emit_choose_data(dv2, g.emit_bool(false), g.emit_bool(false), lchk, g.emit_bool(false), g.emit_bool(false)))
+                        }
+                        let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, dv)
+                        return .Some(g.emit_check_list_len_bool(ls, nf))
+                    }
+                    let arities = Vec.with_capacity<u64>(1)
+                    arities.push(nf)
+                    .Some(g.emit_check_constr_arities_bool(d_name, arities, is_cps))
+                }
+                .Enum(vars) => {
+                    let arities = Vec.with_capacity<u64>(vars.len())
+                    for i in 0..vars.len() {
+                        arities.push(vars[i].fields.len())
+                    }
+                    .Some(g.emit_check_constr_arities_bool(d_name, arities, is_cps))
+                }
+                .Distinct(base) => {
+                    visited.push(did)
+                    let res = g.emit_check_data_shape_bool(d_name, base, is_cps, mut visited)
+                    let _ = visited.pop() catch { NotFound => 0u32 }
+                    res
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Emit a `Bool` checking that `d_name` is `Constr(tag, fields)` with `0 <= tag < arities.len()`
+/// and `len(fields) == arities[tag]`. Uses 1-step UPLC 1.2 `case Data` in direct mode, and
+/// non-throwing `chooseData` + `unConstrData` in CPS mode.
+priv fn Codegen.emit_check_constr_arities_bool(
+    mut g: Codegen,
+    d_name: str,
+    arities: [u64],
+    is_cps: bool,
+) -> u32 {
+    let nv = arities.len()
+    if nv == 0u64 {
+        return g.emit_bool(false)
+    }
+    let dv = match g.lookup_env(d_name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => return g.emit_bool(false)
+    }
+    if !is_cps {
+        let brs = Vec.with_capacity<u32>(nv)
+        for vi in 0..nv {
+            let chk = g.emit_check_list_len_bool(g.ast.add_var(1u32), arities[vi])
+            brs.push(g.ast.add_lam(chk))
+        }
+        return g.ast.add_case(dv, brs)
+    }
+    // CPS: chooseData d (case (unConstrData d) [λtag fields. ...]) false false false false
+    let lvl = std.text.show(g.env.len())
+    let tname = "__ctag_${lvl}"
+    let fname = "__cfields_${lvl}"
+    g.push_var(tname, TY_NASH_INT, .Native)
+    g.push_var(fname, TY_NASH_DATA, .DataElemList)
+    let chain = g.emit_bool(false)
+    let vi = nv
+    while vi > 0u64 {
+        vi -= 1u64
+        let tv = g.ast.add_var(2u32)
+        let fv = g.ast.add_var(1u32)
+        let eq = g.emit_app2(uplc.BI_EQUALS_INTEGER, tv, g.emit_int(vi.to_i64()))
+        let len_ok = g.emit_check_list_len_bool(fv, arities[vi])
+        chain = g.emit_case_bool(eq, chain, len_ok)
+    }
+    g.pop_vars(2u64)
+    let pair_lam = g.ast.add_lam(g.ast.add_lam(chain))
+    let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
+    let dv2 = match g.lookup_env(d_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+}
+
+/// Emit a recursive validator returning `Bool` over a `List<Data>` (every element validated as `elem_ty`).
+priv fn Codegen.emit_validate_list_elems_bool(
+    mut g: Codegen,
+    xs_name: str,
+    elem_ty: u32,
+    mut rec_fns: Vec<ValidateRec>,
+    use_cps: bool,
+) -> u32 {
+    let xs_v = match g.lookup_env(xs_name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => return g.emit_bool(false)
+    }
+    let eu = g.prog.types.underlying(elem_ty)
+    match g.prog.types.tys[eu.to_u64()] {
+        .Data => return g.emit_bool(true)
+        _ => {}
+    }
+    let lvl = std.text.show(g.env.len())
+    let f_name = "__vlf_${lvl}"
+    let l_name = "__vll_${lvl}"
+    let h_name = "__vlh_${lvl}"
+    let t_name = "__vlt_${lvl}"
+    g.push_var(f_name, TY_NASH_UNIT, .Native)
+    g.push_var(l_name, TY_NASH_DATA, .DataElemList)
+    g.push_var(h_name, elem_ty, .RawData)
+    g.push_var(t_name, TY_NASH_DATA, .DataElemList)
+    let hd_ok = g.emit_validate_data_bool(h_name, elem_ty, mut rec_fns, use_cps)
+    let fv1 = match g.lookup_env(f_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let fv2 = match g.lookup_env(f_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let tv = match g.lookup_env(t_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let rec = g.ast.add_apply(g.ast.add_apply(fv1, fv2), tv)
+    let cons_body = g.emit_and_bool(hd_ok, rec)
+    g.pop_vars(2u64)
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+    let loop_body = g.emit_case_list(g.ast.add_var(1u32), cons_lam, g.emit_bool(true))
+    g.pop_vars(2u64)
+    let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+    let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+    g.ast.add_apply(g.ast.add_apply(fix, loop_fn), xs_v)
+}
+
+/// Emit a recursive validator returning `Bool` over a `List<Pair<Data, Data>>`.
+priv fn Codegen.emit_validate_map_pairs_bool(
+    mut g: Codegen,
+    xs_name: str,
+    key_ty: u32,
+    val_ty: u32,
+    mut rec_fns: Vec<ValidateRec>,
+    use_cps: bool,
+) -> u32 {
+    let xs_v = match g.lookup_env(xs_name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => return g.emit_bool(false)
+    }
+    let ku = g.prog.types.underlying(key_ty)
+    let vu = g.prog.types.underlying(val_ty)
+    let k_any = match g.prog.types.tys[ku.to_u64()] { .Data => true, _ => false }
+    let v_any = match g.prog.types.tys[vu.to_u64()] { .Data => true, _ => false }
+    if k_any && v_any {
+        return g.emit_bool(true)
+    }
+    let lvl = std.text.show(g.env.len())
+    let f_name = "__vmf_${lvl}"
+    let l_name = "__vml_${lvl}"
+    let p_name = "__vmp_${lvl}"
+    let t_name = "__vmt_${lvl}"
+    let k_name = "__vmk_${lvl}"
+    let v_name = "__vmv_${lvl}"
+    g.push_var(f_name, TY_NASH_UNIT, .Native)
+    g.push_var(l_name, TY_NASH_DATA, .DataPairList)
+    g.push_var(p_name, TY_NASH_DATA, .Native)
+    g.push_var(t_name, TY_NASH_DATA, .DataPairList)
+    g.push_var(k_name, key_ty, .RawData)
+    g.push_var(v_name, val_ty, .RawData)
+    let fv1 = match g.lookup_env(f_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let fv2 = match g.lookup_env(f_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let tv = match g.lookup_env(t_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+    let step = g.ast.add_apply(g.ast.add_apply(fv1, fv2), tv)
+    if !v_any {
+        let v_ok = g.emit_validate_data_bool(v_name, val_ty, mut rec_fns, use_cps)
+        step = g.emit_and_bool(v_ok, step)
+    }
+    if !k_any {
+        let k_ok = g.emit_validate_data_bool(k_name, key_ty, mut rec_fns, use_cps)
+        step = g.emit_and_bool(k_ok, step)
+    }
+    g.pop_vars(2u64) // k, v
+    let pair_lam = g.ast.add_lam(g.ast.add_lam(step))
+    let cons_body = g.emit_case_pair(g.ast.add_var(2u32), pair_lam)
+    g.pop_vars(2u64) // p, t
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+    let loop_body = g.emit_case_list(g.ast.add_var(1u32), cons_lam, g.emit_bool(true))
+    g.pop_vars(2u64) // f, l
+    let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+    let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+    g.ast.add_apply(g.ast.add_apply(fix, loop_fn), xs_v)
+}
+
+/// Validate exact field count AND recursively validate every element of a `List<Data>` against `ftys[idx..]`.
+priv fn Codegen.emit_validate_data_fields_bool(
+    mut g: Codegen,
+    xs_name: str,
+    ftys: [u32],
+    idx: u64,
+    mut rec_fns: Vec<ValidateRec>,
+    use_cps: bool,
+) -> u32 {
+    let xs_v = match g.lookup_env(xs_name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => return g.emit_bool(false)
+    }
+    if idx >= ftys.len() {
+        let extra = g.ast.add_lam(g.ast.add_lam(g.emit_bool(false)))
+        return g.emit_case_list(xs_v, extra, g.emit_bool(true))
+    }
+    let fty = ftys[idx]
+    let lvl = std.text.show(g.env.len())
+    let h_name = "__vfh_${lvl}"
+    let t_name = "__vft_${lvl}"
+    g.push_var(h_name, fty, .RawData)
+    g.push_var(t_name, TY_NASH_DATA, .DataElemList)
+    let rest_ok = g.emit_validate_data_fields_bool(t_name, ftys, idx + 1u64, mut rec_fns, use_cps)
+    let fu = g.prog.types.underlying(fty)
+    let is_data = match g.prog.types.tys[fu.to_u64()] { .Data => true, _ => false }
+    let cons_body = if is_data {
+        rest_ok
+    } else {
+        let hd_ok = g.emit_validate_data_bool(h_name, fty, mut rec_fns, use_cps)
+        g.emit_and_bool(hd_ok, rest_ok)
+    }
+    g.pop_vars(2u64)
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+    g.emit_case_list(xs_v, cons_lam, g.emit_bool(false))
+}
+
+/// Emit body of a `Named(did)` validator against `d_name` (inlined for non-recursive types,
+/// or wrapped inside a UPLC self-application fixpoint for cyclic/recursive types).
+priv fn Codegen.emit_validate_named_def_bool(
+    mut g: Codegen,
+    d_name: str,
+    did: u32,
+    mut rec_fns: Vec<ValidateRec>,
+    use_cps: bool,
+) -> u32 {
+    let dv = g.env_var(d_name)
+    let layout = g.prog.types.defs[did.to_u64()].layout
+    match g.prog.types.defs[did.to_u64()].kind {
+        .Distinct(base) => g.emit_validate_data_bool(d_name, base, mut rec_fns, use_cps)
+        .Record(fields) => {
+            let ftys = Vec.with_capacity<u32>(fields.len())
+            for i in 0..fields.len() { ftys.push(fields[i].ty) }
+            if layout == .Transparent {
+                if ftys.is_empty() {
+                    g.emit_bool(true)
+                } else {
+                    g.emit_validate_data_bool(d_name, ftys[0], mut rec_fns, use_cps)
+                }
+            } else if layout == .ListLayout {
+                let lvl = std.text.show(g.env.len())
+                let lname = "__vrl_${lvl}"
+                g.push_var(lname, TY_NASH_DATA, .DataElemList)
+                let body = g.emit_validate_data_fields_bool(lname, ftys, 0u64, mut rec_fns, use_cps)
+                g.pop_vars(1u64)
+                let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, dv)
+                let l_br = g.ast.add_apply(g.ast.add_lam(body), ls)
+                let dv2 = g.env_var(d_name)
+                g.emit_choose_data(dv2, g.emit_bool(false), g.emit_bool(false), l_br, g.emit_bool(false), g.emit_bool(false))
+            } else {
+                let lvl = std.text.show(g.env.len())
+                let tname = "__vrt_${lvl}"
+                let fname = "__vrf_${lvl}"
+                g.push_var(tname, TY_NASH_INT, .Native)
+                g.push_var(fname, TY_NASH_DATA, .DataElemList)
+                let tag_ok = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.ast.add_var(2u32), g.emit_int(0i64))
+                let fs_ok = g.emit_validate_data_fields_bool(fname, ftys, 0u64, mut rec_fns, use_cps)
+                let body = g.emit_and_bool(tag_ok, fs_ok)
+                g.pop_vars(2u64)
+                let pair_lam = g.ast.add_lam(g.ast.add_lam(body))
+                let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
+                let dv2 = g.env_var(d_name)
+                g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+            }
+        }
+        .Enum(vars) => {
+            let nv = vars.len()
+            if nv == 0u64 {
+                g.emit_bool(false)
+            } else {
+                let vftys = Vec.with_capacity<Vec<u32>>(nv)
+                for vi in 0..nv {
+                    let ft = Vec.with_capacity<u32>(vars[vi].fields.len())
+                    for fi in 0..vars[vi].fields.len() { ft.push(vars[vi].fields[fi].ty) }
+                    vftys.push(ft)
+                }
+                let lvl = std.text.show(g.env.len())
+                let tname = "__vet_${lvl}"
+                let fname = "__vef_${lvl}"
+                g.push_var(tname, TY_NASH_INT, .Native)
+                g.push_var(fname, TY_NASH_DATA, .DataElemList)
+                let chain = g.emit_bool(false)
+                let vi = nv
+                while vi > 0u64 {
+                    vi -= 1u64
+                    let tv = g.env_var(tname)
+                    let eq = g.emit_app2(uplc.BI_EQUALS_INTEGER, tv, g.emit_int(vi.to_i64()))
+                    let fs_ok = g.emit_validate_data_fields_bool(fname, vftys[vi], 0u64, mut rec_fns, use_cps)
+                    chain = g.emit_case_bool(eq, chain, fs_ok)
+                }
+                g.pop_vars(2u64)
+                let pair_lam = g.ast.add_lam(g.ast.add_lam(chain))
+                let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
+                let dv2 = g.env_var(d_name)
+                g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+            }
+        }
+    }
+}
+
+/// Real recursive CBOR `Data` validator returning UPLC `Bool` for `validate(d)`.
+/// Validates tags, layouts, exact arity, and ALL fields (including unread fields and `@trusted` types).
+/// For recursive/cyclic types, emits a UPLC self-application fixpoint so nested values are validated
+/// to arbitrary depth; non-recursive types stay flat and inline with zero fixpoint overhead.
+priv fn Codegen.emit_validate_data_bool(
+    mut g: Codegen,
+    d_name: str,
+    ty: u32,
+    mut rec_fns: Vec<ValidateRec>,
+    use_cps: bool,
+) -> u32 {
+    let dv = match g.lookup_env(d_name) {
+        .Some((db, _, _, _)) => g.ast.add_var(db)
+        .None => return g.emit_bool(false)
+    }
+    let u = g.prog.types.underlying(ty)
+    match g.prog.types.tys[u.to_u64()] {
+        .Data => g.emit_bool(true)
+        .Int => g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(true), g.emit_bool(false))
+        .Bytes => g.emit_choose_data(dv, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(true))
+        .String => {
+            if use_cps {
+                let bs = g.emit_app1(uplc.BI_UN_B_DATA, dv)
+                let ok = g.emit_is_valid_utf8(bs)
+                let dv2 = g.env_var(d_name)
+                return g.emit_choose_data(dv2, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), ok)
+            }
+            let bs = g.emit_app1(uplc.BI_UN_B_DATA, dv)
+            let dec = g.emit_app1(uplc.BI_DECODE_UTF8, bs)
+            g.ast.add_apply(g.ast.add_lam(g.emit_bool(true)), dec)
+        }
+        .Value => {
+            if use_cps {
+                return g.emit_is_valid_value_data(d_name)
+            }
+            let uv = g.emit_app1(uplc.BI_UN_VALUE_DATA, dv)
+            g.ast.add_apply(g.ast.add_lam(g.emit_bool(true)), uv)
+        }
+        .Bool => {
+            let arities = Vec.with_capacity<u64>(2)
+            arities.push(0u64)
+            arities.push(0u64)
+            g.emit_check_constr_arities_bool(d_name, arities, true)
+        }
+        .Unit => {
+            let arities = Vec.with_capacity<u64>(1)
+            arities.push(0u64)
+            g.emit_check_constr_arities_bool(d_name, arities, true)
+        }
+        .List(elem_ty) => {
+            let lvl = std.text.show(g.env.len())
+            let lname = "__vdl_${lvl}"
+            g.push_var(lname, TY_NASH_DATA, .DataElemList)
+            let body = g.emit_validate_list_elems_bool(lname, elem_ty, mut rec_fns, use_cps)
+            g.pop_vars(1u64)
+            let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, dv)
+            let l_br = g.ast.add_apply(g.ast.add_lam(body), ls)
+            let dv2 = g.env_var(d_name)
+            g.emit_choose_data(dv2, g.emit_bool(false), g.emit_bool(false), l_br, g.emit_bool(false), g.emit_bool(false))
+        }
+        .Map(key_ty, val_ty) => {
+            let lvl = std.text.show(g.env.len())
+            let mname = "__vdm_${lvl}"
+            g.push_var(mname, TY_NASH_DATA, .DataPairList)
+            let body = g.emit_validate_map_pairs_bool(mname, key_ty, val_ty, mut rec_fns, use_cps)
+            g.pop_vars(1u64)
+            let ms = g.emit_app1(uplc.BI_UN_MAP_DATA, dv)
+            let m_br = g.ast.add_apply(g.ast.add_lam(body), ms)
+            let dv2 = g.env_var(d_name)
+            g.emit_choose_data(dv2, g.emit_bool(false), m_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+        }
+        .Pair(a_ty, b_ty) => {
+            let ftys = Vec.with_capacity<u32>(2)
+            ftys.push(a_ty)
+            ftys.push(b_ty)
+            let lvl = std.text.show(g.env.len())
+            let tname = "__vpt_${lvl}"
+            let fname = "__vpf_${lvl}"
+            g.push_var(tname, TY_NASH_INT, .Native)
+            g.push_var(fname, TY_NASH_DATA, .DataElemList)
+            let tag_ok = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.ast.add_var(2u32), g.emit_int(0i64))
+            let fs_ok = g.emit_validate_data_fields_bool(fname, ftys, 0u64, mut rec_fns, use_cps)
+            let body = g.emit_and_bool(tag_ok, fs_ok)
+            g.pop_vars(2u64)
+            let pair_lam = g.ast.add_lam(g.ast.add_lam(body))
+            let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
+            let dv2 = g.env_var(d_name)
+            g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+        }
+        .Option(inner_ty) => {
+            let some_ftys = Vec.with_capacity<u32>(1)
+            some_ftys.push(inner_ty)
+            let none_ftys = Vec.new<u32>()
+            let lvl = std.text.show(g.env.len())
+            let tname = "__vot_${lvl}"
+            let fname = "__vof_${lvl}"
+            g.push_var(tname, TY_NASH_INT, .Native)
+            g.push_var(fname, TY_NASH_DATA, .DataElemList)
+            let is_1 = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.ast.add_var(2u32), g.emit_int(1i64))
+            let none_ok = g.emit_validate_data_fields_bool(fname, none_ftys, 0u64, mut rec_fns, use_cps)
+            let br1 = g.emit_case_bool(is_1, g.emit_bool(false), none_ok)
+            let is_0 = g.emit_app2(uplc.BI_EQUALS_INTEGER, g.ast.add_var(2u32), g.emit_int(0i64))
+            let some_ok = g.emit_validate_data_fields_bool(fname, some_ftys, 0u64, mut rec_fns, use_cps)
+            let body = g.emit_case_bool(is_0, br1, some_ok)
+            g.pop_vars(2u64)
+            let pair_lam = g.ast.add_lam(g.ast.add_lam(body))
+            let c_br = g.emit_case_pair(g.emit_app1(uplc.BI_UN_CONSTR_DATA, dv), pair_lam)
+            let dv2 = g.env_var(d_name)
+            g.emit_choose_data(dv2, c_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+        }
+        .Named(did, _) => {
+            match find_validate_rec(rec_fns, did) {
+                .Some(fn_name) => {
+                    let f1 = g.env_var(fn_name)
+                    let f2 = g.env_var(fn_name)
+                    return g.ast.add_apply(g.ast.add_apply(f1, f2), dv)
+                }
+                .None => {}
+            }
+            let seen = Vec.new<u32>()
+            let is_rec = g.def_reaches_did(did, did, rec_fns, mut seen)
+            if is_rec {
+                let lvl = std.text.show(g.env.len())
+                let f_name = "__vr_${std.text.show(did)}_${lvl}"
+                let a_name = "__va_${std.text.show(did)}_${lvl}"
+                g.push_var(f_name, TY_NASH_UNIT, .Native)
+                g.push_var(a_name, ty, .RawData)
+                rec_fns.push(ValidateRec { did, fn_name: f_name })
+                let body = g.emit_validate_named_def_bool(a_name, did, mut rec_fns, use_cps)
+                let _ = rec_fns.pop() catch { NotFound => ValidateRec { did: 0u32, fn_name: "" } }
+                g.pop_vars(2u64)
+                let loop_fn = g.ast.add_lam(g.ast.add_lam(body))
+                let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+                return g.ast.add_apply(g.ast.add_apply(fix, loop_fn), dv)
+            }
+            g.emit_validate_named_def_bool(d_name, did, mut rec_fns, use_cps)
+        }
+        _ => g.emit_bool(true)
+    }
+}
+
+/// Validate a Nash runtime term `(val_term, val_ty, val_repr)` returning UPLC `Bool`.
+priv fn Codegen.emit_validate_value_bool(
+    mut g: Codegen,
+    val_term: u32,
+    val_ty: u32,
+    val_repr: ValRepr,
+    use_cps: bool,
+) -> u32 {
+    let lvl = std.text.show(g.env.len())
+    let rec_fns = Vec.new<ValidateRec>()
+    match val_repr {
+        .RawData => {
+            let vname = "__vd_${lvl}"
+            g.push_var(vname, val_ty, .RawData)
+            let ok = g.emit_validate_data_bool(vname, val_ty, mut rec_fns, use_cps)
+            g.pop_vars(1u64)
+            g.ast.add_apply(g.ast.add_lam(ok), val_term)
+        }
+        .DataElemList => {
+            let elem_ty = match g.prog.types.tys[g.prog.types.underlying(val_ty).to_u64()] {
+                .List(e) => e
+                _ => TY_NASH_DATA
+            }
+            let vname = "__vdl_${lvl}"
+            g.push_var(vname, val_ty, .DataElemList)
+            let ok = g.emit_validate_list_elems_bool(vname, elem_ty, mut rec_fns, use_cps)
+            g.pop_vars(1u64)
+            g.ast.add_apply(g.ast.add_lam(ok), val_term)
+        }
+        .DataPairList => {
+            let (kt, vt) = match g.prog.types.tys[g.prog.types.underlying(val_ty).to_u64()] {
+                .Map(k, v) => (k, v)
+                _ => (TY_NASH_DATA, TY_NASH_DATA)
+            }
+            let vname = "__vdm_${lvl}"
+            g.push_var(vname, val_ty, .DataPairList)
+            let ok = g.emit_validate_map_pairs_bool(vname, kt, vt, mut rec_fns, use_cps)
+            g.pop_vars(1u64)
+            g.ast.add_apply(g.ast.add_lam(ok), val_term)
+        }
+        .Native => {
+            // Native values are already typed by Nash; still force evaluation strictly.
+            g.ast.add_apply(g.ast.add_lam(g.emit_bool(true)), val_term)
+        }
+    }
+}
+
 /// Emit `dropList n xs` (omitted when `n == 0`!) followed by 1-step `case [λhd tl. hd, (error)]`.
 priv fn Codegen.emit_list_nth(mut g: Codegen, xs: u32, n: u64, err_msg: str) -> u32 {
     let list_term = if n == 0u64 {
@@ -511,36 +1529,20 @@ priv fn Codegen.emit_bind_pat(
             let bname = name.clone()
             let target_ty = g.prog.modules[m].pat_tys[pat_id.to_u64()]
             // Typed Data decode (`let? datum: Pool = raw_data`):
-            // Keep `datum` as `RawData` so all subsequent projections stay zero-copy!
-            // If `target_ty` is a non-@trusted single-constructor Record, validate its tag now!
-            let bound_repr = scrut_repr
-            let bound_term = scrut
-            if ann_te != NO_NODE && scrut_repr == .RawData {
-                let tu = g.prog.types.underlying(target_ty)
-                match g.prog.types.tys[tu.to_u64()] {
-                    .Int => {
-                        bound_term = g.emit_app1(uplc.BI_UN_I_DATA, scrut)
-                        bound_repr = .Native
-                    }
-                    .Bytes => {
-                        bound_term = g.emit_app1(uplc.BI_UN_B_DATA, scrut)
-                        bound_repr = .Native
-                    }
-                    .Value => {
-                        bound_term = g.emit_app1(uplc.BI_UN_VALUE_DATA, scrut)
-                        bound_repr = .Native
-                    }
-                    _ => {
-                        // Keep Record/Enum/List as RawData for sparse zero-copy projection!
-                        bound_repr = .RawData
-                    }
-                }
+            // - `@trusted` types: 0 extra instructions, keep zero-copy `RawData`.
+            // - Untrusted records/enums: validate tag/layout + exact arity, keep `RawData`.
+            // - Primitives (`Int`, `Bytes`, `String`, `Value`, `Bool`, `Unit`): decode to `Native`.
+            if ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty) {
+                let scopy = Vec.with_capacity<u32>(cont_stmts.len())
+                for i in 0..cont_stmts.len() { scopy.push(cont_stmts[i]) }
+                let tail = BindTail.Cont(PatCont.StmtChain { stmts: scopy, from: cont_from })
+                return g.emit_bind_typed_data(bname, target_ty, scrut, tail, "", on_fail_msg)?
             }
-            g.push_var(bname, target_ty, bound_repr)
+            g.push_var(bname, target_ty, scrut_repr)
             let (body, brepr) = g.emit_stmt_chain(cont_stmts, cont_from)?
             g.pop_vars(1u64)
             let lam = g.ast.add_lam(body)
-            (g.ast.add_apply(lam, bound_term), brepr)
+            (g.ast.add_apply(lam, scrut), brepr)
         }
         .Pair { fst, snd, span: _ } => {
             let (p_term, _) = g.ensure_native(scrut, scrut_ty, scrut_repr)
@@ -658,6 +1660,25 @@ priv enum PatCont {
     ExprBodyCps { body: u32, res_ty: u32, k_ok: str, k_fail: str },
 }
 
+priv fn clone_pat_cont(cont: PatCont) -> PatCont {
+    match cont {
+        .StmtChain { stmts, from } => {
+            let sc = Vec.with_capacity<u32>(stmts.len())
+            for i in 0..stmts.len() { sc.push(stmts[i]) }
+            .StmtChain { stmts: sc, from }
+        }
+        .StmtChainCps { stmts, from, k_ok, k_fail, res_ty } => {
+            let sc = Vec.with_capacity<u32>(stmts.len())
+            for i in 0..stmts.len() { sc.push(stmts[i]) }
+            .StmtChainCps { stmts: sc, from, k_ok: k_ok.clone(), k_fail: k_fail.clone(), res_ty }
+        }
+        .ExprBody { body, res_ty } => .ExprBody { body, res_ty }
+        .ExprBodyCps { body, res_ty, k_ok, k_fail } => {
+            .ExprBodyCps { body, res_ty, k_ok: k_ok.clone(), k_fail: k_fail.clone() }
+        }
+    }
+}
+
 priv fn Codegen.emit_pat_fail(mut g: Codegen, fail_var: str, err_msg: str) -> u32 {
     if fail_var != "" {
         return g.emit_cps_fail(fail_var)
@@ -679,6 +1700,267 @@ priv fn Codegen.emit_pat_cont(mut g: Codegen, cont: PatCont) -> (u32, ValRepr) f
         .ExprBodyCps { body, res_ty, k_ok, k_fail } => {
             let t = g.emit_cps(body, k_ok, k_fail, res_ty)?
             (t, .Native)
+        }
+    }
+}
+
+priv enum BindTail {
+    Cont(PatCont),
+    Work { work: Vec<PatWork>, next_widx: u64, cont: PatCont },
+}
+
+priv fn Codegen.emit_bind_tail(
+    mut g: Codegen,
+    tail: BindTail,
+    fail_var: str,
+    err_msg: str,
+) -> (u32, ValRepr) fails { CompileError } {
+    match tail {
+        .Cont(cont) => g.emit_pat_cont(cont)?
+        .Work { work, next_widx, cont } => g.emit_pat_work(work, next_widx, cont, fail_var, err_msg)?
+    }
+}
+
+/// Tight direct-mode single-constructor Record check:
+/// 1-step UPLC 1.2 `case d [λfields. ...]` verifying exact arity `nf` via `dropList (nf-1)` + `case`,
+/// jumping straight to `tail` with `bname` kept as zero-copy `RawData`.
+priv fn Codegen.emit_direct_record_check_and_tail(
+    mut g: Codegen,
+    bname: str,
+    nf: u64,
+    tail: BindTail,
+    err_msg: str,
+) -> (u32, ValRepr) fails { CompileError } {
+    let d_var = g.env_var(bname)
+    let lvl = std.text.show(g.env.len())
+    g.push_var("__cf_${lvl}", TY_NASH_DATA, .DataElemList)
+    let fields_v = g.ast.add_var(1u32)
+    let (checked, brepr) = if nf == 0u64 {
+        let (ok_body, r) = g.emit_bind_tail(tail, "", err_msg)?
+        let extra_lam = g.ast.add_lam(g.ast.add_lam(g.emit_fail(err_msg)))
+        (g.emit_case_list(fields_v, extra_lam, ok_body), r)
+    } else {
+        let tail_last = if nf == 1u64 {
+            fields_v
+        } else {
+            let k = g.emit_int((nf - 1u64).to_i64())
+            g.emit_app2(uplc.BI_DROP_LIST, k, fields_v)
+        }
+        let nil_fail = g.emit_fail(err_msg)
+        g.push_var("__chd_${lvl}", TY_NASH_DATA, .RawData)
+        g.push_var("__ctl_${lvl}", TY_NASH_DATA, .DataElemList)
+        let (ok_body, r) = g.emit_bind_tail(tail, "", err_msg)?
+        let extra_lam = g.ast.add_lam(g.ast.add_lam(g.emit_fail(err_msg)))
+        let c_tl = g.emit_case_list(g.ast.add_var(1u32), extra_lam, ok_body)
+        g.pop_vars(2u64)
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(c_tl))
+        (g.emit_case_list(tail_last, cons_lam, nil_fail), r)
+    }
+    g.pop_vars(1u64)
+    let brs = Vec.with_capacity<u32>(1)
+    brs.push(g.ast.add_lam(checked))
+    (g.ast.add_case(d_var, brs), brepr)
+}
+
+/// Shared typed `RawData` binding emitter for all 3 `Bind` sites (`emit_bind_pat`, `emit_pat_work`,
+/// `emit_bind_pat_cps`).
+priv fn Codegen.emit_bind_typed_data(
+    mut g: Codegen,
+    bname: str,
+    target_ty: u32,
+    scrut: u32,
+    tail: BindTail,
+    fail_var: str,
+    err_msg: str,
+) -> (u32, ValRepr) fails { CompileError } {
+    let is_cps = fail_var != ""
+    let tu = g.prog.types.underlying(target_ty)
+    let lvl = std.text.show(g.env.len())
+    match g.prog.types.tys[tu.to_u64()] {
+        .Int => {
+            if !is_cps {
+                let bound = g.emit_app1(uplc.BI_UN_I_DATA, scrut)
+                g.push_var(bname, target_ty, .Native)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), bound), brepr)
+            }
+            let dv_name = "__dv_${lvl}"
+            g.push_var(dv_name, TY_NASH_DATA, .RawData)
+            let fail_t = g.emit_cps_fail(fail_var)
+            g.push_var(bname, target_ty, .Native)
+            let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+            g.pop_vars(1u64)
+            let ok_br = g.ast.add_apply(g.ast.add_lam(body), g.emit_app1(uplc.BI_UN_I_DATA, g.env_var(dv_name)))
+            let chosen = g.emit_choose_data(g.env_var(dv_name), fail_t, fail_t, fail_t, ok_br, fail_t)
+            g.pop_vars(1u64)
+            (g.ast.add_apply(g.ast.add_lam(chosen), scrut), brepr)
+        }
+        .Bytes => {
+            if !is_cps {
+                let bound = g.emit_app1(uplc.BI_UN_B_DATA, scrut)
+                g.push_var(bname, target_ty, .Native)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), bound), brepr)
+            }
+            let dv_name = "__dv_${lvl}"
+            g.push_var(dv_name, TY_NASH_DATA, .RawData)
+            let fail_t = g.emit_cps_fail(fail_var)
+            g.push_var(bname, target_ty, .Native)
+            let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+            g.pop_vars(1u64)
+            let ok_br = g.ast.add_apply(g.ast.add_lam(body), g.emit_app1(uplc.BI_UN_B_DATA, g.env_var(dv_name)))
+            let chosen = g.emit_choose_data(g.env_var(dv_name), fail_t, fail_t, fail_t, fail_t, ok_br)
+            g.pop_vars(1u64)
+            (g.ast.add_apply(g.ast.add_lam(chosen), scrut), brepr)
+        }
+        .String => {
+            if !is_cps {
+                let bound = g.emit_app1(uplc.BI_DECODE_UTF8, g.emit_app1(uplc.BI_UN_B_DATA, scrut))
+                g.push_var(bname, target_ty, .Native)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), bound), brepr)
+            }
+            let dv_name = "__dv_${lvl}"
+            let bs_name = "__dbs_${lvl}"
+            g.push_var(dv_name, TY_NASH_DATA, .RawData)
+            let fail_outer = g.emit_cps_fail(fail_var)
+            g.push_var(bs_name, TY_NASH_BYTES, .Native)
+            let fail_utf8 = g.emit_cps_fail(fail_var)
+            let valid = g.emit_is_valid_utf8(g.env_var(bs_name))
+            g.push_var(bname, target_ty, .Native)
+            let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+            g.pop_vars(1u64)
+            let ok_br = g.ast.add_apply(g.ast.add_lam(body), g.emit_app1(uplc.BI_DECODE_UTF8, g.env_var(bs_name)))
+            let checked_bs = g.emit_case_bool(valid, fail_utf8, ok_br)
+            g.pop_vars(1u64) // bs_name
+            let b_br = g.ast.add_apply(g.ast.add_lam(checked_bs), g.emit_app1(uplc.BI_UN_B_DATA, g.env_var(dv_name)))
+            let chosen = g.emit_choose_data(g.env_var(dv_name), fail_outer, fail_outer, fail_outer, fail_outer, b_br)
+            g.pop_vars(1u64) // dv_name
+            (g.ast.add_apply(g.ast.add_lam(chosen), scrut), brepr)
+        }
+        .Value => {
+            if !is_cps {
+                let bound = g.emit_app1(uplc.BI_UN_VALUE_DATA, scrut)
+                g.push_var(bname, target_ty, .Native)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), bound), brepr)
+            }
+            let dv_name = "__dv_${lvl}"
+            g.push_var(dv_name, TY_NASH_DATA, .RawData)
+            let valid = g.emit_is_valid_value_data(dv_name)
+            let fail_t = g.emit_cps_fail(fail_var)
+            g.push_var(bname, target_ty, .Native)
+            let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+            g.pop_vars(1u64)
+            let ok_br = g.ast.add_apply(g.ast.add_lam(body), g.emit_app1(uplc.BI_UN_VALUE_DATA, g.env_var(dv_name)))
+            let checked = g.emit_case_bool(valid, fail_t, ok_br)
+            g.pop_vars(1u64)
+            (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
+        }
+        .Bool => {
+            let dv_name = "__dv_${lvl}"
+            g.push_var(dv_name, TY_NASH_DATA, .RawData)
+            let visited = Vec.new<u32>()
+            let chk = g.emit_check_data_shape_bool(dv_name, target_ty, is_cps, mut visited)
+            let fail_t = g.emit_pat_fail(fail_var, err_msg)
+            g.push_var(bname, target_ty, .Native)
+            let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+            g.pop_vars(1u64)
+            let brs = Vec.with_capacity<u32>(2)
+            brs.push(g.ast.add_lam(g.emit_bool(false)))
+            brs.push(g.ast.add_lam(g.emit_bool(true)))
+            let decoded = g.ast.add_case(g.env_var(dv_name), brs)
+            let ok_br = g.ast.add_apply(g.ast.add_lam(body), decoded)
+            let checked = match chk {
+                .Some(cond) => g.emit_case_bool(cond, fail_t, ok_br)
+                .None => ok_br
+            }
+            g.pop_vars(1u64)
+            (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
+        }
+        .Unit => {
+            let dv_name = "__dv_${lvl}"
+            g.push_var(dv_name, TY_NASH_DATA, .RawData)
+            let visited = Vec.new<u32>()
+            let chk = g.emit_check_data_shape_bool(dv_name, target_ty, is_cps, mut visited)
+            let fail_t = g.emit_pat_fail(fail_var, err_msg)
+            g.push_var(bname, target_ty, .Native)
+            let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+            g.pop_vars(1u64)
+            let ok_br = g.ast.add_apply(g.ast.add_lam(body), g.emit_unit())
+            let checked = match chk {
+                .Some(cond) => g.emit_case_bool(cond, fail_t, ok_br)
+                .None => ok_br
+            }
+            g.pop_vars(1u64)
+            (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
+        }
+        .Named(did, _) => {
+            if g.prog.types.defs[did.to_u64()].is_trusted {
+                // @trusted: elide upfront tag and arity checks (0 extra instructions).
+                g.push_var(bname, target_ty, .RawData)
+                let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), scrut), brepr)
+            }
+            let layout = g.prog.types.defs[did.to_u64()].layout
+            let direct_rec_nf: Option<u64> = match g.prog.types.defs[did.to_u64()].kind {
+                .Record(fields) => {
+                    if layout == .DefaultConstr && !is_cps {
+                        .Some(fields.len())
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+            match direct_rec_nf {
+                .Some(nf) => {
+                    g.push_var(bname, target_ty, .RawData)
+                    let (checked, brepr) = g.emit_direct_record_check_and_tail(bname, nf, tail, err_msg)?
+                    g.pop_vars(1u64)
+                    return (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
+                }
+                .None => {}
+            }
+            g.push_var(bname, target_ty, .RawData)
+            let visited = Vec.new<u32>()
+            let chk = g.emit_check_data_shape_bool(bname, target_ty, is_cps, mut visited)
+            let (checked, brepr) = match chk {
+                .Some(cond) => {
+                    let fail_t = g.emit_pat_fail(fail_var, err_msg)
+                    let (body, r) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                    (g.emit_case_bool(cond, fail_t, body), r)
+                }
+                .None => g.emit_bind_tail(tail, fail_var, err_msg)?
+            }
+            g.pop_vars(1u64)
+            (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
+        }
+        .List(_) | .Map(_, _) | .Option(_) | .Pair(_, _) => {
+            g.push_var(bname, target_ty, .RawData)
+            let visited = Vec.new<u32>()
+            let chk = g.emit_check_data_shape_bool(bname, target_ty, is_cps, mut visited)
+            let (checked, brepr) = match chk {
+                .Some(cond) => {
+                    let fail_t = g.emit_pat_fail(fail_var, err_msg)
+                    let (body, r) = g.emit_bind_tail(tail, fail_var, err_msg)?
+                    (g.emit_case_bool(cond, fail_t, body), r)
+                }
+                .None => g.emit_bind_tail(tail, fail_var, err_msg)?
+            }
+            g.pop_vars(1u64)
+            (g.ast.add_apply(g.ast.add_lam(checked), scrut), brepr)
+        }
+        _ => {
+            g.push_var(bname, target_ty, .RawData)
+            let (body, brepr) = g.emit_bind_tail(tail, fail_var, err_msg)?
+            g.pop_vars(1u64)
+            (g.ast.add_apply(g.ast.add_lam(body), scrut), brepr)
         }
     }
 }
@@ -734,30 +2016,15 @@ priv fn Codegen.emit_pat_work(
         .Bind { name, ty: ann_te, span: _ } => {
             let bname = name.clone()
             let target_ty = g.prog.modules[m].pat_tys[pat_id.to_u64()]
-            let bound_repr = scrut_repr
-            let bound_term = scrut_var
-            if ann_te != NO_NODE && scrut_repr == .RawData {
-                let tu = g.prog.types.underlying(target_ty)
-                match g.prog.types.tys[tu.to_u64()] {
-                    .Int => {
-                        bound_term = g.emit_app1(uplc.BI_UN_I_DATA, scrut_var)
-                        bound_repr = .Native
-                    }
-                    .Bytes => {
-                        bound_term = g.emit_app1(uplc.BI_UN_B_DATA, scrut_var)
-                        bound_repr = .Native
-                    }
-                    .Value => {
-                        bound_term = g.emit_app1(uplc.BI_UN_VALUE_DATA, scrut_var)
-                        bound_repr = .Native
-                    }
-                    _ => { bound_repr = .RawData }
-                }
+            if ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty) {
+                let next_work = clone_pat_work(work)
+                let tail = BindTail.Work { work: next_work, next_widx: widx + 1u64, cont: clone_pat_cont(cont) }
+                return g.emit_bind_typed_data(bname, target_ty, scrut_var, tail, fail_var, err_msg)?
             }
-            g.push_var(bname, target_ty, bound_repr)
+            g.push_var(bname, target_ty, scrut_repr)
             let (rest, brepr) = g.emit_pat_work(work, widx + 1u64, cont, fail_var, err_msg)?
             g.pop_vars(1u64)
-            (g.ast.add_apply(g.ast.add_lam(rest), bound_term), brepr)
+            (g.ast.add_apply(g.ast.add_lam(rest), scrut_var), brepr)
         }
         .IntLit { value, span: _ } => {
             let (sn, _) = g.ensure_native(scrut_var, TY_NASH_INT, scrut_repr)
@@ -2717,7 +3984,13 @@ priv fn Codegen.emit_call_expr(
             return (g.ast.add_apply(g.ast.add_apply(lam, kok_lam), kf_thunk), .Native)
         }
         .Prelude(2u8) => return (g.emit_fail("line ${std.text.show(span.line)}: explicit fail()"), .Native)
-        .Prelude(3u8) => return (g.emit_unit(), .Native)
+        .Prelude(3u8) => {
+            let arg_ty = g.prog.modules[m].expr_meta[args[0].to_u64()].ty
+            let (arg_t, arg_r) = g.emit_expr(args[0])?
+            let ok_b = g.emit_validate_value_bool(arg_t, arg_ty, arg_r, false)
+            let fail_t = g.emit_fail("line ${std.text.show(span.line)}: validate() failed")
+            return (g.emit_case_bool(ok_b, fail_t, g.emit_unit()), .Native)
+        }
         .Prelude(4u8) => {
             // Compile-time `script_bytes(target_script)`: compiles dependency script in DAG order
             // (rejecting cycles statically!) and splices its Flat bytes as a literal Bytes constant.
@@ -3318,6 +4591,31 @@ priv fn Codegen.emit_cps(
             let _ = span
             match meta.target {
                 .Prelude(2u8) => g.emit_cps_fail(k_fail)
+                .Prelude(3u8) => {
+                    let arg_meta = g.prog.modules[m].expr_meta[acopy[0].to_u64()]
+                    let arg_ty = arg_meta.ty
+                    if !arg_meta.failable {
+                        let (arg_t, arg_r) = g.emit_expr(acopy[0])?
+                        let ok_b = g.emit_validate_value_bool(arg_t, arg_ty, arg_r, true)
+                        let fail_t = g.emit_cps_fail(k_fail)
+                        let ok_t = g.emit_cps_ok(k_ok, g.emit_unit())
+                        return g.emit_case_bool(ok_b, fail_t, ok_t)
+                    }
+                    let val_repr = g.infer_cps_val_repr(acopy[0], arg_ty)
+                    let lvl = std.text.show(g.env.len())
+                    g.push_var("__cps_vv_${lvl}", arg_ty, val_repr)
+                    let ok_b = g.emit_validate_value_bool(g.ast.add_var(1u32), arg_ty, val_repr, true)
+                    let fail_t = g.emit_cps_fail(k_fail)
+                    let ok_t = g.emit_cps_ok(k_ok, g.emit_unit())
+                    let k_val_body = g.emit_case_bool(ok_b, fail_t, ok_t)
+                    g.pop_vars(1u64)
+                    let k_val_lam = g.ast.add_lam(k_val_body)
+                    let k_val = "__cps_ok_${std.text.show(g.env.len())}"
+                    g.push_var(k_val, TY_NASH_UNIT, .Native)
+                    let arg_cps = g.emit_cps(acopy[0], k_val, k_fail, arg_ty)?
+                    g.pop_vars(1u64)
+                    g.ast.add_apply(g.ast.add_lam(arg_cps), k_val_lam)
+                }
                 .Prelude(0u8) | .Prelude(1u8) => {
                     // Nested `holds(...)` or `opt(...)` is itself total (never fails)!
                     let (t, r) = g.emit_expr(expr_id)?
@@ -3352,7 +4650,11 @@ priv fn Codegen.emit_cps(
                     let ret_ty = g.prog.modules[tm].fn_sigs[fidx.to_u64()].ret_ty
                     let body_id = g.prog.modules[tm].parsed.fns[fidx.to_u64()].body
                     for i in 0..np {
-                        g.push_var(pnames[i], ptys[i], .Native)
+                        let pr = match g.prog.types.tys[g.prog.types.underlying(ptys[i]).to_u64()] {
+                            .Data => ValRepr.RawData
+                            _ => ValRepr.Native
+                        }
+                        g.push_var(pnames[i], ptys[i], pr)
                     }
                     let body_cps = g.emit_cps(body_id, k_ok, k_fail, ret_ty)?
                     g.pop_vars(np)
@@ -3669,32 +4971,23 @@ priv fn Codegen.emit_bind_pat_cps(
         .Bind { name, ty: ann_te, span: _ } => {
             let bname = name.clone()
             let target_ty = g.prog.modules[m].pat_tys[pat_id.to_u64()]
-            let bound_repr = scrut_repr
-            let bound_term = scrut
-            if ann_te != NO_NODE && scrut_repr == .RawData {
-                let tu = g.prog.types.underlying(target_ty)
-                match g.prog.types.tys[tu.to_u64()] {
-                    .Int => {
-                        bound_term = g.emit_app1(uplc.BI_UN_I_DATA, scrut)
-                        bound_repr = .Native
-                    }
-                    .Bytes => {
-                        bound_term = g.emit_app1(uplc.BI_UN_B_DATA, scrut)
-                        bound_repr = .Native
-                    }
-                    .Value => {
-                        bound_term = g.emit_app1(uplc.BI_UN_VALUE_DATA, scrut)
-                        bound_repr = .Native
-                    }
-                    _ => {
-                        bound_repr = .RawData
-                    }
-                }
+            if ann_te != NO_NODE && scrut_repr == .RawData && g.is_data_ty(scrut_ty) {
+                let scopy = Vec.with_capacity<u32>(cont_stmts.len())
+                for i in 0..cont_stmts.len() { scopy.push(cont_stmts[i]) }
+                let tail = BindTail.Cont(PatCont.StmtChainCps {
+                    stmts: scopy,
+                    from: cont_from,
+                    k_ok: k_ok.clone(),
+                    k_fail: k_fail.clone(),
+                    res_ty,
+                })
+                let (t, _) = g.emit_bind_typed_data(bname, target_ty, scrut, tail, k_fail, "cps pattern failed")?
+                return t
             }
-            g.push_var(bname, target_ty, bound_repr)
+            g.push_var(bname, target_ty, scrut_repr)
             let body = g.emit_stmt_chain_cps(cont_stmts, cont_from, k_ok, k_fail, res_ty)?
             g.pop_vars(1u64)
-            g.ast.add_apply(g.ast.add_lam(body), bound_term)
+            g.ast.add_apply(g.ast.add_lam(body), scrut)
         }
         .Pair { fst, snd, span: _ } => {
             let (p_term, _) = g.ensure_native(scrut, scrut_ty, scrut_repr)
@@ -4150,7 +5443,11 @@ priv fn Codegen.emit_fn_value_in(mut g: Codegen, target_mod: u64, fn_idx: u32) -
     // Self-application `(λself. self self) (λself p0..pk. body)` — handles both recursive & non-recursive cleanly!
     g.push_self_rec(fname, ret_ty)
     for i in 0..np {
-        g.push_var(pnames[i], ptys[i], .Native)
+        let pr = match g.prog.types.tys[g.prog.types.underlying(ptys[i]).to_u64()] {
+            .Data => ValRepr.RawData
+            _ => ValRepr.Native
+        }
+        g.push_var(pnames[i], ptys[i], pr)
     }
     let (bt, br) = g.emit_expr(body_id)?
     let (bn, _) = g.ensure_native(bt, ret_ty, br)

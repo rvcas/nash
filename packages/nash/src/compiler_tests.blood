@@ -1162,4 +1162,616 @@ test "biopsy_enriched_lexer_and_parser_diagnostics" {
     assert(diag_contains(arity_out, "expected 2 argument(s)"))
 }
 
+test "untrusted record let? validates tag, exact arity, layout, and Data kind in direct and CPS modes" {
+    let clean_src = "type PairRec:
+    a: Int
+    b: Int
 
+@list
+type ListRec:
+    x: Int
+    y: Int
+
+@transparent
+type WrapInt:
+    v: Int
+
+script check_rec(raw: Data):
+    let? r: PairRec = raw
+    assert r.a == 1
+
+script check_list_rec(raw: Data):
+    let? r: ListRec = raw
+    assert r.x == 1
+
+script check_wrap(raw: Data):
+    let? w: WrapInt = raw
+    assert w.v == 7
+"
+
+    // Direct-mode evaluation on the compiled UPLC scripts (outside CPS!)
+    let arts = compile_source_scripts(clean_src, CodegenOpts.release_balanced())?
+    assert(arts.len() == 3u64)
+
+    // check_rec: valid passes
+    let a_ok = uplc.VmArena.new()
+    let ok_fs = Vec.with_capacity<u32>(2)
+    ok_fs.push(a_ok.mk_data_i64(1i64))
+    ok_fs.push(a_ok.mk_data_i64(2i64))
+    let args_ok = Vec.with_capacity<uplc.Val>(1)
+    args_ok.push(uplc.Val.from_data(a_ok.mk_data_constr(0u64, ok_fs)))
+    assert(eval_flat_script(arts[0].flat_bytes, mut a_ok, args_ok).passed)
+
+    // check_rec: wrong tag Constr(1, [1, 2]) fails
+    let a_tag = uplc.VmArena.new()
+    let tag_fs = Vec.with_capacity<u32>(2)
+    tag_fs.push(a_tag.mk_data_i64(1i64))
+    tag_fs.push(a_tag.mk_data_i64(2i64))
+    let args_tag = Vec.with_capacity<uplc.Val>(1)
+    args_tag.push(uplc.Val.from_data(a_tag.mk_data_constr(1u64, tag_fs)))
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a_tag, args_tag).passed)
+
+    // check_rec: missing field Constr(0, [1]) fails
+    let a_miss = uplc.VmArena.new()
+    let miss_fs = Vec.with_capacity<u32>(1)
+    miss_fs.push(a_miss.mk_data_i64(1i64))
+    let args_miss = Vec.with_capacity<uplc.Val>(1)
+    args_miss.push(uplc.Val.from_data(a_miss.mk_data_constr(0u64, miss_fs)))
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a_miss, args_miss).passed)
+
+    // check_rec: extra trailing field Constr(0, [1, 2, 3]) fails
+    let a_ext = uplc.VmArena.new()
+    let ext_fs = Vec.with_capacity<u32>(3)
+    ext_fs.push(a_ext.mk_data_i64(1i64))
+    ext_fs.push(a_ext.mk_data_i64(2i64))
+    ext_fs.push(a_ext.mk_data_i64(3i64))
+    let args_ext = Vec.with_capacity<uplc.Val>(1)
+    args_ext.push(uplc.Val.from_data(a_ext.mk_data_constr(0u64, ext_fs)))
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a_ext, args_ext).passed)
+
+    // check_rec: non-Constr I(42) fails
+    let a_int = uplc.VmArena.new()
+    let args_int = Vec.with_capacity<uplc.Val>(1)
+    args_int.push(uplc.Val.from_data(a_int.mk_data_i64(42i64)))
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a_int, args_int).passed)
+
+    // check_list_rec: valid [1, 2] passes, [1] and [1, 2, 3] and Constr(0, [1, 2]) fail
+    let al_ok = uplc.VmArena.new()
+    let l_ok = Vec.with_capacity<u32>(2)
+    l_ok.push(al_ok.mk_data_i64(1i64))
+    l_ok.push(al_ok.mk_data_i64(2i64))
+    let al_args = Vec.with_capacity<uplc.Val>(1)
+    al_args.push(uplc.Val.from_data(al_ok.mk_data_list(l_ok)))
+    assert(eval_flat_script(arts[1].flat_bytes, mut al_ok, al_args).passed)
+
+    let al_short = uplc.VmArena.new()
+    let l_short = Vec.with_capacity<u32>(1)
+    l_short.push(al_short.mk_data_i64(1i64))
+    let als_args = Vec.with_capacity<uplc.Val>(1)
+    als_args.push(uplc.Val.from_data(al_short.mk_data_list(l_short)))
+    assert(!eval_flat_script(arts[1].flat_bytes, mut al_short, als_args).passed)
+
+    let al_long = uplc.VmArena.new()
+    let l_long = Vec.with_capacity<u32>(3)
+    l_long.push(al_long.mk_data_i64(1i64))
+    l_long.push(al_long.mk_data_i64(2i64))
+    l_long.push(al_long.mk_data_i64(3i64))
+    let all_args = Vec.with_capacity<uplc.Val>(1)
+    all_args.push(uplc.Val.from_data(al_long.mk_data_list(l_long)))
+    assert(!eval_flat_script(arts[1].flat_bytes, mut al_long, all_args).passed)
+
+    // check_wrap: valid I(7) passes, B(#00) fails
+    let aw_ok = uplc.VmArena.new()
+    let aw_args = Vec.with_capacity<uplc.Val>(1)
+    aw_args.push(uplc.Val.from_data(aw_ok.mk_data_i64(7i64)))
+    assert(eval_flat_script(arts[2].flat_bytes, mut aw_ok, aw_args).passed)
+
+    let aw_bad = uplc.VmArena.new()
+    let awb = Vec.with_capacity<u8>(1)
+    awb.push(0u8)
+    let awb_args = Vec.with_capacity<uplc.Val>(1)
+    awb_args.push(uplc.Val.from_data(aw_bad.mk_data_bytes(awb)))
+    assert(!eval_flat_script(arts[2].flat_bytes, mut aw_bad, awb_args).passed)
+
+    // CPS tests via run_source_tests (using block syntax in Nash)
+    let cps_src = "import data
+
+type PairRec:
+    a: Int
+    b: Int
+
+@list
+type ListRec:
+    x: Int
+    y: Int
+
+@transparent
+type WrapInt:
+    v: Int
+
+fn? decode_pair(raw: Data) -> Int:
+    let? r: PairRec = raw
+    r.a
+
+fn? decode_list_rec(raw: Data) -> Int:
+    let? r: ListRec = raw
+    r.x
+
+fn? decode_wrap(raw: Data) -> Int:
+    let? w: WrapInt = raw
+    w.v
+
+fn? decode_int(raw: Data) -> Int:
+    let? x: Int = raw
+    x
+
+fn? decode_bytes(raw: Data) -> Bytes:
+    let? b: Bytes = raw
+    b
+
+fn? decode_str(raw: Data) -> String:
+    let? s: String = raw
+    s
+
+fn? decode_val(raw: Data) -> Value:
+    let? v: Value = raw
+    v
+
+fn? decode_bool(raw: Data) -> Bool:
+    let? b: Bool = raw
+    b
+
+test \"cps let? rejects wrong kind, wrong tag, missing, and extra fields\":
+    let good = data.constr(0, [data.int(1), data.int(2)])
+    let bad_tag = data.constr(1, [data.int(1), data.int(2)])
+    let missing_f = data.constr(0, [data.int(1)])
+    let extra_f = data.constr(0, [data.int(1), data.int(2), data.int(3)])
+
+    assert holds(decode_pair(good))
+    assert not holds(decode_pair(bad_tag))
+    assert not holds(decode_pair(missing_f))
+    assert not holds(decode_pair(extra_f))
+    assert not holds(decode_pair(data.int(42)))
+    assert not holds(decode_pair(data.bytes(#00)))
+    match opt(decode_pair(extra_f)):
+        Option::Some(_) ->
+            assert false
+        Option::None ->
+            assert true
+    match opt(decode_pair(good)):
+        Option::Some(v) ->
+            assert v == 1
+        Option::None ->
+            assert false
+
+    assert holds(decode_list_rec(data.list([data.int(1), data.int(2)])))
+    assert not holds(decode_list_rec(data.list([data.int(1)])))
+    assert not holds(decode_list_rec(data.list([data.int(1), data.int(2), data.int(3)])))
+    assert not holds(decode_list_rec(good))
+
+    assert holds(decode_wrap(data.int(7)))
+    assert not holds(decode_wrap(data.bytes(#00)))
+
+    assert not holds(decode_int(data.bytes(#00)))
+    match opt(decode_int(data.bytes(#00))):
+        Option::Some(_) ->
+            assert false
+        Option::None ->
+            assert true
+    assert holds(decode_int(data.int(9)))
+    assert not holds(decode_bytes(data.int(42)))
+    assert not holds(decode_str(data.bytes(#ff)))
+    assert holds(decode_str(data.bytes(#6869)))
+    assert not holds(decode_val(data.int(1)))
+    assert not holds(decode_bool(data.constr(2, [])))
+    assert not holds(decode_bool(data.constr(0, [data.int(1)])))
+    assert holds(decode_bool(data.constr(1, [])))
+"
+    let results = run_source_tests(cps_src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "untrusted enum let? validates tag range and exact variant arity in direct and CPS modes" {
+    let src = "import data
+
+type Action:
+    Pay(amount: Int)
+    Cancel
+    Swap(a: Int, b: Bytes)
+
+script check_action(raw: Data):
+    let? act: Action = raw
+    match act:
+        Action::Pay(n) ->
+            assert n >= 0
+        Action::Cancel ->
+            assert true
+        Action::Swap(a, _) ->
+            assert a >= 0
+
+fn? decode_action(raw: Data) -> Action:
+    let? act: Action = raw
+    act
+
+test \"enum cps validation\":
+    assert holds(decode_action(data.constr(0, [data.int(10)])))
+    assert holds(decode_action(data.constr(1, [])))
+    assert holds(decode_action(data.constr(2, [data.int(1), data.bytes(#aa)])))
+    assert not holds(decode_action(data.constr(3, [])))
+    assert not holds(decode_action(data.constr(0, [])))
+    assert not holds(decode_action(data.constr(0, [data.int(1), data.int(2)])))
+    assert not holds(decode_action(data.constr(1, [data.int(1)])))
+    assert not holds(decode_action(data.constr(2, [data.int(1)])))
+    assert not holds(decode_action(data.int(0)))
+    match opt(decode_action(data.constr(3, []))):
+        Option::Some(_) ->
+            assert false
+        Option::None ->
+            assert true
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+
+    let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
+    assert(arts.len() == 1u64)
+
+    // Valid Pay(10) and Cancel pass
+    let a1 = uplc.VmArena.new()
+    let f1 = Vec.with_capacity<u32>(1)
+    f1.push(a1.mk_data_i64(10i64))
+    let args1 = Vec.with_capacity<uplc.Val>(1)
+    args1.push(uplc.Val.from_data(a1.mk_data_constr(0u64, f1)))
+    assert(eval_flat_script(arts[0].flat_bytes, mut a1, args1).passed)
+
+    let a2 = uplc.VmArena.new()
+    let args2 = Vec.with_capacity<uplc.Val>(1)
+    args2.push(uplc.Val.from_data(a2.mk_data_constr(1u64, Vec.new<u32>())))
+    assert(eval_flat_script(arts[0].flat_bytes, mut a2, args2).passed)
+
+    // Out-of-range tag Constr(3, []) fails
+    let a3 = uplc.VmArena.new()
+    let args3 = Vec.with_capacity<uplc.Val>(1)
+    args3.push(uplc.Val.from_data(a3.mk_data_constr(3u64, Vec.new<u32>())))
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a3, args3).passed)
+
+    // Wrong arity on Cancel: Constr(1, [I(1)]) fails
+    let a4 = uplc.VmArena.new()
+    let f4 = Vec.with_capacity<u32>(1)
+    f4.push(a4.mk_data_i64(1i64))
+    let args4 = Vec.with_capacity<uplc.Val>(1)
+    args4.push(uplc.Val.from_data(a4.mk_data_constr(1u64, f4)))
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a4, args4).passed)
+
+    // Wrong arity on Swap: Constr(2, [I(1)]) fails
+    let a5 = uplc.VmArena.new()
+    let f5 = Vec.with_capacity<u32>(1)
+    f5.push(a5.mk_data_i64(1i64))
+    let args5 = Vec.with_capacity<uplc.Val>(1)
+    args5.push(uplc.Val.from_data(a5.mk_data_constr(2u64, f5)))
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a5, args5).passed)
+
+    // Non-Constr I(0) fails
+    let a6 = uplc.VmArena.new()
+    let args6 = Vec.with_capacity<uplc.Val>(1)
+    args6.push(uplc.Val.from_data(a6.mk_data_i64(0i64)))
+    assert(!eval_flat_script(arts[0].flat_bytes, mut a6, args6).passed)
+}
+
+test "@trusted elides upfront tag and arity checks with strictly fewer UPLC terms and Flat bytes" {
+    let trusted_src = "@trusted
+type Rec:
+    a: Int
+    b: Int
+    c: Int
+
+script check(raw: Data):
+    let? r: Rec = raw
+    assert r.a == 9
+
+script bind_only(raw: Data):
+    let? _r: Rec = raw
+    assert true
+"
+    let untrusted_src = "type Rec:
+    a: Int
+    b: Int
+    c: Int
+
+script check(raw: Data):
+    let? r: Rec = raw
+    assert r.a == 9
+
+script bind_only(raw: Data):
+    let? _r: Rec = raw
+    assert true
+"
+    let t_arts = compile_source_scripts(trusted_src, CodegenOpts.release_balanced())?
+    let u_arts = compile_source_scripts(untrusted_src, CodegenOpts.release_balanced())?
+    assert(t_arts[0].ast.terms.len() < u_arts[0].ast.terms.len())
+    assert(t_arts[0].flat_bytes.len() < u_arts[0].flat_bytes.len())
+    assert(t_arts[1].ast.terms.len() < u_arts[1].ast.terms.len())
+    assert(t_arts[1].flat_bytes.len() < u_arts[1].flat_bytes.len())
+
+    // Extra trailing field Constr(0, [9, 2, 3, 4]) is skipped by @trusted (even reading r.a)
+    // but rejected by untrusted!
+    let ate = uplc.VmArena.new()
+    let fte = Vec.with_capacity<u32>(4)
+    fte.push(ate.mk_data_i64(9i64))
+    fte.push(ate.mk_data_i64(2i64))
+    fte.push(ate.mk_data_i64(3i64))
+    fte.push(ate.mk_data_i64(4i64))
+    let argste = Vec.with_capacity<uplc.Val>(1)
+    argste.push(uplc.Val.from_data(ate.mk_data_constr(0u64, fte)))
+    assert(eval_flat_script(t_arts[0].flat_bytes, mut ate, argste).passed)
+
+    let aue = uplc.VmArena.new()
+    let fue = Vec.with_capacity<u32>(4)
+    fue.push(aue.mk_data_i64(9i64))
+    fue.push(aue.mk_data_i64(2i64))
+    fue.push(aue.mk_data_i64(3i64))
+    fue.push(aue.mk_data_i64(4i64))
+    let argsue = Vec.with_capacity<uplc.Val>(1)
+    argsue.push(uplc.Val.from_data(aue.mk_data_constr(0u64, fue)))
+    assert(!eval_flat_script(u_arts[0].flat_bytes, mut aue, argsue).passed)
+
+    // Wrong tag Constr(1, [9, 2, 3]) on bind_only is skipped by @trusted (0 upfront checks)
+    // but rejected by untrusted!
+    let at = uplc.VmArena.new()
+    let ft = Vec.with_capacity<u32>(3)
+    ft.push(at.mk_data_i64(9i64))
+    ft.push(at.mk_data_i64(2i64))
+    ft.push(at.mk_data_i64(3i64))
+    let argst = Vec.with_capacity<uplc.Val>(1)
+    argst.push(uplc.Val.from_data(at.mk_data_constr(1u64, ft)))
+    assert(eval_flat_script(t_arts[1].flat_bytes, mut at, argst).passed)
+
+    let au = uplc.VmArena.new()
+    let fu = Vec.with_capacity<u32>(3)
+    fu.push(au.mk_data_i64(9i64))
+    fu.push(au.mk_data_i64(2i64))
+    fu.push(au.mk_data_i64(3i64))
+    let argsu = Vec.with_capacity<uplc.Val>(1)
+    argsu.push(uplc.Val.from_data(au.mk_data_constr(1u64, fu)))
+    assert(!eval_flat_script(u_arts[1].flat_bytes, mut au, argsu).passed)
+}
+
+test "recursive validate(d) rejects corrupted unread fields, nested structures, and pure-fn calls" {
+    // 1. Effect checker MUST reject `validate` inside a total `fn`
+    let bad_pure = "type R:\n  a: Int\nfn pure_bad(r: R) -> Unit:\n  validate(r)\n"
+    let rejected = false
+    let _ = check_source(bad_pure) catch {
+        CompileError.Error(d) => {
+            if d.code.is_some() { rejected = true }
+            CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+        }
+    }
+    assert(rejected)
+
+    // 2. End-to-end recursive validation (including unread fields, @trusted, List, Map, Enum, Option, Bool, String, Value, and recursive types)
+    let src = "import data
+
+type Inner:
+    x: Int
+    tag: Bytes
+
+type Mode:
+    Fast(n: Int)
+    Slow
+
+@trusted
+type Outer:
+    used: Int
+    unread: Int
+    items: List<Inner>
+    meta: Map<Bytes, Int>
+    mode: Mode
+    note: Option<String>
+    flag: Bool
+
+type Node:
+    val: Int
+    next: Option<Node>
+
+script lazy_only(raw: Data):
+    let? d: Outer = raw
+    assert d.used == 1
+
+script strict_validate(raw: Data):
+    let? d: Outer = raw
+    validate(d)
+    assert d.used == 1
+
+script check_node(raw: Data):
+    let? n: Node = raw
+    validate(n)
+    assert n.val == 5
+
+fn? validate_outer(raw: Data) -> Unit:
+    let? d: Outer = raw
+    validate(d)
+
+fn? validate_val(raw: Data) -> Unit:
+    let? v: Value = raw
+    validate(v)
+
+test \"recursive validate CPS\":
+    let valid_outer = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([data.constr(0, [data.int(3), data.bytes(#aa)])]),
+        data.map([]),
+        data.constr(0, [data.int(7)]),
+        data.constr(0, [data.bytes(#6869)]),
+        data.constr(1, []),
+    ])
+    let bad_unread = data.constr(0, [
+        data.int(1),
+        data.bytes(#beef),
+        data.list([data.constr(0, [data.int(3), data.bytes(#aa)])]),
+        data.map([]),
+        data.constr(0, [data.int(7)]),
+        data.constr(0, [data.bytes(#6869)]),
+        data.constr(1, []),
+    ])
+    let bad_list_elem = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([data.constr(0, [data.bytes(#00), data.bytes(#aa)])]),
+        data.map([]),
+        data.constr(0, [data.int(7)]),
+        data.constr(1, []),
+        data.constr(0, []),
+    ])
+    let bad_enum_field = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([]),
+        data.map([]),
+        data.constr(0, [data.bytes(#00)]),
+        data.constr(1, []),
+        data.constr(0, []),
+    ])
+    let bad_utf8_note = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([]),
+        data.map([]),
+        data.constr(1, []),
+        data.constr(0, [data.bytes(#ff)]),
+        data.constr(0, []),
+    ])
+    let bad_bool = data.constr(0, [
+        data.int(1),
+        data.int(99),
+        data.list([]),
+        data.map([]),
+        data.constr(1, []),
+        data.constr(1, []),
+        data.constr(2, []),
+    ])
+    assert holds(validate_outer(valid_outer))
+    assert not holds(validate_outer(bad_unread))
+    assert not holds(validate_outer(bad_list_elem))
+    assert not holds(validate_outer(bad_enum_field))
+    assert not holds(validate_outer(bad_utf8_note))
+    assert not holds(validate_outer(bad_bool))
+    assert not holds(validate_val(data.int(1)))
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+
+    let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
+    assert(arts.len() == 3u64)
+
+    // Helper-free construction of Outer with corrupted unread field (Bytes instead of Int)
+    // and valid Map<Bytes, Int> entry vs corrupted Map value (Bytes instead of Int).
+    let a_bad = uplc.VmArena.new()
+    let kv_ok = Vec.with_capacity<u32>(2)
+    kv_ok.push(a_bad.mk_data_bytes(std.bytes.of_str("k")))
+    kv_ok.push(a_bad.mk_data_i64(42i64))
+    let bad_fs = Vec.with_capacity<u32>(7)
+    bad_fs.push(a_bad.mk_data_i64(1i64))
+    bad_fs.push(a_bad.mk_data_bytes(std.bytes.of_str("bad"))) // corrupted UNREAD Int field!
+    bad_fs.push(a_bad.mk_data_list(Vec.new<u32>()))
+    bad_fs.push(a_bad.mk_data_map(kv_ok))
+    bad_fs.push(a_bad.mk_data_constr(1u64, Vec.new<u32>()))
+    bad_fs.push(a_bad.mk_data_constr(1u64, Vec.new<u32>()))
+    bad_fs.push(a_bad.mk_data_constr(0u64, Vec.new<u32>()))
+    let bad_val = uplc.Val.from_data(a_bad.mk_data_constr(0u64, bad_fs))
+
+    // Without validate(d): passes because `unread` is never decoded
+    let args_lazy = Vec.with_capacity<uplc.Val>(1)
+    args_lazy.push(bad_val)
+    assert(eval_flat_script(arts[0].flat_bytes, mut a_bad, args_lazy).passed)
+
+    // With validate(d): rejects corrupted unread field even on @trusted Outer!
+    let a_bad2 = uplc.VmArena.new()
+    let kv_ok2 = Vec.with_capacity<u32>(2)
+    kv_ok2.push(a_bad2.mk_data_bytes(std.bytes.of_str("k")))
+    kv_ok2.push(a_bad2.mk_data_i64(42i64))
+    let bad_fs2 = Vec.with_capacity<u32>(7)
+    bad_fs2.push(a_bad2.mk_data_i64(1i64))
+    bad_fs2.push(a_bad2.mk_data_bytes(std.bytes.of_str("bad")))
+    bad_fs2.push(a_bad2.mk_data_list(Vec.new<u32>()))
+    bad_fs2.push(a_bad2.mk_data_map(kv_ok2))
+    bad_fs2.push(a_bad2.mk_data_constr(1u64, Vec.new<u32>()))
+    bad_fs2.push(a_bad2.mk_data_constr(1u64, Vec.new<u32>()))
+    bad_fs2.push(a_bad2.mk_data_constr(0u64, Vec.new<u32>()))
+    let args_strict = Vec.with_capacity<uplc.Val>(1)
+    args_strict.push(uplc.Val.from_data(a_bad2.mk_data_constr(0u64, bad_fs2)))
+    assert(!eval_flat_script(arts[1].flat_bytes, mut a_bad2, args_strict).passed)
+
+    // Corrupted Map value (Bytes where Int expected) rejected by strict_validate
+    let a_map = uplc.VmArena.new()
+    let kv_bad = Vec.with_capacity<u32>(2)
+    kv_bad.push(a_map.mk_data_bytes(std.bytes.of_str("k")))
+    kv_bad.push(a_map.mk_data_bytes(std.bytes.of_str("oops")))
+    let m_fs = Vec.with_capacity<u32>(7)
+    m_fs.push(a_map.mk_data_i64(1i64))
+    m_fs.push(a_map.mk_data_i64(99i64))
+    m_fs.push(a_map.mk_data_list(Vec.new<u32>()))
+    m_fs.push(a_map.mk_data_map(kv_bad))
+    m_fs.push(a_map.mk_data_constr(1u64, Vec.new<u32>()))
+    m_fs.push(a_map.mk_data_constr(1u64, Vec.new<u32>()))
+    m_fs.push(a_map.mk_data_constr(0u64, Vec.new<u32>()))
+    let args_map = Vec.with_capacity<uplc.Val>(1)
+    args_map.push(uplc.Val.from_data(a_map.mk_data_constr(0u64, m_fs)))
+    assert(!eval_flat_script(arts[1].flat_bytes, mut a_map, args_map).passed)
+
+    // Valid nested Outer passes strict_validate
+    let a_good = uplc.VmArena.new()
+    let in_fs = Vec.with_capacity<u32>(2)
+    in_fs.push(a_good.mk_data_i64(3i64))
+    in_fs.push(a_good.mk_data_bytes(std.bytes.of_str("ok")))
+    let items_v = Vec.with_capacity<u32>(1)
+    items_v.push(a_good.mk_data_constr(0u64, in_fs))
+    let kv_g = Vec.with_capacity<u32>(2)
+    kv_g.push(a_good.mk_data_bytes(std.bytes.of_str("k")))
+    kv_g.push(a_good.mk_data_i64(42i64))
+    let fast_fs = Vec.with_capacity<u32>(1)
+    fast_fs.push(a_good.mk_data_i64(7i64))
+    let note_fs = Vec.with_capacity<u32>(1)
+    note_fs.push(a_good.mk_data_bytes(std.bytes.of_str("hi")))
+    let g_fs = Vec.with_capacity<u32>(7)
+    g_fs.push(a_good.mk_data_i64(1i64))
+    g_fs.push(a_good.mk_data_i64(99i64))
+    g_fs.push(a_good.mk_data_list(items_v))
+    g_fs.push(a_good.mk_data_map(kv_g))
+    g_fs.push(a_good.mk_data_constr(0u64, fast_fs))
+    g_fs.push(a_good.mk_data_constr(0u64, note_fs))
+    g_fs.push(a_good.mk_data_constr(1u64, Vec.new<u32>()))
+    let args_g = Vec.with_capacity<uplc.Val>(1)
+    args_g.push(uplc.Val.from_data(a_good.mk_data_constr(0u64, g_fs)))
+    assert(eval_flat_script(arts[1].flat_bytes, mut a_good, args_g).passed)
+
+    // Recursive Node validates to arbitrary depth via UPLC self-application fixpoint
+    let a_node = uplc.VmArena.new()
+    let inner_ok_fs = Vec.with_capacity<u32>(2)
+    inner_ok_fs.push(a_node.mk_data_i64(10i64))
+    inner_ok_fs.push(a_node.mk_data_constr(1u64, Vec.new<u32>()))
+    let some_ok_fs = Vec.with_capacity<u32>(1)
+    some_ok_fs.push(a_node.mk_data_constr(0u64, inner_ok_fs))
+    let n_fs = Vec.with_capacity<u32>(2)
+    n_fs.push(a_node.mk_data_i64(5i64))
+    n_fs.push(a_node.mk_data_constr(0u64, some_ok_fs))
+    let args_n = Vec.with_capacity<uplc.Val>(1)
+    args_n.push(uplc.Val.from_data(a_node.mk_data_constr(0u64, n_fs)))
+    assert(eval_flat_script(arts[2].flat_bytes, mut a_node, args_n).passed)
+
+    // Corrupted depth-2 Node (Bytes where Int expected) is rejected by recursive validate(n)
+    let a_node_bad = uplc.VmArena.new()
+    let inner_bad_fs = Vec.with_capacity<u32>(2)
+    inner_bad_fs.push(a_node_bad.mk_data_bytes(std.bytes.of_str("bad")))
+    inner_bad_fs.push(a_node_bad.mk_data_constr(1u64, Vec.new<u32>()))
+    let some_bad_fs = Vec.with_capacity<u32>(1)
+    some_bad_fs.push(a_node_bad.mk_data_constr(0u64, inner_bad_fs))
+    let nb_fs = Vec.with_capacity<u32>(2)
+    nb_fs.push(a_node_bad.mk_data_i64(5i64))
+    nb_fs.push(a_node_bad.mk_data_constr(0u64, some_bad_fs))
+    let args_nb = Vec.with_capacity<uplc.Val>(1)
+    args_nb.push(uplc.Val.from_data(a_node_bad.mk_data_constr(0u64, nb_fs)))
+    assert(!eval_flat_script(arts[2].flat_bytes, mut a_node_bad, args_nb).passed)
+}
