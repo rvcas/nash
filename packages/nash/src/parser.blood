@@ -193,7 +193,7 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
                 Diag.new(at_tok.span(p.file_id), "unknown top-level attribute '@${attr_name}'")
                     .with_code("nash::parse::unknown_attribute")
                     .with_label("unrecognized attribute")
-                    .with_help("supported top-level attributes include `@budget(...)`, `@trusted`, and `@layout(...)`"),
+                    .with_help("supported top-level attributes are `@trusted`, `@list`, `@map`, `@transparent`, and `@budget(...)`"),
             )
         }
         p.skip_newlines()

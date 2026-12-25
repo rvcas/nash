@@ -646,10 +646,107 @@ priv fn Codegen.def_reaches_did(
     }
 }
 
+/// Emit a compile-time constant CBOR `Data` `B(utf8(name))` for `@map` record field keys.
+priv fn Codegen.emit_data_bytes_const(mut g: Codegen, name: str) -> u32 {
+    let did = g.arena.mk_data_bytes(std.bytes.of_str(name))
+    g.ast.add_const(uplc.Val.from_data(did))
+}
+
+/// Lookup `B(field_name)` in a `List<Pair<Data, Data>>`, returning its `Data` value or failing.
+priv fn Codegen.emit_map_pairs_lookup(mut g: Codegen, pairs_term: u32, field_name: str, err_msg: str) -> u32 {
+    let key_d = g.emit_data_bytes_const(field_name)
+    let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), key_d)
+    let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32)), g.ast.add_var(3u32))
+    let kv_body = g.emit_case_bool(eq, rec, g.ast.add_var(1u32))
+    let pair_lam = g.ast.add_lam(g.ast.add_lam(kv_body))
+    let cons_body = g.emit_case_pair(g.ast.add_var(2u32), pair_lam)
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+    let loop_body = g.emit_case_list(g.ast.add_var(1u32), cons_lam, g.emit_fail(err_msg))
+    let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+    let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+    g.ast.add_apply(g.ast.add_apply(fix, loop_fn), pairs_term)
+}
+
+/// Lookup `B(field_name)` inside a `@map` record `Data` value, returning its `Data` value.
+priv fn Codegen.emit_map_field_lookup(mut g: Codegen, map_data_term: u32, field_name: str, err_msg: str) -> u32 {
+    let pairs = g.emit_app1(uplc.BI_UN_MAP_DATA, map_data_term)
+    g.emit_map_pairs_lookup(pairs, field_name, err_msg)
+}
+
+/// Validate shallow `@map` record shape: `Map` with exact length `field_names.len()` and every
+/// distinct declared key `B(field_names[i])` present (accepting any key order, rejecting missing,
+/// extra, or duplicate keys). Safe against wrong-kind `Data` in CPS mode via `chooseData`.
+priv fn Codegen.emit_check_map_record_bool(
+    mut g: Codegen,
+    d_name: str,
+    field_names: [str],
+    is_cps: bool,
+) -> u32 {
+    let dv = g.env_var(d_name)
+    let nf = field_names.len()
+    let lvl = std.text.show(g.env.len())
+    let ms_name = "__cm_${lvl}"
+    g.push_var(ms_name, TY_NASH_DATA, .DataPairList)
+    let inner = if nf == 0u64 {
+        g.emit_check_list_len_bool(g.env_var(ms_name), 0u64)
+    } else {
+        let hk_name = "__chk_${lvl}"
+        // Build reusable `has_key = λkey. scan ms for key`
+        let key_name = "__ck_${lvl}"
+        let f_name = "__cmf_${lvl}"
+        let xs_name = "__cmxs_${lvl}"
+        let p_name = "__cmp_${lvl}"
+        let tl_name = "__cmtl_${lvl}"
+        let k_name = "__cmk_${lvl}"
+        let v_name = "__cmv_${lvl}"
+        g.push_var(key_name, TY_NASH_DATA, .RawData)
+        g.push_var(f_name, TY_NASH_UNIT, .Native)
+        g.push_var(xs_name, TY_NASH_DATA, .DataPairList)
+        g.push_var(p_name, TY_NASH_DATA, .Native)
+        g.push_var(tl_name, TY_NASH_DATA, .DataPairList)
+        g.push_var(k_name, TY_NASH_DATA, .RawData)
+        g.push_var(v_name, TY_NASH_DATA, .RawData)
+        let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.env_var(k_name), g.env_var(key_name))
+        let rec = g.ast.add_apply(g.ast.add_apply(g.env_var(f_name), g.env_var(f_name)), g.env_var(tl_name))
+        let kv_body = g.emit_case_bool(eq, rec, g.emit_bool(true))
+        g.pop_vars(2u64) // k, v
+        let pair_lam = g.ast.add_lam(g.ast.add_lam(kv_body))
+        let cons_body = g.emit_case_pair(g.env_var(p_name), pair_lam)
+        g.pop_vars(2u64) // p, tl
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+        let loop_body = g.emit_case_list(g.env_var(xs_name), cons_lam, g.emit_bool(false))
+        g.pop_vars(2u64) // f, xs
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        let scan = g.ast.add_apply(g.ast.add_apply(fix, loop_fn), g.env_var(ms_name))
+        g.pop_vars(1u64) // key_name
+        let has_key_lam = g.ast.add_lam(scan)
+
+        g.push_var(hk_name, TY_NASH_UNIT, .Native)
+        let acc = g.emit_check_list_len_bool(g.env_var(ms_name), nf)
+        for fi in 0..nf {
+            let kd = g.emit_data_bytes_const(field_names[fi])
+            let present = g.ast.add_apply(g.env_var(hk_name), kd)
+            acc = g.emit_and_bool(acc, present)
+        }
+        g.pop_vars(1u64) // hk_name
+        g.ast.add_apply(g.ast.add_lam(acc), has_key_lam)
+    }
+    g.pop_vars(1u64) // ms_name
+    let pairs = g.emit_app1(uplc.BI_UN_MAP_DATA, dv)
+    let map_br = g.ast.add_apply(g.ast.add_lam(inner), pairs)
+    if is_cps {
+        let dv2 = g.env_var(d_name)
+        return g.emit_choose_data(dv2, g.emit_bool(false), map_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+    }
+    map_br
+}
+
 /// Emit a shallow `Data` shape-check returning `Option<BoolTerm>` (`.None` means no check needed,
 /// e.g. `@trusted` types or `Data`).
 /// - Untrusted `Record` (`DefaultConstr`): validates `Constr`, tag `0`, exact arity `nf`.
 /// - Untrusted `Record` (`ListLayout`): validates `List`, exact length `nf`.
+/// - Untrusted `Record` (`MapLayout`): validates `Map`, exact length `nf`, and every declared field key.
 /// - Untrusted `Record` (`Transparent`): delegates shape check to field 0's type (cycle-guarded).
 /// - Untrusted `Enum`: validates `Constr`, tag in `0..num_variants`, exact variant arity.
 /// - `Option<E>` / `Pair<A, B>` / `Bool` / `Unit` / `List<E>` / `Map<K, V>`: validates outer shape.
@@ -735,11 +832,16 @@ priv fn Codegen.emit_check_data_shape_bool(
                         if is_cps {
                             let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, dv)
                             let lchk = g.emit_check_list_len_bool(ls, nf)
-                            let dv2 = match g.lookup_env(d_name) { .Some((db, _, _, _)) => g.ast.add_var(db), .None => g.ast.add_error() }
+                            let dv2 = g.env_var(d_name)
                             return .Some(g.emit_choose_data(dv2, g.emit_bool(false), g.emit_bool(false), lchk, g.emit_bool(false), g.emit_bool(false)))
                         }
                         let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, dv)
                         return .Some(g.emit_check_list_len_bool(ls, nf))
+                    }
+                    if layout == .MapLayout {
+                        let fnames = Vec.with_capacity<str>(nf)
+                        for i in 0..nf { fnames.push(fields[i].name.clone()) }
+                        return .Some(g.emit_check_map_record_bool(d_name, fnames, is_cps))
                     }
                     let arities = Vec.with_capacity<u64>(1)
                     arities.push(nf)
@@ -947,6 +1049,59 @@ priv fn Codegen.emit_validate_data_fields_bool(
     g.emit_case_list(xs_v, cons_lam, g.emit_bool(false))
 }
 
+/// Recursively validate a `@map` record: outer `Map`, exact entry count `nf`, and every declared
+/// field key `B(field_names[i])` present with a value passing `emit_validate_data_bool`.
+priv fn Codegen.emit_validate_map_record_bool(
+    mut g: Codegen,
+    d_name: str,
+    field_names: [str],
+    field_tys: [u32],
+    mut rec_fns: Vec<ValidateRec>,
+    use_cps: bool,
+) -> u32 {
+    let dv = g.env_var(d_name)
+    let nf = field_names.len()
+    let lvl = std.text.show(g.env.len())
+    let ms_name = "__vmr_${lvl}"
+    g.push_var(ms_name, TY_NASH_DATA, .DataPairList)
+    let acc = g.emit_check_list_len_bool(g.env_var(ms_name), nf)
+    for fi in 0..nf {
+        let flvl = "${lvl}_${std.text.show(fi)}"
+        let f_name = "__vmrf_${flvl}"
+        let xs_name = "__vmrxs_${flvl}"
+        let p_name = "__vmrp_${flvl}"
+        let tl_name = "__vmrtl_${flvl}"
+        let k_name = "__vmrk_${flvl}"
+        let v_name = "__vmrv_${flvl}"
+        g.push_var(f_name, TY_NASH_UNIT, .Native)
+        g.push_var(xs_name, TY_NASH_DATA, .DataPairList)
+        g.push_var(p_name, TY_NASH_DATA, .Native)
+        g.push_var(tl_name, TY_NASH_DATA, .DataPairList)
+        g.push_var(k_name, TY_NASH_DATA, .RawData)
+        g.push_var(v_name, field_tys[fi], .RawData)
+        let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.env_var(k_name), g.emit_data_bytes_const(field_names[fi]))
+        let rec = g.ast.add_apply(g.ast.add_apply(g.env_var(f_name), g.env_var(f_name)), g.env_var(tl_name))
+        let val_ok = g.emit_validate_data_bool(v_name, field_tys[fi], mut rec_fns, use_cps)
+        let kv_body = g.emit_case_bool(eq, rec, val_ok)
+        g.pop_vars(2u64) // k, v
+        let pair_lam = g.ast.add_lam(g.ast.add_lam(kv_body))
+        let cons_body = g.emit_case_pair(g.env_var(p_name), pair_lam)
+        g.pop_vars(2u64) // p, tl
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+        let loop_body = g.emit_case_list(g.env_var(xs_name), cons_lam, g.emit_bool(false))
+        g.pop_vars(2u64) // f, xs
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        let field_ok = g.ast.add_apply(g.ast.add_apply(fix, loop_fn), g.env_var(ms_name))
+        acc = g.emit_and_bool(acc, field_ok)
+    }
+    g.pop_vars(1u64) // ms_name
+    let pairs = g.emit_app1(uplc.BI_UN_MAP_DATA, dv)
+    let map_br = g.ast.add_apply(g.ast.add_lam(acc), pairs)
+    let dv2 = g.env_var(d_name)
+    g.emit_choose_data(dv2, g.emit_bool(false), map_br, g.emit_bool(false), g.emit_bool(false), g.emit_bool(false))
+}
+
 /// Emit body of a `Named(did)` validator against `d_name` (inlined for non-recursive types,
 /// or wrapped inside a UPLC self-application fixpoint for cyclic/recursive types).
 priv fn Codegen.emit_validate_named_def_bool(
@@ -961,8 +1116,12 @@ priv fn Codegen.emit_validate_named_def_bool(
     match g.prog.types.defs[did.to_u64()].kind {
         .Distinct(base) => g.emit_validate_data_bool(d_name, base, mut rec_fns, use_cps)
         .Record(fields) => {
+            let fnames = Vec.with_capacity<str>(fields.len())
             let ftys = Vec.with_capacity<u32>(fields.len())
-            for i in 0..fields.len() { ftys.push(fields[i].ty) }
+            for i in 0..fields.len() {
+                fnames.push(fields[i].name.clone())
+                ftys.push(fields[i].ty)
+            }
             if layout == .Transparent {
                 if ftys.is_empty() {
                     g.emit_bool(true)
@@ -979,6 +1138,8 @@ priv fn Codegen.emit_validate_named_def_bool(
                 let l_br = g.ast.add_apply(g.ast.add_lam(body), ls)
                 let dv2 = g.env_var(d_name)
                 g.emit_choose_data(dv2, g.emit_bool(false), g.emit_bool(false), l_br, g.emit_bool(false), g.emit_bool(false))
+            } else if layout == .MapLayout {
+                g.emit_validate_map_record_bool(d_name, fnames, ftys, mut rec_fns, use_cps)
             } else {
                 let lvl = std.text.show(g.env.len())
                 let tname = "__vrt_${lvl}"
@@ -1383,26 +1544,53 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
             g.emit_app1(uplc.BI_LIST_DATA, mapped)
         }
         .Named(did, _) => {
-            // Convert Native SOP constr into CBOR Data Constr
+            // Convert Native SOP constr into CBOR Data respecting `@list`, `@map`, `@transparent`, or `Constr(0, ...)`
+            let def_layout = g.prog.types.defs[did.to_u64()].layout
             match g.prog.types.defs[did.to_u64()].kind {
                 .Record(fields) => {
                     let nf = fields.len()
+                    let fnames = Vec.with_capacity<str>(nf)
                     let ftys = Vec.with_capacity<u32>(nf)
-                    for i in 0..nf { ftys.push(fields[i].ty) }
+                    for i in 0..nf {
+                        fnames.push(fields[i].name.clone())
+                        ftys.push(fields[i].ty)
+                    }
                     for i in 0..nf {
                         g.push_var("__rf", ftys[i], .Native)
                     }
-                    let dlist = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
-                    let fi = nf
-                    while fi > 0u64 {
-                        fi -= 1u64
-                        let db = (nf - fi).to_u32()
-                        let fv = g.ast.add_var(db)
-                        let fd = g.ensure_data(fv, ftys[fi], .Native)?
-                        dlist = g.emit_app2(uplc.BI_MK_CONS, fd, dlist)
+                    let body = if def_layout == .Transparent && nf == 1u64 {
+                        g.ensure_data(g.ast.add_var(1u32), ftys[0], .Native)?
+                    } else if def_layout == .MapLayout {
+                        let pair_ty = g.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
+                        let plist = g.ast.add_const(g.arena.mk_nil_list(pair_ty))
+                        let fi = nf
+                        while fi > 0u64 {
+                            fi -= 1u64
+                            let db = (nf - fi).to_u32()
+                            let fv = g.ast.add_var(db)
+                            let fd = g.ensure_data(fv, ftys[fi], .Native)?
+                            let kd = g.emit_data_bytes_const(fnames[fi])
+                            let kv = g.emit_app2(uplc.BI_MK_PAIR_DATA, kd, fd)
+                            plist = g.emit_app2(uplc.BI_MK_CONS, kv, plist)
+                        }
+                        g.emit_app1(uplc.BI_MAP_DATA, plist)
+                    } else {
+                        let dlist = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
+                        let fi = nf
+                        while fi > 0u64 {
+                            fi -= 1u64
+                            let db = (nf - fi).to_u32()
+                            let fv = g.ast.add_var(db)
+                            let fd = g.ensure_data(fv, ftys[fi], .Native)?
+                            dlist = g.emit_app2(uplc.BI_MK_CONS, fd, dlist)
+                        }
+                        if def_layout == .ListLayout {
+                            g.emit_app1(uplc.BI_LIST_DATA, dlist)
+                        } else {
+                            let ctag = g.emit_int(0i64)
+                            g.emit_app2(uplc.BI_CONSTR_DATA, ctag, dlist)
+                        }
                     }
-                    let ctag = g.emit_int(0i64)
-                    let body = g.emit_app2(uplc.BI_CONSTR_DATA, ctag, dlist)
                     g.pop_vars(nf)
                     for _ in 0..nf {
                         body = g.ast.add_lam(body)
@@ -3329,6 +3517,14 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, t_term)
                     return (g.emit_list_nth(ls, fidx.to_u64(), "missing list field"), .RawData)
                 }
+                // @map: `unMapData` -> key scan for `B(field_name)` -> `RawData` value
+                if def_layout == .MapLayout {
+                    let fname = match g.prog.types.defs[owner_def.to_u64()].kind {
+                        .Record(fs) => fs[fidx.to_u64()].name.clone()
+                        _ => ""
+                    }
+                    return (g.emit_map_field_lookup(t_term, fname, "missing map field"), .RawData)
+                }
                 // Default CBOR Constr(0, [f0, f1, ...]):
                 // UPLC 1.2 1-STEP `case Data [λfields. dropList fidx fields |> head]`!!
                 // Skips all unread fields at 0 CPU / 0 Mem AND keeps the field as `RawData`!
@@ -3457,44 +3653,101 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                 return (applied, .Native)
             }
 
-            // RawData record update: bind `__rtgt` once, project unchanged fields & apply updated fields -> SOP constr
+            // RawData record update: evaluate updated fields as `Data` in outer scope, unpack target
+            // ONCE according to `def_layout`, splice unchanged fields zero-copy, and return `RawData`!
             let def_layout = g.prog.types.defs[owner_def.to_u64()].layout
-            g.push_var("__rtgt", meta.ty, .RawData)
-            let ordered = Vec.with_capacity<u32>(nf)
-            for di in 0..nf {
-                let upd_idx = for fi in 0..fnames.len() {
-                    if fnames[fi] == def_names[di] {
-                        break fi
-                    }
+            let upd_data = Vec.with_capacity<u32>(fvals.len())
+            for fi in 0..fvals.len() {
+                let (ft, fr) = g.emit_expr(fvals[fi])?
+                let fty = g.prog.modules[m].expr_meta[fvals[fi].to_u64()].ty
+                upd_data.push(g.ensure_data(ft, fty, fr)?)
+            }
+            let nu = upd_data.len()
+            let lvl = std.text.show(g.env.len())
+            let rtgt_name = "__rtgt_${lvl}"
+            g.push_var(rtgt_name, meta.ty, .RawData)
+            let ru_names = Vec.with_capacity<str>(nu)
+            for fi in 0..nu {
+                let rn = "__ru_${lvl}_${std.text.show(fi)}"
+                g.push_var(rn, TY_NASH_DATA, .RawData)
+                ru_names.push(rn)
+            }
+            let body = if def_layout == .Transparent {
+                if nu > 0u64 {
+                    g.env_var(ru_names[0])
                 } else {
-                    fnames.len()
+                    g.env_var(rtgt_name)
                 }
-                if upd_idx < fnames.len() {
-                    let (ft, fr) = g.emit_expr(fvals[upd_idx])?
-                    let fty = g.prog.modules[m].expr_meta[fvals[upd_idx].to_u64()].ty
-                    let (fn_t, _) = g.ensure_native(ft, fty, fr)
-                    ordered.push(fn_t)
-                } else {
-                    let rv = g.ast.add_var(1u32)
-                    let proj = if def_layout == .Transparent {
-                        rv
-                    } else if def_layout == .ListLayout {
-                        let ls = g.emit_app1(uplc.BI_UN_LIST_DATA, rv)
-                        g.emit_list_nth(ls, di, "missing list field")
+            } else if def_layout == .MapLayout {
+                let rmp_name = "__rmp_${lvl}"
+                g.push_var(rmp_name, TY_NASH_DATA, .DataPairList)
+                let pair_ty = g.arena.types.intern_pair(uplc.TY_DATA, uplc.TY_DATA)
+                let plist = g.ast.add_const(g.arena.mk_nil_list(pair_ty))
+                let di = nf
+                while di > 0u64 {
+                    di -= 1u64
+                    let upd_idx = for fi in 0..nu {
+                        if fnames[fi] == def_names[di] {
+                            break fi
+                        }
                     } else {
-                        let fv = g.ast.add_var(1u32)
-                        let picked = g.emit_list_nth(fv, di, "missing record field")
-                        let brs = Vec.with_capacity<u32>(1)
-                        brs.push(g.ast.add_lam(picked))
-                        g.ast.add_case(rv, brs)
+                        nu
                     }
-                    let (pn, _) = g.ensure_native(proj, def_tys[di], .RawData)
-                    ordered.push(pn)
+                    let val_d = if upd_idx < nu {
+                        g.env_var(ru_names[upd_idx])
+                    } else {
+                        g.emit_map_pairs_lookup(g.env_var(rmp_name), def_names[di], "missing map field")
+                    }
+                    let kd = g.emit_data_bytes_const(def_names[di])
+                    let kv = g.emit_app2(uplc.BI_MK_PAIR_DATA, kd, val_d)
+                    plist = g.emit_app2(uplc.BI_MK_CONS, kv, plist)
+                }
+                let built_map = g.emit_app1(uplc.BI_MAP_DATA, plist)
+                g.pop_vars(1u64) // rmp_name
+                g.ast.add_apply(g.ast.add_lam(built_map), g.emit_app1(uplc.BI_UN_MAP_DATA, g.env_var(rtgt_name)))
+            } else {
+                let rfs_name = "__rfs_${lvl}"
+                g.push_var(rfs_name, TY_NASH_DATA, .DataElemList)
+                let dlist = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
+                let di = nf
+                while di > 0u64 {
+                    di -= 1u64
+                    let upd_idx = for fi in 0..nu {
+                        if fnames[fi] == def_names[di] {
+                            break fi
+                        }
+                    } else {
+                        nu
+                    }
+                    let val_d = if upd_idx < nu {
+                        g.env_var(ru_names[upd_idx])
+                    } else {
+                        g.emit_list_nth(g.env_var(rfs_name), di, "missing record field")
+                    }
+                    dlist = g.emit_app2(uplc.BI_MK_CONS, val_d, dlist)
+                }
+                let built = if def_layout == .ListLayout {
+                    g.emit_app1(uplc.BI_LIST_DATA, dlist)
+                } else {
+                    g.emit_app2(uplc.BI_CONSTR_DATA, g.emit_int(0i64), dlist)
+                }
+                g.pop_vars(1u64) // rfs_name
+                if def_layout == .ListLayout {
+                    g.ast.add_apply(g.ast.add_lam(built), g.emit_app1(uplc.BI_UN_LIST_DATA, g.env_var(rtgt_name)))
+                } else {
+                    let brs = Vec.with_capacity<u32>(1)
+                    brs.push(g.ast.add_lam(built))
+                    g.ast.add_case(g.env_var(rtgt_name), brs)
                 }
             }
-            let built = g.ast.add_constr(0u64, ordered)
-            g.pop_vars(1u64)
-            (g.ast.add_apply(g.ast.add_lam(built), t_term), .Native)
+            g.pop_vars(nu + 1u64)
+            let lam = body
+            for _ in 0..(nu + 1u64) { lam = g.ast.add_lam(lam) }
+            let applied = g.ast.add_apply(lam, t_term)
+            for fi in 0..nu {
+                applied = g.ast.add_apply(applied, upd_data[fi])
+            }
+            (applied, .RawData)
         }
 
         .ListLit { elems, span: _ } => {

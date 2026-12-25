@@ -1775,3 +1775,307 @@ test \"recursive validate CPS\":
     args_nb.push(uplc.Val.from_data(a_node_bad.mk_data_constr(0u64, nb_fs)))
     assert(!eval_flat_script(arts[2].flat_bytes, mut a_node_bad, args_nb).passed)
 }
+
+test "@list, @map, and @transparent encode accurately in to_data, ==, and RecordUpdate" {
+    let src = "import (
+    data,
+    map,
+)
+
+@list
+type ListRec:
+    x: Int
+    y: Bytes
+
+@map
+type MapRec:
+    a: Int
+    b: Bytes
+
+@transparent
+type WrapInt:
+    v: Int
+
+type Boxed:
+    inner: ListRec
+    total: Int
+
+test \"ensure_data, equality, and RecordUpdate across @list, @map, @transparent, and Constr\":
+    -- 1. Native -> Data encoding via data.to_data respects each layout
+    let lr = ListRec { x: 10, y: #beef }
+    let lr_d = data.to_data(lr)
+    assert lr_d == data.list([data.int(10), data.bytes(#beef)])
+
+    let mr = MapRec { a: 7, b: #cafe }
+    let mr_d = data.to_data(mr)
+    let expected_map = map.empty() |> map.insert(#62, data.bytes(#cafe)) |> map.insert(#61, data.int(7))
+    assert mr_d == data.to_data(expected_map)
+
+    let wr = WrapInt { v: 42 }
+    let wr_d = data.to_data(wr)
+    assert wr_d == data.int(42)
+
+    -- 2. Roundtrip decode + field access + == against Native RecordLit
+    let? lr_raw: ListRec = lr_d
+    assert lr_raw.x == 10
+    assert lr_raw.y == #beef
+    assert lr_raw == lr
+
+    let? mr_raw: MapRec = mr_d
+    assert mr_raw.a == 7
+    assert mr_raw.b == #cafe
+    assert mr_raw == mr
+
+    let? wr_raw: WrapInt = wr_d
+    assert wr_raw.v == 42
+    assert wr_raw == wr
+
+    -- 3. Out-of-order @map keys decode, project, and canonicalize on RecordUpdate
+    let rev_map = map.empty() |> map.insert(#61, data.int(7)) |> map.insert(#62, data.bytes(#cafe))
+    let? mr_rev: MapRec = data.to_data(rev_map)
+    assert mr_rev.a == 7
+    assert mr_rev.b == #cafe
+    let mr_rev_upd = mr_rev { a: 99 }
+    assert mr_rev_upd.a == 99
+    assert mr_rev_upd.b == #cafe
+    assert mr_rev_upd == MapRec { a: 99, b: #cafe }
+    assert data.to_data(mr_rev_upd) == data.to_data(MapRec { a: 99, b: #cafe })
+
+    -- 4. Zero-copy RawData RecordUpdate for @list, @transparent, and nested DefaultConstr
+    let lr_upd = lr_raw { x: 20 }
+    assert lr_upd.x == 20
+    assert lr_upd.y == #beef
+    assert data.to_data(lr_upd) == data.list([data.int(20), data.bytes(#beef)])
+
+    let wr_upd = wr_raw { v: 100 }
+    assert wr_upd.v == 100
+    assert data.to_data(wr_upd) == data.int(100)
+
+    let box_d = data.constr(0, [lr_d, data.int(1)])
+    let? box_raw: Boxed = box_d
+    let box_upd = box_raw { total: 2 }
+    assert box_upd.total == 2
+    assert box_upd.inner.x == 10
+    assert box_upd.inner.y == #beef
+    assert data.to_data(box_upd) == data.constr(0, [lr_d, data.int(2)])
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "@map let? validation, @trusted @map elision, and recursive validate(d)" {
+    let untrusted_src = "@map
+type Meta:
+    name: Bytes
+    total: Int
+
+script check_meta(raw: Data):
+    let? m: Meta = raw
+    assert m.total == 5
+
+script validate_meta(raw: Data):
+    let? m: Meta = raw
+    validate(m)
+    assert m.total == 5
+"
+    let trusted_src = "@trusted
+@map
+type Meta:
+    name: Bytes
+    total: Int
+
+script check_meta(raw: Data):
+    let? m: Meta = raw
+    assert m.total == 5
+
+script validate_meta(raw: Data):
+    let? m: Meta = raw
+    validate(m)
+    assert m.total == 5
+"
+    let u_arts = compile_source_scripts(untrusted_src, CodegenOpts.release_balanced())?
+    let t_arts = compile_source_scripts(trusted_src, CodegenOpts.release_balanced())?
+    assert(t_arts[0].flat_bytes.len() < u_arts[0].flat_bytes.len())
+
+    // 1. Canonical order passes both
+    let a1 = uplc.VmArena.new()
+    let kv1 = Vec.with_capacity<u32>(4)
+    kv1.push(a1.mk_data_bytes(std.bytes.of_str("name")))
+    kv1.push(a1.mk_data_bytes(std.bytes.of_str("ada")))
+    kv1.push(a1.mk_data_bytes(std.bytes.of_str("total")))
+    kv1.push(a1.mk_data_i64(5i64))
+    let args1 = Vec.with_capacity<uplc.Val>(1)
+    args1.push(uplc.Val.from_data(a1.mk_data_map(kv1)))
+    assert(eval_flat_script(u_arts[0].flat_bytes, mut a1, args1).passed)
+
+    // 2. Reversed key order passes untrusted let? and validate(m)
+    let a2 = uplc.VmArena.new()
+    let kv2 = Vec.with_capacity<u32>(4)
+    kv2.push(a2.mk_data_bytes(std.bytes.of_str("total")))
+    kv2.push(a2.mk_data_i64(5i64))
+    kv2.push(a2.mk_data_bytes(std.bytes.of_str("name")))
+    kv2.push(a2.mk_data_bytes(std.bytes.of_str("ada")))
+    let args2 = Vec.with_capacity<uplc.Val>(1)
+    args2.push(uplc.Val.from_data(a2.mk_data_map(kv2)))
+    assert(eval_flat_script(u_arts[1].flat_bytes, mut a2, args2).passed)
+
+    // 3. Extra unknown key rejected by untrusted @map, skipped by @trusted @map
+    let a3u = uplc.VmArena.new()
+    let kv3u = Vec.with_capacity<u32>(6)
+    kv3u.push(a3u.mk_data_bytes(std.bytes.of_str("name")))
+    kv3u.push(a3u.mk_data_bytes(std.bytes.of_str("ada")))
+    kv3u.push(a3u.mk_data_bytes(std.bytes.of_str("total")))
+    kv3u.push(a3u.mk_data_i64(5i64))
+    kv3u.push(a3u.mk_data_bytes(std.bytes.of_str("extra")))
+    kv3u.push(a3u.mk_data_i64(1i64))
+    let args3u = Vec.with_capacity<uplc.Val>(1)
+    args3u.push(uplc.Val.from_data(a3u.mk_data_map(kv3u)))
+    assert(!eval_flat_script(u_arts[0].flat_bytes, mut a3u, args3u).passed)
+
+    let a3t = uplc.VmArena.new()
+    let kv3t = Vec.with_capacity<u32>(6)
+    kv3t.push(a3t.mk_data_bytes(std.bytes.of_str("name")))
+    kv3t.push(a3t.mk_data_bytes(std.bytes.of_str("ada")))
+    kv3t.push(a3t.mk_data_bytes(std.bytes.of_str("total")))
+    kv3t.push(a3t.mk_data_i64(5i64))
+    kv3t.push(a3t.mk_data_bytes(std.bytes.of_str("extra")))
+    kv3t.push(a3t.mk_data_i64(1i64))
+    let args3t = Vec.with_capacity<uplc.Val>(1)
+    args3t.push(uplc.Val.from_data(a3t.mk_data_map(kv3t)))
+    assert(eval_flat_script(t_arts[0].flat_bytes, mut a3t, args3t).passed)
+
+    // 4. Duplicate key with same length 2 (`total`, `total`, missing `name`) rejected by untrusted @map
+    let a4 = uplc.VmArena.new()
+    let kv4 = Vec.with_capacity<u32>(4)
+    kv4.push(a4.mk_data_bytes(std.bytes.of_str("total")))
+    kv4.push(a4.mk_data_i64(5i64))
+    kv4.push(a4.mk_data_bytes(std.bytes.of_str("total")))
+    kv4.push(a4.mk_data_i64(9i64))
+    let args4 = Vec.with_capacity<uplc.Val>(1)
+    args4.push(uplc.Val.from_data(a4.mk_data_map(kv4)))
+    assert(!eval_flat_script(u_arts[0].flat_bytes, mut a4, args4).passed)
+
+    // 5. Corrupted unread field (`name` is Int instead of Bytes): passes lazy let?, rejected by validate(m) even on @trusted @map!
+    let a5_lazy = uplc.VmArena.new()
+    let kv5l = Vec.with_capacity<u32>(4)
+    kv5l.push(a5_lazy.mk_data_bytes(std.bytes.of_str("name")))
+    kv5l.push(a5_lazy.mk_data_i64(999i64))
+    kv5l.push(a5_lazy.mk_data_bytes(std.bytes.of_str("total")))
+    kv5l.push(a5_lazy.mk_data_i64(5i64))
+    let args5l = Vec.with_capacity<uplc.Val>(1)
+    args5l.push(uplc.Val.from_data(a5_lazy.mk_data_map(kv5l)))
+    assert(eval_flat_script(u_arts[0].flat_bytes, mut a5_lazy, args5l).passed)
+
+    let a5_strict = uplc.VmArena.new()
+    let kv5s = Vec.with_capacity<u32>(4)
+    kv5s.push(a5_strict.mk_data_bytes(std.bytes.of_str("name")))
+    kv5s.push(a5_strict.mk_data_i64(999i64))
+    kv5s.push(a5_strict.mk_data_bytes(std.bytes.of_str("total")))
+    kv5s.push(a5_strict.mk_data_i64(5i64))
+    let args5s = Vec.with_capacity<uplc.Val>(1)
+    args5s.push(uplc.Val.from_data(a5_strict.mk_data_map(kv5s)))
+    assert(!eval_flat_script(t_arts[1].flat_bytes, mut a5_strict, args5s).passed)
+
+    // 6. CPS holds/opt on @map let? and validate(m)
+    let cps_src = "import (
+    data,
+    map,
+)
+
+@map
+type Meta:
+    a: Int
+    b: Bytes
+
+fn? decode_meta(raw: Data) -> Int:
+    let? m: Meta = raw
+    m.a
+
+fn? check_meta_full(raw: Data) -> Unit:
+    let? m: Meta = raw
+    validate(m)
+
+test \"@map cps holds and opt\":
+    let good = data.to_data(map.empty() |> map.insert(#62, data.bytes(#aa)) |> map.insert(#61, data.int(3)))
+    let missing = data.to_data(map.empty() |> map.insert(#61, data.int(3)))
+    let extra = data.to_data(map.empty() |> map.insert(#63, data.int(0)) |> map.insert(#62, data.bytes(#aa)) |> map.insert(#61, data.int(3)))
+    let bad_unread = data.to_data(map.empty() |> map.insert(#62, data.int(999)) |> map.insert(#61, data.int(3)))
+
+    assert holds(decode_meta(good))
+    assert not holds(decode_meta(missing))
+    assert not holds(decode_meta(extra))
+    assert not holds(decode_meta(data.int(1)))
+    assert not holds(decode_meta(data.list([data.int(3), data.bytes(#aa)])))
+    assert holds(decode_meta(bad_unread))
+    assert holds(check_meta_full(good))
+    assert not holds(check_meta_full(bad_unread))
+    match opt(decode_meta(missing)):
+        Option::Some(_) ->
+            assert false
+        Option::None ->
+            assert true
+"
+    let results = run_source_tests(cps_src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "layout attributes validate in typecheck and work end-to-end with fuzzing and shrinking" {
+    // 1. Invalid layout attributes produce nash::type::invalid_layout
+    let bad_cases = Vec.with_capacity<str>(4)
+    bad_cases.push("@transparent\ntype BadTwo:\n    a: Int\n    b: Int\n")
+    bad_cases.push("@transparent\ntype BadEnum:\n    A\n    B\n")
+    bad_cases.push("@list\ntype BadListEnum:\n    A(x: Int)\n    B\n")
+    bad_cases.push("@map\ntype BadMapEnum:\n    A(x: Int)\n    B\n")
+    for i in 0..bad_cases.len() {
+        let got_code = ""
+        let _ = check_source(bad_cases[i]) catch {
+            CompileError.Error(d) => {
+                match d.code {
+                    .Some(c) => { got_code = c }
+                    .None => {}
+                }
+                CheckedProgram { types: TypeArena.new(), stdlib: Vec.new<StdFnSpec>(), modules: Vec.new<CheckedModule>() }
+            }
+        }
+        assert(got_code == "nash::type::invalid_layout")
+    }
+
+    // 2. Fuzz generation, validation, and key-preserving shrinking across @map, @list, and @transparent
+    let fuzz_src = "import data
+
+@map
+type Meta:
+    score: Int
+    tag: Bytes
+
+@list
+type PairL:
+    x: Int
+    y: Int
+
+@transparent
+type Wrap:
+    n: Int
+
+fuzz \"all layouts generate valid CBOR Data and roundtrip\"(m: Meta, l: PairL, w: Wrap):
+    validate(m)
+    validate(l)
+    validate(w)
+    assert m { score: m.score + 1 }.score == m.score + 1
+    assert data.to_data(l) == data.list([data.int(l.x), data.int(l.y)])
+    assert data.to_data(w) == data.int(w.n)
+
+fuzz \"buggy_map_threshold\"(m: Meta):
+    assume m.score >= 0
+    assert m.score < 5
+"
+    let cfg = FuzzConfig { runs: 60u32, seed: 42u64, max_discards: 600u32 }
+    let results = run_source_fuzzes(fuzz_src, CodegenOpts.release_balanced(), cfg)?
+    assert(results.len() == 2u64)
+    assert(results[0].passed)
+    assert(results[0].runs_completed == 60u32)
+    assert(!results[1].passed)
+    assert(results[1].counterexample == "m = Meta { score: 5, tag: # }")
+}

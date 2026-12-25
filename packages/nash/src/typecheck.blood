@@ -1042,6 +1042,54 @@ priv fn Checker.resolve_type_bodies(mut c: Checker) fails { CompileError } {
                     ResolvedTypeKind.Enum(rvars)
                 }
             }
+            let tspan = c.modules[m].parsed.types[ti].span
+            let tlayout = c.modules[m].parsed.types[ti].layout
+            let tname = c.modules[m].parsed.types[ti].name.clone()
+            match tlayout {
+                .DefaultConstr => {}
+                .Transparent => {
+                    let is_single_rec = match kind {
+                        .Record(fs) => fs.len() == 1u64
+                        _ => false
+                    }
+                    if !is_single_rec {
+                        fail .Error(
+                            Diag.new(tspan, "`@transparent` on `${tname}` requires a single-field record type")
+                                .with_code("nash::type::invalid_layout")
+                                .with_label("`@transparent` only applies to records with exactly 1 field")
+                                .with_help("use a record with 1 field, or remove `@transparent`"),
+                        )
+                    }
+                }
+                .ListLayout => {
+                    let is_rec = match kind {
+                        .Record(_) => true
+                        _ => false
+                    }
+                    if !is_rec {
+                        fail .Error(
+                            Diag.new(tspan, "`@list` on `${tname}` is only valid on record types")
+                                .with_code("nash::type::invalid_layout")
+                                .with_label("`@list` cannot be applied to non-record types")
+                                .with_help("remove `@list` or change `${tname}` to a record type"),
+                        )
+                    }
+                }
+                .MapLayout => {
+                    let is_rec = match kind {
+                        .Record(_) => true
+                        _ => false
+                    }
+                    if !is_rec {
+                        fail .Error(
+                            Diag.new(tspan, "`@map` on `${tname}` is only valid on record types")
+                                .with_code("nash::type::invalid_layout")
+                                .with_label("`@map` cannot be applied to non-record types")
+                                .with_help("remove `@map` or change `${tname}` to a record type"),
+                        )
+                    }
+                }
+            }
             c.types.defs[did].kind = move kind
             did += 1u64
         }
