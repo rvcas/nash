@@ -2789,4 +2789,125 @@ test "external @author/package loading from nash.json on disk with transitive de
     }
 }
 
+test "stdlib list.take/foldr/concat/zip, list ++, array.map/foldl, and pair.map_fst/map_snd/swap" {
+    let src = "import (
+    array,
+    bytes,
+    data,
+    list,
+    pair,
+)
+
+type Item:
+    id: Int
+    tag: Bytes
+
+fn? list_concat_cps(a: List<Int>, b: List<Int>) -> List<Int>:
+    let? h = list.head(a)
+    [h] ++ b
+
+test \"list take foldr concat zip, array map foldl, pair map_fst map_snd swap\":
+    -- list.take: normal, boundary, negative, empty, piped, and DataElemList
+    assert list.take(2, [10, 20, 30, 40]) == [10, 20]
+    assert list.take(0, [10, 20]) == []
+    assert list.take(-3, [10, 20]) == []
+    assert list.take(5, [10, 20]) == [10, 20]
+    assert list.take(3, []) == []
+    assert ([1, 2, 3, 4] |> list.take(3)) == [1, 2, 3]
+    let raw_items = data.list([
+        data.to_data(Item { id: 1, tag: #aa }),
+        data.to_data(Item { id: 2, tag: #bb }),
+        data.to_data(Item { id: 3, tag: #cc }),
+    ])
+    let? items: List<Item> = raw_items
+    let first_two = list.take(2, items)
+    assert list.length(first_two) == 2
+    let? it0 = list.head(first_two)
+    assert it0.id == 1
+
+    -- list.foldr: verifies right-associative order (10 - (3 - (1 - 0)) = 8)
+    assert list.foldr(0, (x, acc) -> x - acc, [10, 3, 1]) == 8
+    assert list.foldl(0, (acc, x) -> acc - x, [10, 3, 1]) == -14
+    assert list.foldr(99, (x, acc) -> x + acc, []) == 99
+    assert list.foldr(0, (it, acc) -> it.id + acc, items) == 6
+
+    -- list.concat and `++` on List<T> (including mixed Native/DataElemList and CPS)
+    assert list.concat([1, 2], [3, 4]) == [1, 2, 3, 4]
+    assert list.concat([], [3, 4]) == [3, 4]
+    assert list.concat([1, 2], []) == [1, 2]
+    assert ([1, 2] ++ [3, 4]) == [1, 2, 3, 4]
+    let extra = [Item { id: 4, tag: #dd }]
+    let all_items = items ++ extra
+    assert list.length(all_items) == 4
+    let? raw_ints: List<Int> = data.list([data.int(10), data.int(20)])
+    assert (raw_ints ++ [30]) == [10, 20, 30]
+    assert ([5] ++ raw_ints) == [5, 10, 20]
+    assert holds(list_concat_cps([7, 8], [9]))
+    assert not holds(list_concat_cps([], [9]))
+
+    -- list.zip: equal, unequal, empty, heterogeneous, and Pair<Data, Data>
+    let zipped = list.zip([1, 2, 3], [#aa, #bb])
+    assert list.length(zipped) == 2
+    let? z0 = list.head(zipped)
+    assert pair.fst(z0) == 1
+    assert pair.snd(z0) == #aa
+    let? z1 = list.head(list.tail(zipped))
+    assert pair.fst(z1) == 2
+    assert pair.snd(z1) == #bb
+    assert list.is_empty(list.zip([], [1, 2]))
+    assert list.is_empty(list.zip([1, 2], []))
+    let d_pairs = list.zip([data.int(1), data.int(2)], [data.bytes(#aa), data.bytes(#bb)])
+    let d_map = data.map(d_pairs)
+    assert list.length(data.un_map(d_map)) == 2
+
+    -- array.map & array.foldl: primitives, type-changing map, records, and empty array
+    let arr = array.from_list([1, 2, 3])
+    let doubled = arr |> array.map(x -> x * 10)
+    assert array.length(doubled) == 3
+    assert array.index(0, doubled) == 10
+    assert array.index(1, doubled) == 20
+    assert array.index(2, doubled) == 30
+    let bools = array.map(x -> x > 1, arr)
+    assert not array.index(0, bools)
+    assert array.index(1, bools)
+    assert array.index(2, bools)
+    let empty_arr = array.from_list([])
+    assert array.length(array.map(x -> x + 1, empty_arr)) == 0
+    assert array.foldl(0, (acc, x) -> acc * 10 + x, arr) == 123
+    assert array.foldl(42, (acc, x) -> acc + x, empty_arr) == 42
+    let item_arr = array.from_list(items)
+    let id_arr = array.map(it -> it.id * 2, item_arr)
+    assert array.index(2, id_arr) == 6
+    assert array.foldl(0, (acc, it) -> acc + it.id, item_arr) == 6
+
+    -- pair.map_fst, pair.map_snd, and heterogeneous pair.swap
+    let p = (7, #cafe)
+    let p_swapped = pair.swap(p)
+    assert pair.fst(p_swapped) == #cafe
+    assert pair.snd(p_swapped) == 7
+    let p_fst = p |> pair.map_fst(n -> n > 5)
+    assert pair.fst(p_fst)
+    assert pair.snd(p_fst) == #cafe
+    let p_snd = p |> pair.map_snd(bs -> bytes.length(bs))
+    assert pair.fst(p_snd) == 7
+    assert pair.snd(p_snd) == 2
+    let z0_mapped = z0 |> pair.map_fst(n -> n + 10) |> pair.map_snd(bs -> bytes.length(bs))
+    assert pair.fst(z0_mapped) == 11
+    assert pair.snd(z0_mapped) == 1
+    let dp = (data.int(1), data.bytes(#aa))
+    let dp_swapped = pair.swap(dp)
+    assert data.un_bytes(pair.fst(dp_swapped)) == #aa
+    assert data.un_int(pair.snd(dp_swapped)) == 1
+    let dp_m = dp |> pair.map_fst(d -> data.int(data.un_int(d) + 5))
+    assert data.un_int(pair.fst(dp_m)) == 6
+"
+    let dev_res = run_source_tests(src, CodegenOpts.dev())?
+    assert(dev_res.len() == 1u64)
+    assert(dev_res[0].passed)
+    let rel_res = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(rel_res.len() == 1u64)
+    assert(rel_res[0].passed)
+}
+
+
 

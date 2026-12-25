@@ -91,8 +91,8 @@ priv fn last_path_segment(path: str) -> str {
     parts[parts.len() - 1u64].clone()
 }
 
-/// Decode a compact stdlib type code char into a `TyId` given fresh generic vars `(tv_a, tv_b)`.
-priv fn Checker.decode_std_ty(mut c: Checker, code: u8, tv_a: u32, tv_b: u32) -> u32 {
+/// Decode a compact stdlib type code char into a `TyId` given fresh generic vars `(tv_a, tv_b, tv_c)`.
+priv fn Checker.decode_std_ty(mut c: Checker, code: u8, tv_a: u32, tv_b: u32, tv_c: u32) -> u32 {
     match code {
         73 => TY_NASH_INT                         // 'I'
         66 => TY_NASH_BYTES                       // 'B'
@@ -109,7 +109,15 @@ priv fn Checker.decode_std_ty(mut c: Checker, code: u8, tv_a: u32, tv_b: u32) ->
         76 => c.types.mk_list(tv_a)               // 'L' = List<A>
         113 => c.types.mk_list(tv_b)              // 'q' = List<B>
         65 => c.types.mk_array(tv_a)              // 'A' = Array<A>
+        82 => c.types.mk_array(tv_b)              // 'R' = Array<B>
         80 => c.types.mk_pair(tv_a, tv_b)         // 'P' = Pair<A, B>
+        87 => c.types.mk_pair(tv_b, tv_a)         // 'W' = Pair<B, A>
+        88 => c.types.mk_pair(tv_c, tv_b)         // 'X' = Pair<C, B>
+        89 => c.types.mk_pair(tv_a, tv_c)         // 'Y' = Pair<A, C>
+        90 => {                                   // 'Z' = List<Pair<A, B>>
+            let p = c.types.mk_pair(tv_a, tv_b)
+            c.types.mk_list(p)
+        }
         109 => c.types.mk_map(tv_a, tv_b)         // 'm' = Map<A, B>
         105 => c.types.mk_list(TY_NASH_INT)       // 'i' = List<Int>
         107 => c.types.mk_list(TY_NASH_BYTES)     // 'k' = List<Bytes>
@@ -140,6 +148,22 @@ priv fn Checker.decode_std_ty(mut c: Checker, code: u8, tv_a: u32, tv_b: u32) ->
             ps.push(tv_a)
             c.types.mk_fn(ps, tv_b, true)
         }
+        114 => {                                  // 'r' = fn?(A, B) -> B
+            let ps = Vec.new<u32>()
+            ps.push(tv_a)
+            ps.push(tv_b)
+            c.types.mk_fn(ps, tv_b, true)
+        }
+        118 => {                                  // 'v' = fn?(A) -> C
+            let ps = Vec.new<u32>()
+            ps.push(tv_a)
+            c.types.mk_fn(ps, tv_c, true)
+        }
+        119 => {                                  // 'w' = fn?(B) -> C
+            let ps = Vec.new<u32>()
+            ps.push(tv_b)
+            c.types.mk_fn(ps, tv_c, true)
+        }
         79 => c.types.mk_option(tv_a)             // 'O' = Option<A>
         81 => c.types.mk_option(tv_b)             // 'Q' = Option<B>
         111 => {                                  // 'o' = fn?(A) -> Option<B>
@@ -167,13 +191,14 @@ priv fn Checker.instantiate_std_fn(mut c: Checker, std_idx: u32) -> (u32, bool) 
     let failable = c.stdlib[std_idx.to_u64()].failable
     let tv_a = c.types.fresh_var()
     let tv_b = c.types.fresh_var()
+    let tv_c = c.types.fresh_var()
     let pbytes = std.bytes.of_str(pc)
     let params = Vec.with_capacity<u32>(pbytes.len())
     for i in 0..pbytes.len() {
-        params.push(c.decode_std_ty(pbytes[i], tv_a, tv_b))
+        params.push(c.decode_std_ty(pbytes[i], tv_a, tv_b, tv_c))
     }
     let rbytes = std.bytes.of_str(rc)
-    let ret = if rbytes.is_empty() { TY_NASH_UNIT } else { c.decode_std_ty(rbytes[0], tv_a, tv_b) }
+    let ret = if rbytes.is_empty() { TY_NASH_UNIT } else { c.decode_std_ty(rbytes[0], tv_a, tv_b, tv_c) }
     (c.types.mk_fn(params, ret, failable), failable)
 }
 
@@ -2054,10 +2079,19 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     match c.modules[m].parsed.exprs[acopy[i].to_u64()] {
                         .Hole { span: _ } => hole_tys.push(expected_params[i])
                         _ => {
-                            let (aty, af) = c.check_expr(acopy[i])?
-                            c.types.unify(expected_params[i], aty, span)?
-                            if af { any_fail = true }
+                            if !c.is_lambda_expr(m, acopy[i]) {
+                                let (aty, af) = c.check_expr(acopy[i])?
+                                c.types.unify(expected_params[i], aty, span)?
+                                if af { any_fail = true }
+                            }
                         }
+                    }
+                }
+                for i in 0..acopy.len() {
+                    if c.is_lambda_expr(m, acopy[i]) {
+                        let (aty, af) = c.check_lambda_with_expected(m, acopy[i], expected_params[i], span)?
+                        c.types.unify(expected_params[i], aty, span)?
+                        if af { any_fail = true }
                     }
                 }
                 let partial_ty = c.types.mk_fn(hole_tys, ret_ty, fn_failable)
@@ -2067,10 +2101,22 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 return (partial_ty, any_fail)
             }
 
+            // Pass 1: check non-lambda args first so data-last arguments resolve generic types
+            // before lambda bodies are checked (e.g. `list.map(x -> x.field, items)`).
             for i in 0..acopy.len() {
-                let (aty, af) = c.check_expr(acopy[i])?
-                c.types.unify(expected_params[i], aty, span)?
-                if af { any_fail = true }
+                if !c.is_lambda_expr(m, acopy[i]) {
+                    let (aty, af) = c.check_expr(acopy[i])?
+                    c.types.unify(expected_params[i], aty, span)?
+                    if af { any_fail = true }
+                }
+            }
+            // Pass 2: check lambda args with bidirectional expected parameter types.
+            for i in 0..acopy.len() {
+                if c.is_lambda_expr(m, acopy[i]) {
+                    let (aty, af) = c.check_lambda_with_expected(m, acopy[i], expected_params[i], span)?
+                    c.types.unify(expected_params[i], aty, span)?
+                    if af { any_fail = true }
+                }
             }
             if fn_failable {
                 c.require_fail_ctx(span, "calling failable function")?
@@ -2119,8 +2165,15 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     for i in 0..acopy.len() {
                         if acopy[i] == lhs {
                             c.types.unify(fn_info.0[i], lty, span)?
-                        } else {
+                        } else if !c.is_lambda_expr(m, acopy[i]) {
                             let (aty, af) = c.check_expr(acopy[i])?
+                            c.types.unify(fn_info.0[i], aty, span)?
+                            if af { any_fail = true }
+                        }
+                    }
+                    for i in 0..acopy.len() {
+                        if acopy[i] != lhs && c.is_lambda_expr(m, acopy[i]) {
+                            let (aty, af) = c.check_lambda_with_expected(m, acopy[i], fn_info.0[i], span)?
                             c.types.unify(fn_info.0[i], aty, span)?
                             if af { any_fail = true }
                         }
@@ -2594,4 +2647,70 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
     c.modules[m].expr_meta[expr_id.to_u64()].ty = result.0
     c.modules[m].expr_meta[expr_id.to_u64()].failable = result.1
     result
+}
+
+priv fn Checker.is_lambda_expr(c: Checker, m: u64, expr_id: u32) -> bool {
+    match c.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Lambda { params: _, body: _, span: _ } => true
+        _ => false
+    }
+}
+
+/// Check a lambda expression with bidirectional expected parameter types from an enclosing call/pipe.
+priv fn Checker.check_lambda_with_expected(
+    mut c: Checker,
+    m: u64,
+    expr_id: u32,
+    expected_ty: u32,
+    span: Span,
+) -> (u32, bool) fails { CompileError } {
+    let (pnames, ptes, body) = match c.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Lambda { params, body, span: _ } => {
+            let np = params.len()
+            let ns = Vec.with_capacity<str>(np)
+            let ts = Vec.with_capacity<u32>(np)
+            for i in 0..np {
+                ns.push(params[i].name.clone())
+                ts.push(params[i].ty)
+            }
+            (ns, ts, body)
+        }
+        _ => return c.check_expr(expr_id)?
+    }
+    let np = pnames.len()
+    let er = c.types.resolve(expected_ty)
+    let exp_params = match c.types.tys[er.to_u64()] {
+        .Fn { params, ret: _, failable: _ } => {
+            let ps = Vec.with_capacity<u32>(params.len())
+            for i in 0..params.len() { ps.push(params[i]) }
+            ps
+        }
+        _ => Vec.new<u32>()
+    }
+    c.push_scope()
+    let ptys = Vec.with_capacity<u32>(np)
+    let empty_tp = Map.new<str, u32>()
+    for i in 0..np {
+        let pt = if ptes[i] == NO_NODE {
+            if exp_params.len() == np {
+                c.types.resolve(exp_params[i])
+            } else {
+                c.types.fresh_var()
+            }
+        } else {
+            let ann = c.resolve_type_expr(m, ptes[i], empty_tp)?
+            if exp_params.len() == np {
+                c.types.unify(exp_params[i], ann, span)?
+            }
+            ann
+        }
+        ptys.push(pt)
+        c.bind(pnames[i].clone(), pt)
+    }
+    let (bty, bf) = c.check_expr(body)?
+    c.pop_scope()
+    let fn_ty = c.types.mk_fn(ptys, bty, bf)
+    c.modules[m].expr_meta[expr_id.to_u64()].ty = fn_ty
+    c.modules[m].expr_meta[expr_id.to_u64()].failable = false
+    (fn_ty, false)
 }

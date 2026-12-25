@@ -3483,6 +3483,124 @@ priv fn Codegen.emit_stdlib_fn_value(mut g: Codegen, std_idx: u32, fn_ty: u32) -
     lam
 }
 
+/// Exact `ValRepr` produced by `emit_cb_arg(term, elem_ty, elem_repr)`.
+priv fn Codegen.cb_arg_result_repr(g: Codegen, elem_ty: u32, elem_repr: ValRepr) -> ValRepr {
+    if elem_repr == .RawData {
+        let u = g.prog.types.underlying(elem_ty)
+        return match g.prog.types.tys[u.to_u64()] {
+            .Int | .Bytes | .String | .Bool | .Value | .Array(_) | .Unit | .Option(_) | .Pair(_, _) => .Native
+            .Map(_, _) => .DataPairList
+            .List(_) => .DataElemList
+            _ => .RawData
+        }
+    }
+    if elem_repr == .DataElemList || elem_repr == .DataPairList {
+        return elem_repr
+    }
+    g.stdlib_param_repr(elem_ty)
+}
+
+/// Emit an inline `.Lambda` expression with explicit parameter `ValRepr` overrides.
+priv fn Codegen.emit_lambda_with_reprs(mut g: Codegen, expr_id: u32, param_reprs: [ValRepr]) -> (u32, ValRepr) fails { CompileError } {
+    let m = g.mod_idx
+    let meta = g.prog.modules[m].expr_meta[expr_id.to_u64()]
+    let (pnames, body) = match g.prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Lambda { params, body, span: _ } => {
+            let np = params.len()
+            let ns = Vec.with_capacity<str>(np)
+            for i in 0..np { ns.push(params[i].name.clone()) }
+            (ns, body)
+        }
+        _ => return g.emit_expr(expr_id)?
+    }
+    let np = pnames.len()
+    let ptys = match g.prog.types.tys[g.prog.types.resolve(meta.ty).to_u64()] {
+        .Fn { params: fp, ret: _, failable: _ } => {
+            let out = Vec.with_capacity<u32>(fp.len())
+            for i in 0..fp.len() { out.push(fp[i]) }
+            out
+        }
+        _ => Vec.new<u32>()
+    }
+    for i in 0..np {
+        let pt = if i < ptys.len() { ptys[i] } else { TY_NASH_DATA }
+        let pr = if i < param_reprs.len() { param_reprs[i] } else { g.stdlib_param_repr(pt) }
+        g.push_var(pnames[i].clone(), pt, pr)
+    }
+    let (bt, br) = g.emit_expr(body)?
+    let bty = g.prog.modules[m].expr_meta[body.to_u64()].ty
+    let (bn, _) = g.ensure_native(bt, bty, br)
+    g.pop_vars(np)
+    let lam = bn
+    for _ in 0..np { lam = g.ast.add_lam(lam) }
+    (lam, .Native)
+}
+
+/// Compute callback parameter `ValRepr`s for a higher-order stdlib function given already-emitted non-lambda args.
+priv fn Codegen.stdlib_cb_param_reprs(g: Codegen, std_idx: u32, a_tys: [u32], a_reprs: [ValRepr]) -> Vec<ValRepr> {
+    let out = Vec.new<ValRepr>()
+    let lower = g.prog.stdlib[std_idx.to_u64()].lower
+    match lower {
+        .Special(sid) => {
+            if (sid == SP_LIST_MAP || sid == SP_LIST_FILTER) && a_tys.len() >= 2u64 {
+                let elem_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[1]).to_u64()] {
+                    .List(e) => e
+                    _ => TY_NASH_DATA
+                }
+                let er: ValRepr = if a_reprs[1] == .DataElemList || a_reprs[1] == .RawData { .RawData } else { .Native }
+                out.push(g.cb_arg_result_repr(elem_ty, er))
+            } else if (sid == SP_LIST_FOLDL || sid == SP_LIST_FOLDR) && a_tys.len() >= 3u64 {
+                let elem_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[2]).to_u64()] {
+                    .List(e) => e
+                    _ => TY_NASH_DATA
+                }
+                let er: ValRepr = if a_reprs[2] == .DataElemList || a_reprs[2] == .RawData { .RawData } else { .Native }
+                let acc_r = g.cb_arg_result_repr(a_tys[0], a_reprs[0])
+                let elem_r = g.cb_arg_result_repr(elem_ty, er)
+                if sid == SP_LIST_FOLDL {
+                    out.push(acc_r)
+                    out.push(elem_r)
+                } else {
+                    out.push(elem_r)
+                    out.push(acc_r)
+                }
+            } else if sid == SP_ARRAY_MAP && a_tys.len() >= 2u64 {
+                let elem_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[1]).to_u64()] {
+                    .Array(e) => e
+                    _ => TY_NASH_DATA
+                }
+                let er: ValRepr = if g.is_data_elem_ty(elem_ty) { .RawData } else { .Native }
+                out.push(g.cb_arg_result_repr(elem_ty, er))
+            } else if sid == SP_ARRAY_FOLDL && a_tys.len() >= 3u64 {
+                let elem_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[2]).to_u64()] {
+                    .Array(e) => e
+                    _ => TY_NASH_DATA
+                }
+                let er: ValRepr = if g.is_data_elem_ty(elem_ty) { .RawData } else { .Native }
+                out.push(g.cb_arg_result_repr(a_tys[0], a_reprs[0]))
+                out.push(g.cb_arg_result_repr(elem_ty, er))
+            } else if (sid == SP_OPTION_MAP || sid == SP_OPTION_AND_THEN || sid == SP_OPTION_FILTER) && a_tys.len() >= 2u64 {
+                let inner_ty = match g.prog.types.tys[g.prog.types.underlying(a_tys[1]).to_u64()] {
+                    .Option(e) => e
+                    _ => TY_NASH_DATA
+                }
+                let er: ValRepr = if a_reprs[1] == .RawData { .RawData } else { .Native }
+                out.push(g.cb_arg_result_repr(inner_ty, er))
+            } else if (sid == SP_PAIR_MAP_FST || sid == SP_PAIR_MAP_SND) && a_tys.len() >= 2u64 {
+                let (a_ty, b_ty) = match g.prog.types.tys[g.prog.types.underlying(a_tys[1]).to_u64()] {
+                    .Pair(a, b) => (a, b)
+                    _ => (TY_NASH_DATA, TY_NASH_DATA)
+                }
+                let pick_ty = if sid == SP_PAIR_MAP_FST { a_ty } else { b_ty }
+                let er: ValRepr = if a_reprs[1] == .RawData { .RawData } else { .Native }
+                out.push(g.cb_arg_result_repr(pick_ty, er))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Emit a bundled stdlib call with data-last -> UPLC argument adaptation and 100% direct inlining!
 priv fn Codegen.emit_stdlib_call(mut g: Codegen, std_idx: u32, arg_exprs: [u32], ret_ty: u32) -> (u32, ValRepr) fails { CompileError } {
     let m = g.mod_idx
@@ -3490,12 +3608,31 @@ priv fn Codegen.emit_stdlib_call(mut g: Codegen, std_idx: u32, arg_exprs: [u32],
     let a_terms = Vec.with_capacity<u32>(na)
     let a_reprs = Vec.with_capacity<ValRepr>(na)
     let a_tys = Vec.with_capacity<u32>(na)
+    let is_lam = Vec.with_capacity<bool>(na)
     for i in 0..na {
         let ety = g.prog.modules[m].expr_meta[arg_exprs[i].to_u64()].ty
-        let (t, r) = g.emit_expr(arg_exprs[i])?
-        a_terms.push(t)
-        a_reprs.push(r)
         a_tys.push(ety)
+        let lam_flag = match g.prog.modules[m].parsed.exprs[arg_exprs[i].to_u64()] {
+            .Lambda { params: _, body: _, span: _ } => true
+            _ => false
+        }
+        is_lam.push(lam_flag)
+        if lam_flag {
+            a_terms.push(0u32)
+            a_reprs.push(.Native)
+        } else {
+            let (t, r) = g.emit_expr(arg_exprs[i])?
+            a_terms.push(t)
+            a_reprs.push(r)
+        }
+    }
+    for i in 0..na {
+        if is_lam[i] {
+            let cb_reprs = g.stdlib_cb_param_reprs(std_idx, a_tys.view_of(), a_reprs.view_of())
+            let (t, r) = g.emit_lambda_with_reprs(arg_exprs[i], cb_reprs.view_of())?
+            a_terms[i] = t
+            a_reprs[i] = r
+        }
     }
     g.emit_stdlib_lowered(std_idx, a_terms.view_of(), a_tys.view_of(), a_reprs.view_of(), ret_ty)?
 }
@@ -3836,6 +3973,55 @@ priv fn Codegen.emit_option_special(
     (g.ast.add_case(opt_term, brs), out_r)
 }
 
+/// Concatenate two lists (`xs ++ ys` / `list.concat(xs, ys)`), preserving `ys`'s list
+/// representation (`Native` or `DataElemList`) in a single traversal of `xs`.
+priv fn Codegen.emit_list_concat(
+    mut g: Codegen,
+    lhs_t: u32,
+    lhs_r: ValRepr,
+    rhs_t: u32,
+    rhs_r: ValRepr,
+    list_ty: u32,
+) -> (u32, ValRepr) fails { CompileError } {
+    let elem_ty = match g.prog.types.tys[g.prog.types.underlying(list_ty).to_u64()] {
+        .List(e) => e
+        _ => TY_NASH_DATA
+    }
+    let (xs, lr) = g.ensure_native(lhs_t, list_ty, lhs_r)
+    let (ys, rr) = g.ensure_native(rhs_t, list_ty, rhs_r)
+    let in_er: ValRepr = if lr == .DataElemList { .RawData } else { .Native }
+    let lvl = std.text.show(g.env.len())
+    let ys_name = "__lcys_${lvl}"
+    let f_name = "__lcf_${lvl}"
+    let l_name = "__lcl_${lvl}"
+    let h_name = "__lch_${lvl}"
+    let t_name = "__lct_${lvl}"
+    g.push_var(ys_name, list_ty, rr)
+    g.push_var(f_name, TY_NASH_UNIT, .Native)
+    g.push_var(l_name, list_ty, lr)
+    let nil_br = g.env_var(ys_name)
+    g.push_var(h_name, elem_ty, in_er)
+    g.push_var(t_name, list_ty, lr)
+    let elem_out = if lr == rr {
+        g.env_var(h_name)
+    } else if rr == .DataElemList {
+        g.ensure_data(g.env_var(h_name), elem_ty, in_er)?
+    } else {
+        g.emit_cb_arg(g.env_var(h_name), elem_ty, in_er)
+    }
+    let f_call = g.ast.add_apply(g.env_var(f_name), g.env_var(f_name))
+    let rec = g.ast.add_apply(f_call, g.env_var(t_name))
+    let cons_body = g.emit_app2(uplc.BI_MK_CONS, elem_out, rec)
+    g.pop_vars(2u64)
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+    let body = g.emit_case_list(g.env_var(l_name), cons_lam, nil_br)
+    g.pop_vars(3u64)
+    let loop_fn = g.ast.add_lam(g.ast.add_lam(body))
+    let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+    let with_ys = g.ast.add_apply(g.ast.add_lam(g.ast.add_apply(fix, loop_fn)), ys)
+    (g.ast.add_apply(with_ys, xs), rr)
+}
+
 priv fn Codegen.emit_stdlib_special(
     mut g: Codegen,
     sid: u16,
@@ -3922,11 +4108,302 @@ priv fn Codegen.emit_stdlib_special(
             .Pair(a_ty, b_ty) => g.emit_pair_to_native(p_raw, a_ty, b_ty, p_r)
             _ => p_raw
         }
-        let fs = Vec.with_capacity<u32>(2)
-        fs.push(g.ast.add_var(1u32))
-        fs.push(g.ast.add_var(2u32))
-        let lam2 = g.ast.add_lam(g.ast.add_lam(g.ast.add_constr(0u64, fs)))
+        let is_data_pair = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+            .Pair(oa, ob) => g.is_data_ty(oa) && g.is_data_ty(ob)
+            _ => false
+        }
+        let swapped = if is_data_pair {
+            g.emit_app2(uplc.BI_MK_PAIR_DATA, g.ast.add_var(1u32), g.ast.add_var(2u32))
+        } else {
+            let fs = Vec.with_capacity<u32>(2)
+            fs.push(g.ast.add_var(1u32))
+            fs.push(g.ast.add_var(2u32))
+            g.ast.add_constr(0u64, fs)
+        }
+        let lam2 = g.ast.add_lam(g.ast.add_lam(swapped))
         return (g.emit_case_pair(p, lam2), .Native)
+    }
+    if sid == SP_PAIR_MAP_FST || sid == SP_PAIR_MAP_SND {
+        let cb_term = terms[0]
+        let (p_raw, p_r) = g.ensure_native(terms[1], tys[1], reprs[1])
+        let p = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+            .Pair(a_ty, b_ty) => g.emit_pair_to_native(p_raw, a_ty, b_ty, p_r)
+            _ => p_raw
+        }
+        let (out_a, out_b) = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+            .Pair(oa, ob) => (oa, ob)
+            _ => (TY_NASH_DATA, TY_NASH_DATA)
+        }
+        let is_data_pair = g.is_data_ty(out_a) && g.is_data_ty(out_b)
+        let lvl = std.text.show(g.env.len())
+        let cb_name = "__pmcb_${lvl}"
+        let p_name = "__pmp_${lvl}"
+        let a_name = "__pma_${lvl}"
+        let b_name = "__pmb_${lvl}"
+        g.push_var(cb_name, tys[0], .Native)
+        g.push_var(p_name, tys[1], .Native)
+        g.push_var(a_name, TY_NASH_DATA, .Native)
+        g.push_var(b_name, TY_NASH_DATA, .Native)
+        let new_a = if sid == SP_PAIR_MAP_FST {
+            g.ast.add_apply(g.env_var(cb_name), g.env_var(a_name))
+        } else {
+            g.env_var(a_name)
+        }
+        let new_b = if sid == SP_PAIR_MAP_SND {
+            g.ast.add_apply(g.env_var(cb_name), g.env_var(b_name))
+        } else {
+            g.env_var(b_name)
+        }
+        let pair_out = if is_data_pair {
+            let d1 = g.ensure_data(new_a, out_a, g.stdlib_param_repr(out_a))?
+            let d2 = g.ensure_data(new_b, out_b, g.stdlib_param_repr(out_b))?
+            g.emit_app2(uplc.BI_MK_PAIR_DATA, d1, d2)
+        } else {
+            let fs = Vec.with_capacity<u32>(2)
+            fs.push(new_a)
+            fs.push(new_b)
+            g.ast.add_constr(0u64, fs)
+        }
+        g.pop_vars(2u64)
+        let lam2 = g.ast.add_lam(g.ast.add_lam(pair_out))
+        let body = g.emit_case_pair(g.env_var(p_name), lam2)
+        g.pop_vars(2u64)
+        let outer = g.ast.add_apply(g.ast.add_apply(g.ast.add_lam(g.ast.add_lam(body)), cb_term), p)
+        return (outer, .Native)
+    }
+    if sid == SP_LIST_TAKE {
+        let (n_term, _) = g.ensure_native(terms[0], TY_NASH_INT, reprs[0])
+        let (xs, lr) = g.ensure_native(terms[1], tys[1], reprs[1])
+        let elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+            .List(e) => e
+            _ => TY_NASH_DATA
+        }
+        let er: ValRepr = if lr == .DataElemList { .RawData } else { .Native }
+        let nil_ty = g.nash_ty_to_uplc_ty(elem_ty, lr == .DataElemList)
+        let nil_t1 = g.ast.add_const(g.arena.mk_nil_list(nil_ty))
+        let nil_t2 = g.ast.add_const(g.arena.mk_nil_list(nil_ty))
+        let lvl = std.text.show(g.env.len())
+        let f_name = "__ltkf_${lvl}"
+        let k_name = "__ltkk_${lvl}"
+        let l_name = "__ltkl_${lvl}"
+        let h_name = "__ltkh_${lvl}"
+        let t_name = "__ltkt_${lvl}"
+        g.push_var(f_name, TY_NASH_UNIT, .Native)
+        g.push_var(k_name, TY_NASH_INT, .Native)
+        g.push_var(l_name, tys[1], lr)
+        let le_zero = g.emit_app2(uplc.BI_LESS_THAN_EQUALS_INTEGER, g.env_var(k_name), g.emit_int(0i64))
+        g.push_var(h_name, elem_ty, er)
+        g.push_var(t_name, tys[1], lr)
+        let k_dec = g.emit_app2(uplc.BI_SUBTRACT_INTEGER, g.env_var(k_name), g.emit_int(1i64))
+        let f_call = g.ast.add_apply(g.env_var(f_name), g.env_var(f_name))
+        let rec = g.ast.add_apply(g.ast.add_apply(f_call, k_dec), g.env_var(t_name))
+        let cons_body = g.emit_app2(uplc.BI_MK_CONS, g.env_var(h_name), rec)
+        g.pop_vars(2u64)
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+        let case_l = g.emit_case_list(g.env_var(l_name), cons_lam, nil_t1)
+        let body = g.emit_case_bool(le_zero, case_l, nil_t2)
+        g.pop_vars(3u64)
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(body)))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        return (g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(fix, loop_fn), n_term), xs), lr)
+    }
+    if sid == SP_LIST_FOLDR {
+        let init = g.emit_cb_arg(terms[0], tys[0], reprs[0])
+        let step_fn = terms[1]
+        let (xs, lr) = g.ensure_native(terms[2], tys[2], reprs[2])
+        let elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[2]).to_u64()] {
+            .List(e) => e
+            _ => TY_NASH_DATA
+        }
+        let er: ValRepr = if lr == .DataElemList { .RawData } else { .Native }
+        let lvl = std.text.show(g.env.len())
+        let step_name = "__lfrs_${lvl}"
+        let init_name = "__lfri_${lvl}"
+        let f_name = "__lfrf_${lvl}"
+        let l_name = "__lfrl_${lvl}"
+        let h_name = "__lfrh_${lvl}"
+        let t_name = "__lfrt_${lvl}"
+        g.push_var(step_name, tys[1], .Native)
+        g.push_var(init_name, tys[0], .Native)
+        g.push_var(f_name, TY_NASH_UNIT, .Native)
+        g.push_var(l_name, tys[2], lr)
+        let nil_br = g.env_var(init_name)
+        g.push_var(h_name, elem_ty, er)
+        g.push_var(t_name, tys[2], lr)
+        let cb_arg = g.emit_cb_arg(g.env_var(h_name), elem_ty, er)
+        let f_call = g.ast.add_apply(g.env_var(f_name), g.env_var(f_name))
+        let rec = g.ast.add_apply(f_call, g.env_var(t_name))
+        let cons_body = g.ast.add_apply(g.ast.add_apply(g.env_var(step_name), cb_arg), rec)
+        g.pop_vars(2u64)
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+        let body = g.emit_case_list(g.env_var(l_name), cons_lam, nil_br)
+        g.pop_vars(4u64)
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(body))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        let outer = g.ast.add_apply(g.ast.add_apply(g.ast.add_lam(g.ast.add_lam(g.ast.add_apply(fix, loop_fn))), step_fn), init)
+        return (g.ast.add_apply(outer, xs), g.stdlib_param_repr(ret_ty))
+    }
+    if sid == SP_LIST_CONCAT {
+        return g.emit_list_concat(terms[0], reprs[0], terms[1], reprs[1], ret_ty)?
+    }
+    if sid == SP_LIST_ZIP {
+        let (xs, lr) = g.ensure_native(terms[0], tys[0], reprs[0])
+        let (ys, rr) = g.ensure_native(terms[1], tys[1], reprs[1])
+        let a_ty = match g.prog.types.tys[g.prog.types.underlying(tys[0]).to_u64()] {
+            .List(e) => e
+            _ => TY_NASH_DATA
+        }
+        let b_ty = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+            .List(e) => e
+            _ => TY_NASH_DATA
+        }
+        let pair_ty = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+            .List(p) => p
+            _ => TY_NASH_DATA
+        }
+        let out_is_data_elem = g.is_data_elem_ty(pair_ty)
+        let out_uplc_ty = g.nash_ty_to_uplc_ty(pair_ty, out_is_data_elem)
+        let out_repr: ValRepr = if out_is_data_elem { .DataElemList } else { .Native }
+        let a_er: ValRepr = if lr == .DataElemList { .RawData } else { .Native }
+        let b_er: ValRepr = if rr == .DataElemList { .RawData } else { .Native }
+        let lvl = std.text.show(g.env.len())
+        let f_name = "__lzf_${lvl}"
+        let l1_name = "__lzl1_${lvl}"
+        let l2_name = "__lzl2_${lvl}"
+        let h1_name = "__lzh1_${lvl}"
+        let t1_name = "__lzt1_${lvl}"
+        let h2_name = "__lzh2_${lvl}"
+        let t2_name = "__lzt2_${lvl}"
+        g.push_var(f_name, TY_NASH_UNIT, .Native)
+        g.push_var(l1_name, tys[0], lr)
+        g.push_var(l2_name, tys[1], rr)
+        g.push_var(h1_name, a_ty, a_er)
+        g.push_var(t1_name, tys[0], lr)
+        g.push_var(h2_name, b_ty, b_er)
+        g.push_var(t2_name, tys[1], rr)
+        let d1 = g.ensure_data(g.env_var(h1_name), a_ty, a_er)?
+        let d2 = g.ensure_data(g.env_var(h2_name), b_ty, b_er)?
+        let pair_item = if out_is_data_elem {
+            let nil_d = g.ast.add_const(g.arena.mk_nil_list(uplc.TY_DATA))
+            let fs = g.emit_app2(uplc.BI_MK_CONS, d1, g.emit_app2(uplc.BI_MK_CONS, d2, nil_d))
+            g.emit_app2(uplc.BI_CONSTR_DATA, g.emit_int(0i64), fs)
+        } else {
+            g.emit_app2(uplc.BI_MK_PAIR_DATA, d1, d2)
+        }
+        let f_call = g.ast.add_apply(g.env_var(f_name), g.env_var(f_name))
+        let rec = g.ast.add_apply(g.ast.add_apply(f_call, g.env_var(t1_name)), g.env_var(t2_name))
+        let inner_cons_body = g.emit_app2(uplc.BI_MK_CONS, pair_item, rec)
+        g.pop_vars(2u64)
+        let inner_cons = g.ast.add_lam(g.ast.add_lam(inner_cons_body))
+        let nil_t1 = g.ast.add_const(g.arena.mk_nil_list(out_uplc_ty))
+        let outer_cons_body = g.emit_case_list(g.env_var(l2_name), inner_cons, nil_t1)
+        g.pop_vars(2u64)
+        let outer_cons = g.ast.add_lam(g.ast.add_lam(outer_cons_body))
+        let nil_t2 = g.ast.add_const(g.arena.mk_nil_list(out_uplc_ty))
+        let body = g.emit_case_list(g.env_var(l1_name), outer_cons, nil_t2)
+        g.pop_vars(3u64)
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(body)))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        return (g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(fix, loop_fn), xs), ys), out_repr)
+    }
+    if sid == SP_ARRAY_MAP {
+        let cb_term = terms[0]
+        let (arr, _) = g.ensure_native(terms[1], tys[1], reprs[1])
+        let in_elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[1]).to_u64()] {
+            .Array(e) => e
+            _ => TY_NASH_DATA
+        }
+        let out_elem_ty = match g.prog.types.tys[g.prog.types.underlying(ret_ty).to_u64()] {
+            .Array(e) => e
+            _ => match g.prog.types.tys[g.prog.types.resolve(tys[0]).to_u64()] {
+                .Fn { params: _, ret, failable: _ } => ret
+                _ => TY_NASH_DATA
+            }
+        }
+        let in_er: ValRepr = if g.is_data_elem_ty(in_elem_ty) { .RawData } else { .Native }
+        let out_is_data_elem = g.is_data_elem_ty(out_elem_ty)
+        let out_uplc_ty = g.nash_ty_to_uplc_ty(out_elem_ty, out_is_data_elem)
+        let nil_t = g.ast.add_const(g.arena.mk_nil_list(out_uplc_ty))
+        let lvl = std.text.show(g.env.len())
+        let cb_name = "__amcb_${lvl}"
+        let arr_name = "__ama_${lvl}"
+        let len_name = "__amlen_${lvl}"
+        let f_name = "__amf_${lvl}"
+        let i_name = "__ami_${lvl}"
+        g.push_var(cb_name, tys[0], .Native)
+        g.push_var(arr_name, tys[1], .Native)
+        g.push_var(len_name, TY_NASH_INT, .Native)
+        g.push_var(f_name, TY_NASH_UNIT, .Native)
+        g.push_var(i_name, TY_NASH_INT, .Native)
+        let in_bounds = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, g.env_var(i_name), g.env_var(len_name))
+        let raw_elem = g.emit_app2(uplc.BI_INDEX_ARRAY, g.env_var(arr_name), g.env_var(i_name))
+        let cb_arg = g.emit_cb_arg(raw_elem, in_elem_ty, in_er)
+        let raw_mapped = g.ast.add_apply(g.env_var(cb_name), cb_arg)
+        let mapped = if out_is_data_elem {
+            let ret_r = g.stdlib_param_repr(out_elem_ty)
+            g.ensure_data(raw_mapped, out_elem_ty, ret_r)?
+        } else {
+            raw_mapped
+        }
+        let i_next = g.emit_app2(uplc.BI_ADD_INTEGER, g.env_var(i_name), g.emit_int(1i64))
+        let f_call = g.ast.add_apply(g.env_var(f_name), g.env_var(f_name))
+        let rec = g.ast.add_apply(f_call, i_next)
+        let step_body = g.emit_app2(uplc.BI_MK_CONS, mapped, rec)
+        let loop_body = g.emit_case_bool(in_bounds, nil_t, step_body)
+        g.pop_vars(2u64)
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        let built_list = g.ast.add_apply(g.ast.add_apply(fix, loop_fn), g.emit_int(0i64))
+        let res_arr = g.emit_app1(uplc.BI_LIST_TO_ARRAY, built_list)
+        g.pop_vars(1u64)
+        let len_expr = g.emit_app1(uplc.BI_LENGTH_OF_ARRAY, g.env_var(arr_name))
+        let with_len = g.ast.add_apply(g.ast.add_lam(res_arr), len_expr)
+        g.pop_vars(2u64)
+        let outer = g.ast.add_apply(g.ast.add_apply(g.ast.add_lam(g.ast.add_lam(with_len)), cb_term), arr)
+        return (outer, .Native)
+    }
+    if sid == SP_ARRAY_FOLDL {
+        let init = g.emit_cb_arg(terms[0], tys[0], reprs[0])
+        let step_fn = terms[1]
+        let (arr, _) = g.ensure_native(terms[2], tys[2], reprs[2])
+        let in_elem_ty = match g.prog.types.tys[g.prog.types.underlying(tys[2]).to_u64()] {
+            .Array(e) => e
+            _ => TY_NASH_DATA
+        }
+        let in_er: ValRepr = if g.is_data_elem_ty(in_elem_ty) { .RawData } else { .Native }
+        let lvl = std.text.show(g.env.len())
+        let init_name = "__afi_${lvl}"
+        let step_name = "__afs_${lvl}"
+        let arr_name = "__afa_${lvl}"
+        let len_name = "__aflen_${lvl}"
+        let f_name = "__aff_${lvl}"
+        let i_name = "__afidx_${lvl}"
+        let acc_name = "__afacc_${lvl}"
+        g.push_var(init_name, tys[0], .Native)
+        g.push_var(step_name, tys[1], .Native)
+        g.push_var(arr_name, tys[2], .Native)
+        g.push_var(len_name, TY_NASH_INT, .Native)
+        g.push_var(f_name, TY_NASH_UNIT, .Native)
+        g.push_var(i_name, TY_NASH_INT, .Native)
+        g.push_var(acc_name, tys[0], .Native)
+        let in_bounds = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, g.env_var(i_name), g.env_var(len_name))
+        let raw_elem = g.emit_app2(uplc.BI_INDEX_ARRAY, g.env_var(arr_name), g.env_var(i_name))
+        let cb_arg = g.emit_cb_arg(raw_elem, in_elem_ty, in_er)
+        let next_acc = g.ast.add_apply(g.ast.add_apply(g.env_var(step_name), g.env_var(acc_name)), cb_arg)
+        let i_next = g.emit_app2(uplc.BI_ADD_INTEGER, g.env_var(i_name), g.emit_int(1i64))
+        let f_call = g.ast.add_apply(g.env_var(f_name), g.env_var(f_name))
+        let rec = g.ast.add_apply(g.ast.add_apply(f_call, i_next), next_acc)
+        let loop_body = g.emit_case_bool(in_bounds, g.env_var(acc_name), rec)
+        g.pop_vars(3u64)
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(loop_body)))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        let run_loop = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(fix, loop_fn), g.emit_int(0i64)), g.env_var(init_name))
+        g.pop_vars(1u64)
+        let len_expr = g.emit_app1(uplc.BI_LENGTH_OF_ARRAY, g.env_var(arr_name))
+        let with_len = g.ast.add_apply(g.ast.add_lam(run_loop), len_expr)
+        g.pop_vars(3u64)
+        let outer = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(with_len))), init), step_fn), arr)
+        return (outer, g.stdlib_param_repr(ret_ty))
     }
     if sid == SP_LIST_HEAD {
         let (xs, lr) = g.ensure_native(terms[0], tys[0], reprs[0])
@@ -4835,6 +5312,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                         let (rn, _) = g.ensure_native(rt, TY_NASH_STRING, rr)
                         (g.emit_app2(uplc.BI_APPEND_STRING, ln, rn), .Native)
                     }
+                    .List(_) => g.emit_list_concat(lt, lr, rt, rr, lty)?
                     _ => fail diag_err(span, "nash::codegen::unsupported_concat", "codegen: unsupported `++` type", "`++` is only supported on `Bytes`, `String`, and `List<T>`")
                 }
                 .Lt | .LtEq | .Gt | .GtEq => match g.prog.types.tys[lu.to_u64()] {
@@ -4946,7 +5424,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
             }
             for i in 0..np {
                 let pt = if i < ptys.len() { ptys[i] } else { TY_NASH_DATA }
-                g.push_var(pnames[i].clone(), pt, .Native)
+                g.push_var(pnames[i].clone(), pt, g.stdlib_param_repr(pt))
             }
             let (bt, br) = g.emit_expr(body)?
             let bty = g.prog.modules[m].expr_meta[body.to_u64()].ty
@@ -7168,6 +7646,10 @@ priv fn Codegen.emit_binary_cps(
                 let (rt, _) = g.ensure_native(g.env_var(rn), TY_NASH_STRING, r_repr)
                 g.emit_cps_ok(k_ok, g.emit_app2(uplc.BI_APPEND_STRING, lt, rt))
             }
+            .List(_) => {
+                let (ct, _) = g.emit_list_concat(g.env_var(ln), l_repr, g.env_var(rn), r_repr, lty)?
+                g.emit_cps_ok(k_ok, ct)
+            }
             _ => fail diag_err(span, "nash::codegen::unsupported_concat", "codegen: unsupported `++` type", "`++` is only supported on `Bytes`, `String`, and `List<T>`")
         }
         _ => {
@@ -7596,7 +8078,7 @@ priv fn Codegen.infer_stdlib_call_repr(g: Codegen, si: u32, arg_expr: u32, ty: u
                 }
                 return .Native
             }
-            if sid == SP_LIST_TAIL || sid == SP_LIST_REVERSE || sid == SP_LIST_FILTER {
+            if sid == SP_LIST_TAIL || sid == SP_LIST_REVERSE || sid == SP_LIST_FILTER || sid == SP_LIST_TAKE || sid == SP_LIST_CONCAT {
                 if arg_expr != NO_NODE {
                     let sr = g.infer_raw_repr(arg_expr)
                     if sr == .RawData || sr == .DataElemList {
@@ -7604,6 +8086,12 @@ priv fn Codegen.infer_stdlib_call_repr(g: Codegen, si: u32, arg_expr: u32, ty: u
                     }
                 }
                 return .Native
+            }
+            if sid == SP_LIST_MAP || sid == SP_LIST_ZIP {
+                return match g.prog.types.tys[g.prog.types.underlying(ty).to_u64()] {
+                    .List(e) => if g.is_data_elem_ty(e) { .DataElemList } else { .Native }
+                    _ => .Native
+                }
             }
             .Native
         }

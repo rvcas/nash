@@ -11,7 +11,7 @@ Nash is written in **Blood** and embeds [`packages/uplc`](packages/uplc/src/lib.
 ## 1. Core Principles
 
 1. **UPLC 1.2+ Only**: Targets modern UPLC natively — SOP `constr`/`case`, native `case` on `Bool`/`Integer`/`List`/`Pair`/`Data`, native `Value` and `Array` builtins, `dropList`, bitwise ops, `expModInteger`, and full BLS12-381/crypto. Zero Plutus V1/V2 Scott-encoding baggage.
-2. **Chain-Agnostic**: The compiler knows UPLC 1.2 and CBOR `Data` layouts, **not** any blockchain's ledger schema. Cardano Plutus V3/V4 (`@cardano/v4`) or any custom UPLC chain/rollup is an ordinary Nash package that automatically receives full sparse `Data` projection and query fusion.
+2. **Chain-Agnostic**: The compiler knows UPLC 1.2 and CBOR `Data` layouts, **not** any blockchain's ledger schema. Cardano Plutus V3/V4 ships out of the box as ordinary Nash-source modules under `cardano/*` (with zero compiler-special ledger hooks), and any custom UPLC chain or rollup can ship as an external `@author/package` receiving identical sparse `Data` projection and query fusion.
 3. **Closed, Minimal Surface**: No higher-kinded types, no user-defined type classes, no manual Big (`Data`) vs little (`Native`) representation annotations. Whole-program monomorphization removes abstraction overhead invisibly.
 4. **Deterministic Fail-Fast Semantics**: Inspired by *The Verse Calculus* (ICFP 2023), stripped of general backtracking. Failure is tracked by a single effect bit (`total` vs `fail`) and compiles straight to UPLC `(error)` at the top level — zero `Bool`/`Option` wrapper tax.
 5. **ExBudget-First Compilation**: Combines demand-driven `Data` projection, vertical + horizontal query fusion (*Stream Fusion* ICFP 2007 / *The Long Way to Deforestation* ICFP 2024), and a **Slotted E-Graph** optimizer (*Slotted E-Graphs* PLDI 2025) extracting against the actual Plutus `CostModel`.
@@ -31,15 +31,16 @@ A project has a root `nash.json` and a single `"src"` directory. There is **no**
   "src": "src",
   "optimize": "balanced",
   "dependencies": {
-    "@cardano/v4": "0.1.0"
+    "@acme/math": "../math"
   }
 }
 ```
 
 - `"src"` (default `"src"`) is the root of `~/`.
 - `"optimize"` is `"balanced"` (default), `"budget"` (minimize CPU/Mem), or `"size"` (minimize Flat bytes).
-- `nash.lock` pins external `@author/package` dependencies by canonical content hash.
-- Every `script` declaration anywhere under `"src"` is implicitly public and compiled by `nash build`.
+- `"dependencies"` maps `@author/package` names to local paths (or `{ "path": "...", "hash": "..." }` objects), with fallback search in `.nash/packages/` and `packages/`. Bundled stdlib modules (including `cardano/*`) need no dependency entry.
+- `nash.lock` pins external `@author/package` dependencies by deterministic BLAKE2b-256 content hash across sorted source files.
+- Every `script` declaration in the root package under `"src"` is implicitly public and compiled by `nash build`.
 
 ### 2.2 Files, Modules, & Visibility
 - **A file is a module** (`*.nash`). There is no module header.
@@ -59,20 +60,20 @@ module_path   = raw_lower { '/' raw_lower }                        (* bundled st
 ```
 
 Three **disjoint** roots with zero fallback between them:
-1. **Bare paths** (`bytes`, `crypto/hash`, `crypto/bls12_381/g1`) — compiler-shipped stdlib (no dependency declaration).
-2. **`~/`** (`~/models/user`, `~/pool.*`) — current package rooted at `"src"`.
-3. **`@author/package[/...]`** (`@cardano/v4`, `@cardano/v4/tx`) — external package (`@author/package` resolves to its root `mod.nash` and binds as `package`).
+1. **Bare paths** (`bytes`, `crypto/hash`, `crypto/bls12_381/g1`, `cardano/context`) — compiler-shipped stdlib (no dependency declaration).
+2. **`~/`** (`~/models/user`, `~/pool.*`) — current package rooted at `"src"` (resolved locally inside each external package as well).
+3. **`@author/package[/...]`** (`@acme/math`, `@acme/math/vec`) — external package (`@author/package` resolves to its root `mod.nash` and binds as `package`).
 
 ### 2.4 Namespaces, Paths, & Re-Exports
 - All module namespaces are lowercase `snake_case`. Modules are **not** first-class record values.
 - **Value members** use `.`: `bytes.length`, `array.map`, `users.find`.
-- **Types and constructors** use `::`: `v4::ScriptContext`, `v4::ScriptInfo::Spend`, `Option::Some(x)`.
+- **Types and constructors** use `::`: `context::ScriptContext`, `ScriptInfo::Spending`, `Option::Some(x)`.
 - **Re-exports** use `pub import`:
   ```nash
   pub import ~/leaf.{ helper }
   pub import ~/leaf.*
   pub import bytes as codec
-  pub import @cardano/v4
+  pub import @acme/math
   ```
 - **Resolution & Conflict Rules**:
   - Ordinary and implicit imports never become exports automatically.
@@ -90,11 +91,13 @@ Three **disjoint** roots with zero fallback between them:
 ```nash
 import (
     bytes,
+    cardano/address.{Address},
+    cardano/context.{ScriptContext, ScriptInfo},
     crypto/hash,
 
     ~/models/pool,
 
-    @cardano/v4.{Address, InlineDatum, PolicyId, ScriptContext, Spend},
+    @acme/math.{Vec2},
 )
 ```
 
@@ -102,109 +105,111 @@ import (
 
 ## 3. Surface Language & Examples
 
-Nash uses clean, indentation-based syntax (offside rule) with explicit `assert` and `let?` so every point that can abort a validator is visually unmistakable.
+Nash uses clean, indentation-based syntax (offside rule) with explicit `assert` and `let?` / `let!` / `let*` so every point that can abort a validator is visually unmistakable.
 
 ### 3.1 Example: Escrow (`O(1)` Indexed Witness + Zero-Copy `Data`)
 ```nash
 import (
-    bytes,
-
-    @cardano/v4.{Key, PubKeyHash, ScriptContext, Spend},
+    cardano/address.{Credential, PubKeyHash},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/interval.{Bound},
 )
 
 type Escrow:
-  seller:      PubKeyHash
-  beneficiary: PubKeyHash
-  price:       Int
-  deadline:    Int
+    seller:      PubKeyHash
+    beneficiary: PubKeyHash
+    price:       Int
+    deadline:    Int
 
 type Action:
-  Claim(out_idx: Int)
-  Cancel
+    Claim(out_idx: Int)
+    Cancel
 
 script escrow(ctx: ScriptContext):
-  let? Spend(_, Option::Some(raw_datum)) = ctx.info
-  let? datum: Escrow = raw_datum
-  let? action: Action = ctx.redeemer
-  let tx = ctx.tx
+    let? ScriptInfo::Spending(_, Option::Some(raw_datum)) = ctx.info
+    let? datum: Escrow = raw_datum
+    let? action: Action = ctx.redeemer
+    let tx = ctx.tx
 
-  match action:
-    Action::Claim(idx) ->
-      assert datum.beneficiary in tx.signatories
-      assert some out in tx.outputs by idx where
-        out.address.payment == Key(datum.seller) and
-        out.value[#"", #""] >= datum.price
+    match action:
+        Action::Claim(idx) ->
+            assert datum.beneficiary in tx.signatories
+            assert some out in tx.outputs by idx where
+                out.address.payment == Credential::PubKey(datum.seller) and
+                out.value[#"", #""] >= datum.price
 
-    Action::Cancel ->
-      assert datum.seller in tx.signatories
-      assert tx.valid_range.after(datum.deadline)
+        Action::Cancel ->
+            assert datum.seller in tx.signatories
+            let? Bound::Finite(now) = tx.valid_range.lower.bound
+            assert now >= datum.deadline
 ```
 
 ### 3.2 Example: DEX Pool (Horizontal Multi-Query Fusion + `only` + Native `Value`)
 ```nash
 import (
-    value,
-
-    @cardano/v4.{Address, InlineDatum, PolicyId, ScriptContext, Spend},
+    cardano/address.{Address},
+    cardano/assets.{PolicyId},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/transaction.{OutputDatum},
 )
 
 type Pool:
-  nft_policy: PolicyId
-  fee_bps:    Int
-  treasury:   Address
+    nft_policy: PolicyId
+    fee_bps:    Int
+    treasury:   Address
 
 type PoolAction:
-  Swap(in_idx: Int)
-  Close
+    Swap(in_idx: Int)
+    Close
 
 fn min_fee(in_val: Value, out_val: Value, bps: Int) -> Int:
-  let delta = in_val[#"", #""] - out_val[#"", #""]
-  (delta * bps) / 10_000
+    let delta = in_val[#"", #""] - out_val[#"", #""]
+    (delta * bps) / 10_000
 
 script pool(ctx: ScriptContext):
-  let? Spend(own_ref, Option::Some(raw_datum)) = ctx.info
-  let? datum: Pool = raw_datum
-  let? action: PoolAction = ctx.redeemer
-  let tx = ctx.tx
+    let? ScriptInfo::Spending(own_ref, Option::Some(raw_datum)) = ctx.info
+    let? datum: Pool = raw_datum
+    let? action: PoolAction = ctx.redeemer
+    let tx = ctx.tx
 
-  match action:
-    PoolAction::Swap(in_idx) ->
-      let? own_in = tx.inputs[in_idx] where own_in.ref == own_ref
+    match action:
+        PoolAction::Swap(in_idx) ->
+            let? own_in = tx.inputs[in_idx] where own_in.ref == own_ref
 
-      let? own_out = only out in tx.outputs where
-        out.address == own_in.output.address and
-        out.value[datum.nft_policy, #""] == 1
+            let? own_out = only out in tx.outputs where
+                out.address == own_in.output.address and
+                out.value[datum.nft_policy, #""] == 1
 
-      -- Horizontally fused with `only` above into ONE `case` traversal of `tx.outputs`
-      let fee_paid = sum out.value[#"", #""]
-        for out in tx.outputs
-        where out.address == datum.treasury
+            -- Horizontally fused with `only` above into ONE `case` traversal of `tx.outputs`
+            let fee_paid = sum out.value[#"", #""]
+                for out in tx.outputs
+                where out.address == datum.treasury
 
-      let? InlineDatum(next_raw) = own_out.datum
-      let? next: Pool = next_raw
-      assert next == datum
-      assert fee_paid >= min_fee(own_in.output.value, own_out.value, datum.fee_bps)
+            let? OutputDatum::InlineDatum(next_raw) = own_out.datum
+            let? next: Pool = next_raw
+            assert next == datum
+            assert fee_paid >= min_fee(own_in.output.value, own_out.value, datum.fee_bps)
 
-    PoolAction::Close ->
-      assert tx.mint[datum.nft_policy, #""] == -1
+        PoolAction::Close ->
+            assert tx.mint[datum.nft_policy, #""] == -1
 ```
 
 ### 3.3 Parameterized Scripts & Compile-Time Cross-Script Hashing
-Parameterized scripts curry their on-chain parameters before the runtime context argument:
+Parameterized scripts take their on-chain parameters as flat leading arguments before the runtime context argument:
 ```nash
 script vault(owner: PubKeyHash, ctx: ScriptContext):
-  assert owner in ctx.tx.signatories
+    assert owner in ctx.tx.signatories
 ```
 
 Multi-validator protocols reference another script's compiled Flat bytes at compile time via `script_bytes(...)`, which folds on Nash's embedded UPLC VM into a literal constant (0 runtime ExBudget, static cycle detection):
 ```nash
 import (
-    ~/pool,
+    crypto/hash,
 
-    @cardano/v4,
+    ~/pool,
 )
 
-const POOL_HASH: Bytes = v4.script_hash(script_bytes(pool.pool))
+const POOL_HASH: Bytes = hash.blake2b_224(#03 ++ script_bytes(pool.pool))
 ```
 
 ### 3.4 Expressions, Operators, Pipe, & Partial Application
@@ -315,7 +320,7 @@ Total aggregate queries:
 1. **Vertical fusion**: Chained `list.filter |> list.map |> sum` and nested queries fuse into a single UPLC 1.2 `case xs [cons, nil]` traversal with zero intermediate lists.
 2. **Horizontal fusion (Multi-Query Tupling)**: Independent scans over the same immutable collection (e.g. `only` + `sum` + `all` over `tx.outputs`) fuse into **one single `case` pass** with tupled unboxed state, decoding shared fields (like `out.address` and `out.value`) at most once per element.
 3. **Indexed access optimization**: Single `by idx` lookups emit `dropList idx xs |> case`. When multiple `by idx` lookups target the same list, the optimizer checks `CostModel` to decide whether hoisting `listToArray(xs)` + `indexArray` beats repeated `dropList`.
-4. **Smart-Contract Lints**: Because queries are first-class syntax, the compiler can warn on patterns like `some` on own-address continuing outputs (suggesting `only`) and report `O(N)` scans that could become `O(1)` with `by idx`.
+4. **Smart-Contract Lints (planned)**: Because queries are first-class syntax, the compiler is structured to warn on patterns like `some` on own-address continuing outputs (suggesting `only`) and report `O(N)` scans that could become `O(1)` with `by idx`.
 
 ---
 
@@ -323,27 +328,29 @@ Total aggregate queries:
 
 All bundled modules use a uniform **data-last** argument order (matching `|>` pipe-to-last) and inline directly to UPLC 1.2 builtins with zero wrapper overhead.
 
-**Implicit Prelude**: `Int`, `Bytes`, `Bool`, `String`, `Data`, `Unit`, `Value`, `List<T>`, `Array<T>`, `Pair<A, B>`, `Option<T>`, `holds`, `opt`, `fail`, `script_bytes`.
+**Implicit Prelude**: `Int`, `Bytes`, `Bool`, `String`, `Data`, `Unit`, `Value`, `List<T>`, `Array<T>`, `Pair<A, B>`, `Map<K, V>`, `Option<T>`, `holds`, `opt`, `fail`, `script_bytes`.
 
-| Module | Contents (UPLC 1.2 Builtins Wrapped) |
+| Module | Contents (UPLC 1.2 Builtins & Bundled Nash Sources) |
 | :--- | :--- |
 | `int` | `div`, `mod` (floored), `quot`, `rem` (truncated), `exp_mod`, `abs`, `min`, `max`, `to_bytes_be` / `le` |
 | `bytes` | `length`, `cons`, `slice(start, len, bs)`, `index(i, bs)`, `append`, `to_int_be` / `le`, `from_int_be` / `le`, `to_utf8`, `from_utf8` |
 | `bytes/bits` | `and`, `or`, `xor`, `complement`, `read_bit`, `write_bits`, `replicate`, `shift`, `rotate`, `count_set_bits`, `find_first_set_bit` |
 | `string` | `append`, `to_bytes`, `from_bytes` |
-| `list` | `head`, `tail`, `cons`, `is_empty`, `drop(n, xs)`, `take`, `length`, `map`, `filter`, `foldl`, `foldr`, `reverse`, `concat`, `zip` |
+| `list` | `head`, `tail`, `cons`, `is_empty`, `drop(n, xs)`, `take(n, xs)`, `length`, `map`, `filter`, `foldl`, `foldr`, `reverse`, `concat`, `zip` |
 | `array` | `from_list`, `length`, `index(i, arr)`, `multi_index(idxs, arr)`, `map`, `foldl` |
 | `pair` | `fst`, `snd`, `swap`, `map_fst`, `map_snd` (all 1-step UPLC 1.2 `case`) |
-| `value` | `empty`, `coin(p, t, n)`, `lookup(p, t, v)`, `insert(p, t, n, v)`, `union`, `contains`, `scale(k, v)`, `sub`, `to_data`, `from_data` |
+| `map` | `empty`, `is_empty`, `insert(k, v, m)`, `get(k, m)`, `has(k, m)`, `length`, `keys`, `values`, `to_data`, `from_data` |
+| `value` | `empty`, `coin(p, t, n)`, `lookup(p, t, v)`, `insert(p, t, n, v)`, `union`, `contains`, `scale(k, v)`, `sub`, `to_data`, `from_data`, `policies`, `asset_count`, `keep_policies`, `drop_policies` |
 | `data` | `to_data`, `is_valid`, `serialise`, `equals`, `constr`, `map`, `list`, `int`, `bytes`, `un_constr`, `un_map`, `un_list`, `un_int`, `un_bytes` |
 | `crypto` | Re-exports `crypto/hash.*` and `crypto/sig.*` |
 | `crypto/hash` | `blake2b_256`, `blake2b_224`, `sha2_256`, `sha3_256`, `keccak_256`, `ripemd_160` |
 | `crypto/sig` | `verify_ed25519`, `verify_ecdsa_secp256k1`, `verify_schnorr_secp256k1` |
-| `crypto/bls12_381` | `MlResult`, `miller_loop`, `mul_ml_result`, `final_verify` (plus `pub import` of `g1`, `g2`) |
+| `crypto/bls12_381` | `MlResult`, `miller_loop`, `mul_ml_result`, `final_verify` |
 | `crypto/bls12_381/g1` | `G1`, `add`, `neg`, `scale`, `msm`, `compress`, `uncompress`, `hash_to_group`, `equal` |
 | `crypto/bls12_381/g2` | `G2`, `add`, `neg`, `scale`, `msm`, `compress`, `uncompress`, `hash_to_group`, `equal` |
 | `option` | `is_some`, `is_none`, `unwrap`, `unwrap_or`, `map`, `and_then`, `filter`, `or_else`, `to_list` |
 | `debug` | `trace(msg, val)` (stripped in `--release`), `trace_always(msg, val)` |
+| `cardano`, `cardano/*` | Ordinary bundled Nash-source Plutus V3/V4 ledger types & helpers: `cardano` (umbrella re-export), `cardano/address`, `cardano/assets`, `cardano/certificate`, `cardano/context`, `cardano/governance`, `cardano/interval`, `cardano/mock`, `cardano/transaction` |
 
 ---
 
@@ -353,7 +360,7 @@ All bundled modules use a uniform **data-last** argument order (matching `|>` pi
 flowchart TD
     A["Surface .nash Sources + nash.json"] --> B["Stage 1: Frontend (Lexer, Parser, HM Type + 1-Bit Effect Check, Monomorphizer)"]
     B --> C["Alpha-Normalized Core IR + Semantic Content Hash"]
-    C -->|"Cache Hit (core_hash, profile)"| G["Stage 5: UPLC 1.2 Flat + Blueprint"]
+    C -->|"Cache Hit (core_hash, profile)"| G["Stage 5: UPLC 1.2 Flat"]
     C -->|"Cache Miss"| D["Stage 2: Query & Failure Lowering (Scan IR, Vertical/Horizontal Fusion, 2-Cont CPS)"]
     D --> E["Stage 3: Demand-Driven Representation Inference (RawData / Native / Projected)"]
     E --> F["Stage 4: Slotted E-Graph Optimizer + CostModel Extraction (balanced / budget / size)"]
@@ -382,7 +389,7 @@ Whole-program dataflow over monomorphic Core IR classifies every `Data`-originat
 3. **Compile-Time `script_bytes`**: Scripts form a compile-time DAG; dependencies compile first and fold directly into literal constants via `packages/uplc`.
 4. **Storage Layout**:
    - `nash.lock` (committed JSON): pins `@author/pkg` dependency content hashes for clean Git diffs and reproducible builds.
-   - `.nash/store.db` (gitignored local/CI store, built on Blood's pure-Blood `bsqlite` package): atomic, crash-safe storage for `(core_hash, profile, cost_model_hash)` artifacts, reverse-dependency invalidation, LRU eviction, and historical `nash test` CPU/Mem/size deltas — zero C dependencies and WASM-compatible.
+   - `.nash/store.db` (gitignored local/CI store, built on Blood's pure-Blood `bsqlite` package): atomic, crash-safe storage for `(core_hash, profile, release_flag)` artifacts, LRU eviction, and historical `nash test` CPU/Mem/size deltas — zero C dependencies and WASM-compatible.
 
 ### 8.4 Dev vs Release Traces
 - **Dev / Test**: Every `assert`, `let?`, `let!`, and `let*` automatically emits `file:line: <expr> failed` (or custom `? "msg"` label) via UPLC `trace` before `(error)`.
@@ -397,30 +404,35 @@ Powered directly by [`packages/uplc`](packages/uplc/src/lib.blood) (~300 µs/scr
 ```nash
 @budget(cpu: 80_000_000, mem: 250_000, size: 1200)
 test "swap stays under budget":
-  let ctx = mock_swap_ctx(fee: 500_000)
-  assert holds(pool(ctx))
+    let ctx = mock_swap_ctx(500_000)
+    assert holds(pool(ctx))
 
 fuzz "escrow rejects unsigned spends" (datum: Escrow, action: Action, tx: Tx):
-  assume not (datum.beneficiary in tx.signatories)
-  assume not (datum.seller in tx.signatories)
-  assert not holds(escrow(mk_ctx(datum, action, tx)))
+    assume not (datum.beneficiary in tx.signatories)
+    assume not (datum.seller in tx.signatories)
+    assert not holds(escrow(mk_ctx(datum, action, tx)))
 ```
 
 - `nash test` enforces `@budget(cpu, mem, size)` assertions in CI.
-- `nash test --profile` prints per-constraint CPU & Mem attribution.
 - `fuzz` derives type-driven generators and automatic shrinking directly from Nash types, executing thousands of real UPLC evaluations per second in-process.
 
 ### CLI Surface
-- `nash build [--optimize balanced|budget|size] [--release] [--blueprint]`
-- `nash check [--semantic-hash]`
-- `nash fmt`
-- `nash test [--profile] [--fuzz-runs N]`
+Global flags: `-q`/`--quiet`, `-v`/`--verbose`, `--format <auto|graphical|rgb|plain|ascii|narratable|json|compact>`.
+
+- `nash check <path> [--release] [--semantic-hash] [-O|--optimize balanced|budget|size] [--no-opt]`
+- `nash build <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache]`
+- `nash test <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S]`
+- `nash fmt <path> [--check]`
+
+*Planned CLI extensions*: `nash build --blueprint` (CIP-57 Plutus blueprint JSON) and `nash test --profile` (per-constraint ExBudget attribution).
 
 ---
 
-## 10. Phased Implementation Roadmap (When Ready)
+## 10. Implementation Status & Remaining Roadmap
 
-1. **Milestone 1 — Frontend & Vertical Slice**: `nash.json`, module resolver, indent-aware lexer/parser, HM type + 1-bit effect checker, monomorphizer, direct UPLC 1.2 codegen (native `case`, `Value`, `Array`, self-app `fix`, bundled stdlib), `nash test` running on `packages/uplc`.
-2. **Milestone 2 — Query & Representation Engine**: First-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`), vertical + horizontal fusion, demand-driven `RawData` / `Projected` / `Native` inference, provenance-driven `let` / `let!` / `let?` / `let*` + `data.is_valid`, and `@list` / `@map` / `@transparent` codecs.
-3. **Milestone 3 — Slotted E-Graph & Content Addressing**: Slotted E-Graph optimizer with `CostModel`-weighted extraction (`balanced | budget | size`), semantic IR hashing, build/test caching, `script_bytes` compile-time DAG, `nash fmt`.
-4. **Milestone 4 — DX, Fuzzing, & Ecosystem**: `@budget` + `--profile` attribution, type-driven `fuzz` with shrinking, CIP-57 blueprint output, `@cardano/v4` reference package, and head-to-head ExBudget benchmarks against Aiken/Plinth on real mainnet contracts.
+- **Milestone 1 — Frontend & Vertical Slice (Shipped)**: `nash.json`, `nash.lock`, external `@author/package` loader, module resolver, indent-aware lexer/parser, HM type + 1-bit effect checker with generic user types and bidirectional lambda inference, monomorphizer, direct UPLC 1.2 codegen (native `case`, `Value`, `Array`, self-app `fix`, all bundled stdlib modules including `cardano/*`), `nash test` running in-process on `packages/uplc`.
+- **Milestone 2 — Query & Representation Engine (Shipped)**: First-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`, `xs[i] where P`), vertical + horizontal fusion, demand-driven `RawData` / `Projected` / `Native` inference with boundary specialization, provenance-driven `let` / `let!` / `let?` / `let*` + `data.is_valid`, and `@list` / `@map` / `@transparent` codecs.
+- **Milestone 3 — Slotted E-Graph & Content Addressing (Shipped)**: Slotted E-Graph optimizer with `CostModel`-weighted extraction (`balanced | budget | size`), semantic BLAKE2b-256 IR hashing, pure-Blood `bsqlite` `.nash/store.db` caching & delta tracking, `script_bytes` compile-time DAG, `nash fmt [--check]`.
+- **Milestone 4 — DX, Fuzzing, & Ecosystem (Mostly Shipped)**:
+  - **Shipped**: `@budget(cpu, mem, size)`, type-driven `fuzz` with deterministic `--seed` and automatic shrinking (including generic user types), bundled `cardano/*` Conway/Plutus V4 ledger types, and 5 runnable example projects (`examples/escrow`, `multisig`, `vesting`, `dex`, `governance`).
+  - **Planned**: CIP-57 `--blueprint` output, per-constraint `nash test --profile` attribution, smart-contract query lints, and head-to-head ExBudget benchmarks against Aiken/Plinth on real mainnet contracts.

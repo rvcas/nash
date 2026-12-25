@@ -63,13 +63,24 @@ pub const SP_OPTION_FILTER: u16 = 44u16
 pub const SP_OPTION_OR_ELSE: u16 = 45u16
 pub const SP_OPTION_TO_LIST: u16 = 46u16
 pub const SP_DATA_IS_VALID: u16 = 47u16
+pub const SP_LIST_TAKE: u16 = 48u16
+pub const SP_LIST_FOLDR: u16 = 49u16
+pub const SP_LIST_CONCAT: u16 = 50u16
+pub const SP_LIST_ZIP: u16 = 51u16
+pub const SP_ARRAY_MAP: u16 = 52u16
+pub const SP_ARRAY_FOLDL: u16 = 53u16
+pub const SP_PAIR_MAP_FST: u16 = 54u16
+pub const SP_PAIR_MAP_SND: u16 = 55u16
 
 /// Simple descriptor for a bundled stdlib function signature.
 /// Type codes: 'I'=Int, 'B'=Bytes, 'b'=Bool, 'S'=String, 'D'=Data, 'U'=Unit, 'V'=Value,
-/// '1'=BlsG1, '2'=BlsG2, 'M'=BlsMlResult, 'L'=List<A>, 'A'=Array<A>, 'P'=Pair<A,B>, 'm'=Map<A,B>,
-/// 'O'=Option<A>, 'Q'=Option<B>, 'a'=TyVar A, 'c'=TyVar B, 'i'=List<Int>, 'x'=List<Pair<Data,Data>>,
-/// 'd'=List<Data>, 'k'=List<Bytes>, 'f'=fn(A)->B, 'p'=fn(A)->Bool, 'g'=fn(B,A)->B,
-/// 'o'=fn(A)->Option<B>, 'q'=List<B>, 'u'=Pair<Int,List<Data>>, 'G'=List<BlsG1>, 'H'=List<BlsG2>.
+/// '1'=BlsG1, '2'=BlsG2, 'M'=BlsMlResult, 'L'=List<A>, 'A'=Array<A>, 'R'=Array<B>,
+/// 'P'=Pair<A,B>, 'W'=Pair<B,A>, 'X'=Pair<C,B>, 'Y'=Pair<A,C>, 'Z'=List<Pair<A,B>>,
+/// 'm'=Map<A,B>, 'O'=Option<A>, 'Q'=Option<B>, 'a'=TyVar A, 'c'=TyVar B,
+/// 'i'=List<Int>, 'x'=List<Pair<Data,Data>>, 'd'=List<Data>, 'k'=List<Bytes>,
+/// 'f'=fn?(A)->B, 'p'=fn?(A)->Bool, 'g'=fn?(B,A)->B, 'r'=fn?(A,B)->B,
+/// 'v'=fn?(A)->C, 'w'=fn?(B)->C, 'o'=fn?(A)->Option<B>, 'q'=List<B>,
+/// 'u'=Pair<Int,List<Data>>, 'G'=List<BlsG1>, 'H'=List<BlsG2>.
 pub struct StdFnSpec {
     pub module: str,
     pub name: str,
@@ -174,22 +185,30 @@ pub fn bundled_stdlib_specs() -> Vec<StdFnSpec> {
     v.push(sf("list", "tail", true, "L", "L", .Special(SP_LIST_TAIL)))
     v.push(sf("list", "is_empty", false, "L", "b", .Special(SP_LIST_IS_EMPTY)))
     v.push(sf("list", "drop", false, "IL", "L", .Direct(uplc.BI_DROP_LIST)))
+    v.push(sf("list", "take", false, "IL", "L", .Special(SP_LIST_TAKE)))
     v.push(sf("list", "length", false, "L", "I", .Special(SP_LIST_LENGTH)))
     v.push(sf("list", "reverse", false, "L", "L", .Special(SP_LIST_REVERSE)))
     v.push(sf("list", "map", false, "fL", "q", .Special(SP_LIST_MAP)))
     v.push(sf("list", "filter", false, "pL", "L", .Special(SP_LIST_FILTER)))
     v.push(sf("list", "foldl", false, "cgL", "c", .Special(SP_LIST_FOLDL)))
+    v.push(sf("list", "foldr", false, "crL", "c", .Special(SP_LIST_FOLDR)))
+    v.push(sf("list", "concat", false, "LL", "L", .Special(SP_LIST_CONCAT)))
+    v.push(sf("list", "zip", false, "Lq", "Z", .Special(SP_LIST_ZIP)))
 
     // --- array ---
     v.push(sf("array", "from_list", false, "L", "A", .Direct(uplc.BI_LIST_TO_ARRAY)))
     v.push(sf("array", "length", false, "A", "I", .Direct(uplc.BI_LENGTH_OF_ARRAY)))
     v.push(sf("array", "index", true, "IA", "a", .Swap2(uplc.BI_INDEX_ARRAY)))
     v.push(sf("array", "multi_index", true, "iA", "L", .Swap2(uplc.BI_MULTI_INDEX_ARRAY)))
+    v.push(sf("array", "map", false, "fA", "R", .Special(SP_ARRAY_MAP)))
+    v.push(sf("array", "foldl", false, "cgA", "c", .Special(SP_ARRAY_FOLDL)))
 
     // --- pair ---
     v.push(sf("pair", "fst", false, "P", "a", .Special(SP_PAIR_FST)))
     v.push(sf("pair", "snd", false, "P", "c", .Special(SP_PAIR_SND)))
-    v.push(sf("pair", "swap", false, "P", "P", .Special(SP_PAIR_SWAP)))
+    v.push(sf("pair", "swap", false, "P", "W", .Special(SP_PAIR_SWAP)))
+    v.push(sf("pair", "map_fst", false, "vP", "X", .Special(SP_PAIR_MAP_FST)))
+    v.push(sf("pair", "map_snd", false, "wP", "Y", .Special(SP_PAIR_MAP_SND)))
 
     // --- map (typed Plutus CBOR Data.Map associations, data-last) ---
     v.push(sf("map", "empty", false, "", "m", .Special(SP_MAP_EMPTY)))
@@ -322,8 +341,8 @@ pub fn lookup_stdlib_fn(module: str, name: str) -> Option<StdFnSpec> {
 
 /// Return the embedded Nash source for bundled stdlib modules written in Nash itself.
 /// Provides granular Plutus V3/V4 Cardano modules (`cardano/address`, `cardano/assets`,
-/// `cardano/interval`, `cardano/transaction`, `cardano/context`, `cardano/mock`) plus
-/// the curated `cardano` umbrella module.
+/// `cardano/certificate`, `cardano/context`, `cardano/governance`, `cardano/interval`,
+/// `cardano/mock`, `cardano/transaction`) plus the curated `cardano` umbrella module.
 pub fn bundled_stdlib_source(path: str) -> Option<str> {
     if path == "cardano/address" {
         return .Some("pub type PubKeyHash = distinct Bytes

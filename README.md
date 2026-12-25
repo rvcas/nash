@@ -22,16 +22,37 @@ A programming language targeting Untyped Plutus Core (UPLC), built in [Blood](ht
 - **Dynamic Cardano Ledger Cost Models & Protocol Gating (`CostModel`)**: flat inline `[BuiltinCostModel; 106]` table (zero pointers, zero heap allocs, `CF_CONST` O(1) bypass, saturating `SatInt` arithmetic), supporting `CostModel.from_ledger_params` for V1 (351), V2 (351), and V3/V4 (369) positional ledger arrays with Plutus `maxBound` short-list fill, `SemanticsVariant` A–E overrides, and O(1) `PlutusVersion × ProtocolVersion` (Alonzo PV5 through Dijkstra PV12) builtin and `Data`-case gating.
 - **Pluggable Crypto Service (`uplc.Crypto`)**: 100% pure-Blood `PureCrypto` default layer (including pure-Blood RIPEMD-160, secp256k1, and Montgomery CIOS BLS12-381 — zero C FFI, native + WebAssembly portable), swappable with native FFI layers via Blood's `provide` effect system.
 
+## Phase 2: Nash Language & Compiler (`packages/nash`)
+
+`packages/nash` implements the **Nash** smart-contract language and compiler targeting **UPLC 1.2+** directly (full spec in [`DESIGN.md`](DESIGN.md)):
+
+- **Minimal, Declarative Surface Language**: Indentation-based syntax, HM type inference with generic user types and bidirectional lambda inference, 1-bit failure effect (`fn` total vs `fn?` failable vs `script`), two-continuation CPS (`holds`, `opt`, `else`), pipe-to-last (`|>`) with `_` partial application, and `@list` / `@map` / `@transparent` CBOR `Data` codecs.
+- **Provenance-Driven Decoding**: `let` (total), `let!` (trusted zero-copy `RawData`), `let?` (shallow/lazy outer-tag & arity checked), `let*` (deep recursive single-pass validation including cyclic types), and pure total `data.is_valid(d) -> Bool`.
+- **First-Class Queries & Fusion**: `some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`, and `xs[i] where P` with vertical + horizontal multi-query fusion (e.g. `only` + `sum` over `tx.outputs` compiled into a single UPLC 1.2 `case` traversal) and demand-driven `RawData` / `Projected` / `Native` representation inference with boundary specialization.
+- **Slotted E-Graph Optimizer & Content Addressing**: Alpha-equivalent Slotted E-Graph rewriting with `CostModel`-weighted extraction (`balanced | budget | size`), alpha-normalized semantic BLAKE2b-256 hashing, pure-Blood `bsqlite` `.nash/store.db` artifact & test-delta caching, and compile-time `script_bytes(...)` DAG folding on `packages/uplc`.
+- **Module System & Bundled Stdlib**: Three disjoint import roots (bundled stdlib, package-local `~/`, external `@author/package` with `nash.json` + `nash.lock` BLAKE2b-256 pinning), canonical 3-section sorted `nash fmt`, full UPLC 1.2 stdlib (`int`, `bytes`, `bytes/bits`, `string`, `list`, `array`, `pair`, `map`, `value`, `data`, `crypto/*`, `option`, `debug`), plus 9 ordinary Nash-source bundled Plutus V3/V4 modules (`cardano`, `cardano/address`, `cardano/assets`, `cardano/certificate`, `cardano/context`, `cardano/governance`, `cardano/interval`, `cardano/mock`, `cardano/transaction`).
+- **In-Process Testing, `@budget`, & Fuzzing**: Executes `test` and type-driven `fuzz` properties (with deterministic `--seed` and automatic shrinking) directly on `packages/uplc`, enforcing `@budget(cpu, mem, size)` ceilings.
+- **Runnable Examples (`examples/`)**: [`examples/escrow`](examples/escrow), [`examples/multisig`](examples/multisig), [`examples/vesting`](examples/vesting), [`examples/dex`](examples/dex) (fused `only`+`sum` AMM pool + compile-time `script_bytes` LP minting policy), and [`examples/governance`](examples/governance) (Conway voting/certifying/rewarding/proposing guardrail).
+
 ## Commands
 
 ```sh
-blood check                     # Type & ownership verification
-blood lint packages/uplc/src/   # Zero-warning lint gate
-blood test                      # Conformance, differential raw-vs-opt IR, CostModel, and zero-alloc tests
-blood bench                     # Microbenchmarks (-O3)
+blood check                                          # Type & ownership verification (uplc + nash)
+blood lint packages/uplc/src/ packages/nash/src/     # Zero-warning lint gate
+blood test                                           # UPLC conformance/differential + Nash compiler tests
+blood bench                                          # UPLC VM microbenchmarks (-O3)
 ```
 
-## Conformance & Benchmarks (Blood `0.0.21`, Linux x86-64-v3, `-O3`)
+Nash CLI (`packages/nash/src/main.blood`):
+
+```sh
+nash check <path> [--release] [--semantic-hash] [-O balanced|budget|size] [--no-opt]
+nash build <path> [--release] [-O balanced|budget|size] [--no-opt] [--no-cache]
+nash test  <path> [--release] [-O balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S]
+nash fmt   <path> [--check]
+```
+
+## Conformance & Benchmarks (`packages/uplc`, Blood `0.0.22`, Linux x86-64-v3, `-O3`)
 
 - **Upstream `IntersectMBO/plutus` Conformance (`1.73.0.0`)**: **1,097 / 1,097** released V1–V4 tests pass (**791/791** exact `cpu` AND `mem` budget matches with **0 diffs**, **240/240** eval failures, **66/66** parse failures; the remaining 5 unreleased `dropList` counting-mode cases properly hit `.OutOfBudget` in restricting mode).
 
