@@ -37,6 +37,25 @@ priv fn store_err(msg: str) -> CompileError {
 }
 
 priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { CompileError } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS store_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)") catch {
+        err => fail store_err("store.db meta init failed: ${bsqlite.error_text(err)}")
+    }
+    let rows = db.query("SELECT v FROM store_meta WHERE k = 'schema_version'") catch {
+        err => fail store_err("store.db meta read failed: ${bsqlite.error_text(err)}")
+    }
+    let cur_ver = if !rows.is_empty() { cell_str(rows, 0u64, 0u64) } else { "" }
+    if cur_ver != STORE_SCHEMA_VERSION {
+        let _ = db.exec("DROP TABLE IF EXISTS compiled_scripts") catch {
+            err => fail store_err("store.db cache wipe failed: ${bsqlite.error_text(err)}")
+        }
+        let _ = db.exec("DROP TABLE IF EXISTS test_history") catch {
+            err => fail store_err("store.db history wipe failed: ${bsqlite.error_text(err)}")
+        }
+        let _ = db.exec("INSERT OR REPLACE INTO store_meta (k, v) VALUES ('schema_version', '${STORE_SCHEMA_VERSION}')") catch {
+            err => fail store_err("store.db meta write failed: ${bsqlite.error_text(err)}")
+        }
+    }
+
     let ddl1 = "CREATE TABLE IF NOT EXISTS compiled_scripts (
         semantic_hash TEXT NOT NULL,
         profile TEXT NOT NULL,
@@ -49,31 +68,13 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Compi
         rewrites INTEGER NOT NULL,
         vm_folds INTEGER NOT NULL,
         cse_hoisted INTEGER NOT NULL,
-        hoisted_arrays INTEGER NOT NULL DEFAULT 0,
+        hoisted_arrays INTEGER NOT NULL,
         fused_queries INTEGER NOT NULL,
         last_used INTEGER NOT NULL,
         PRIMARY KEY (semantic_hash, profile, release_flag)
     )"
     let _ = db.exec(ddl1) catch {
         err => fail store_err("store.db schema init failed: ${bsqlite.error_text(err)}")
-    }
-    // If an older `.nash/store.db` cache lacks `hoisted_arrays`, recreate the cache table cleanly.
-    let needs_reset = {
-        let _ = db.query("SELECT hoisted_arrays FROM compiled_scripts LIMIT 0")?
-        false
-    } catch {
-        err => {
-            let _ = bsqlite.error_text(err)
-            true
-        }
-    }
-    if needs_reset {
-        let _ = db.exec("DROP TABLE IF EXISTS compiled_scripts") catch {
-            err => fail store_err("store.db schema reset failed: ${bsqlite.error_text(err)}")
-        }
-        let _ = db.exec(ddl1) catch {
-            err => fail store_err("store.db schema recreate failed: ${bsqlite.error_text(err)}")
-        }
     }
     let ddl2 = "CREATE TABLE IF NOT EXISTS test_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

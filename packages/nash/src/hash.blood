@@ -1,8 +1,8 @@
 namespace nash
 
-/// Compiler store schema version mixed into every semantic hash key so compiler upgrades
-/// cleanly invalidate stale cached artifacts without manual cache clearing.
-pub const STORE_SCHEMA_VERSION: str = "nash-v1-uplc12"
+/// Compiler store schema version mixed into semantic hash keys and checked on `.nash/store.db`
+/// open so compiler upgrades cleanly wipe and rebuild stale caches.
+pub const STORE_SCHEMA_VERSION: str = "nash-v2-uplc12"
 
 priv fn hex_digit_str(nibble: u8) -> str {
     match nibble {
