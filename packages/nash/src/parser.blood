@@ -123,9 +123,12 @@ priv fn Parser.parse_file(mut p: Parser) fails { CompileError } {
 }
 
 priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
-    // Parse leading attributes (`@trusted`, `@list`, `@map`, `@transparent`)
+    // Parse leading attributes (`@trusted`, `@list`, `@map`, `@transparent`, `@budget(...)`)
     let is_trusted = false
     let layout = DataLayout.DefaultConstr
+    let has_budget = false
+    let budget = BudgetConstraint.none()
+    let budget_span = Span.empty()
     while p.peek_kind() == TK_AT {
         let at_tok = p.advance()
         let name_tok = p.expect(TK_LOWER_IDENT)?
@@ -138,6 +141,35 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
             layout = .MapLayout
         } else if attr_name == "transparent" {
             layout = .Transparent
+        } else if attr_name == "budget" {
+            has_budget = true
+            budget_span = at_tok.span(p.file_id)
+            let _ = p.expect(TK_LPAREN)?
+            while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
+                let ktok = p.expect(TK_LOWER_IDENT)?
+                let key = p.text(ktok)
+                let _ = p.expect(TK_COLON)?
+                let vtok = p.expect(TK_INT)?
+                let val = decode_int_lit(p.text(vtok))
+                if key == "cpu" {
+                    budget.has_cpu = true
+                    budget.max_cpu = val
+                } else if key == "mem" {
+                    budget.has_mem = true
+                    budget.max_mem = val
+                } else if key == "size" {
+                    budget.has_size = true
+                    budget.max_size = val.to_u64()
+                } else {
+                    fail .Error(Diag.new(ktok.span(p.file_id), "unknown @budget field '${key}'"))
+                }
+                if p.peek_kind() == TK_COMMA {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(TK_RPAREN)?
         } else {
             fail .Error(Diag.new(at_tok.span(p.file_id), "unknown top-level attribute '@${attr_name}'"))
         }
@@ -151,6 +183,9 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
     }
 
     let k = p.peek_kind()
+    if has_budget && k != TK_KW_TEST {
+        fail .Error(Diag.new(budget_span, "@budget(...) is only allowed above a `test` declaration"))
+    }
     if k == TK_KW_IMPORT {
         p.parse_import(is_pub)?
         return
@@ -175,7 +210,7 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
         return
     }
     if k == TK_KW_TEST {
-        p.parse_test_decl()?
+        p.parse_test_decl(budget)?
         return
     }
     if k == TK_KW_FUZZ {
@@ -586,7 +621,7 @@ priv fn Parser.parse_script_decl(mut p: Parser) fails { CompileError } {
     })
 }
 
-priv fn Parser.parse_test_decl(mut p: Parser) fails { CompileError } {
+priv fn Parser.parse_test_decl(mut p: Parser, budget: BudgetConstraint) fails { CompileError } {
     let sp = p.span()
     let _ = p.expect(TK_KW_TEST)?
     let ntok = p.expect(TK_STRING)?
@@ -596,42 +631,6 @@ priv fn Parser.parse_test_decl(mut p: Parser) fails { CompileError } {
     p.skip_newlines()
     let _ = p.expect(TK_INDENT)?
     p.skip_newlines()
-
-    let budget = BudgetConstraint.none()
-    if p.peek_kind() == TK_AT {
-        let _ = p.advance()
-        let at_name = p.expect(TK_LOWER_IDENT)?
-        if p.text(at_name) != "budget" {
-            fail .Error(Diag.new(at_name.span(p.file_id), "only @budget(...) is supported inside test blocks"))
-        }
-        let _ = p.expect(TK_LPAREN)?
-        while p.peek_kind() != TK_RPAREN && p.peek_kind() != TK_EOF {
-            let ktok = p.expect(TK_LOWER_IDENT)?
-            let key = p.text(ktok)
-            let _ = p.expect(TK_COLON)?
-            let vtok = p.expect(TK_INT)?
-            let val = decode_int_lit(p.text(vtok))
-            if key == "cpu" {
-                budget.has_cpu = true
-                budget.max_cpu = val
-            } else if key == "mem" {
-                budget.has_mem = true
-                budget.max_mem = val
-            } else if key == "size" {
-                budget.has_size = true
-                budget.max_size = val.to_u64()
-            } else {
-                fail .Error(Diag.new(ktok.span(p.file_id), "unknown @budget field '${key}'"))
-            }
-            if p.peek_kind() == TK_COMMA {
-                let _ = p.advance()
-            } else {
-                break
-            }
-        }
-        let _ = p.expect(TK_RPAREN)?
-        p.skip_newlines()
-    }
 
     let stmts = Vec.new<u32>()
     while p.peek_kind() != TK_DEDENT && p.peek_kind() != TK_EOF {

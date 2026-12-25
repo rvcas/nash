@@ -386,8 +386,8 @@ Whole-program dataflow over monomorphic Core IR classifies every `Data`-originat
 Powered directly by [`packages/uplc`](packages/uplc/src/lib.blood) (~300 µs/script geomean, 0 CPU/Mem diffs vs Haskell Plutus 1.73):
 
 ```nash
+@budget(cpu: 80_000_000, mem: 250_000, size: 1200)
 test "swap stays under budget":
-  @budget(cpu: 80_000_000, mem: 250_000, size: 1200)
   let ctx = mock_swap_ctx(fee: 500_000)
   assert holds(pool(ctx))
 

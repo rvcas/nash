@@ -21,8 +21,8 @@ script lp_mint(ctx: ScriptContext):
         out.address == pool_addr and
         out.value[pid, #"LP"] > 0
 
+@budget(cpu: 200_000_000, mem: 600_000)
 test "compile-time script_bytes hash folds to 28-byte literal and verifies minting ScriptContext":
-    @budget(cpu: 200_000_000, mem: 600_000)
     assert bytes.length(POOL_SCRIPT_HASH) == 28
     let pid_bs = #c0ffee
     let pid = PolicyId(pid_bs)

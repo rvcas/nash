@@ -22,8 +22,8 @@ script escrow(ctx: ScriptContext):
             let? Credential::PubKey(seller_pkh) = datum.seller.payment
             assert seller_pkh in tx.signatories
 
+@budget(cpu: 250_000_000, mem: 800_000)
 test "escrow claim and cancel with real ScriptContext":
-    @budget(cpu: 250_000_000, mem: 800_000)
     let seller_pkh = PubKeyHash(#aa01)
     let seller_addr = cardano.pub_key_address(seller_pkh)
     let buyer = PubKeyHash(#bb02)

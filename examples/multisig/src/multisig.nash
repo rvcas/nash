@@ -19,8 +19,8 @@ script multisig(config: MultisigConfig, ctx: ScriptContext):
     let signed = count k in config.signers where k in signatories
     assert signed >= config.threshold
 
+@budget(cpu: 250_000_000, mem: 800_000)
 test "2-of-3 threshold multisig with real ScriptContext":
-    @budget(cpu: 250_000_000, mem: 800_000)
     let k1 = PubKeyHash(#01)
     let k2 = PubKeyHash(#02)
     let k3 = PubKeyHash(#03)

@@ -21,8 +21,8 @@ script pool(ctx: ScriptContext):
     assert preserves_k(datum.reserve_a, datum.reserve_b, next_datum.reserve_a, next_datum.reserve_b)
     assert total_fees >= datum.min_fee
 
+@budget(cpu: 250_000_000, mem: 800_000)
 test "AMM pool swap with fused only+sum query on real ScriptContext":
-    @budget(cpu: 250_000_000, mem: 800_000)
     let pool_addr = cardano.script_address(ScriptHash(#aa01))
     let fee_addr = cardano.pub_key_address(PubKeyHash(#bb02))
     let old_datum = PoolDatum {

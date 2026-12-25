@@ -26,8 +26,8 @@ script vesting(ctx: ScriptContext):
         VestingAction::Reclaim ->
             assert datum.owner in tx.signatories
 
+@budget(cpu: 250_000_000, mem: 800_000)
 test "vesting time-lock and nested ScriptInfo with real ScriptContext":
-    @budget(cpu: 250_000_000, mem: 800_000)
     let owner = PubKeyHash(#aa)
     let ben = PubKeyHash(#bb)
     let d = VestingDatum { owner: owner, beneficiary: ben, lock_until: 1_700_000_000 }

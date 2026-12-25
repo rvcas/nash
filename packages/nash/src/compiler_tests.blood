@@ -44,7 +44,7 @@ test "1-bit effect checker rejects assert, let?, and bare Bool in pure fn" {
 }
 
 test "nash tests: arithmetic, recursion, pipes, _ partial app, stdlib, and @budget" {
-    let src = "import (\n  bytes,\n  crypto/hash,\n  int,\n  value,\n)\n\nfn fact(n: Int) -> Int:\n  if n <= 1:\n    1\n  else:\n    n * fact(n - 1)\n\nfn add(a: Int, b: Int) -> Int:\n  a + b\n\ntest \"fact, pipes, partial app, and crypto\":\n  @budget(cpu: 50_000_000, mem: 200_000, size: 4096)\n  assert fact(6) == 720\n  assert -7 / 2 == -3\n  assert int.div(-7, 2) == -4\n  let add10 = add(10, _)\n  assert add10(5) == 15\n  let h = #dead_beef_cafe_babe\n    |> bytes.slice(0, 4)\n    |> hash.blake2b_256\n  assert bytes.length(h) == 32\n  let v = value.empty()\n    |> value.insert(#\"\", #\"\", 2_000_000)\n    |> value.scale(3)\n  assert v[#\"\", #\"\"] == 6_000_000\n"
+    let src = "import (\n  bytes,\n  crypto/hash,\n  int,\n  value,\n)\n\nfn fact(n: Int) -> Int:\n  if n <= 1:\n    1\n  else:\n    n * fact(n - 1)\n\nfn add(a: Int, b: Int) -> Int:\n  a + b\n\n@budget(cpu: 50_000_000, mem: 200_000, size: 4096)\ntest \"fact, pipes, partial app, and crypto\":\n  assert fact(6) == 720\n  assert -7 / 2 == -3\n  assert int.div(-7, 2) == -4\n  let add10 = add(10, _)\n  assert add10(5) == 15\n  let h = #dead_beef_cafe_babe\n    |> bytes.slice(0, 4)\n    |> hash.blake2b_256\n  assert bytes.length(h) == 32\n  let v = value.empty()\n    |> value.insert(#\"\", #\"\", 2_000_000)\n    |> value.scale(3)\n  assert v[#\"\", #\"\"] == 6_000_000\n"
 
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
     assert(results.len() == 1u64)
@@ -55,7 +55,7 @@ test "nash tests: arithmetic, recursion, pipes, _ partial app, stdlib, and @budg
 }
 
 test "first-class queries: some, by idx, only uniqueness, all, none, sum, count, fold" {
-    let src = "test \"all query forms\":\n  @budget(cpu: 80_000_000, mem: 300_000)\n  let xs = [10, 20, 30, 40]\n  let? first_big = some x in xs where x > 15\n  assert first_big == 20\n  let? indexed = some x in xs by 2 where x == 30\n  assert indexed == 30\n  let? unique = only x in xs where x == 40\n  assert unique == 40\n  assert all x in xs: x >= 10\n  assert none x in xs where x > 100\n  let total = sum x for x in xs where x >= 20\n  assert total == 90\n  let cnt = count x in xs where x >= 20\n  assert cnt == 3\n  let folded = fold 1 with acc, x in xs: acc + x\n  assert folded == 101\n\ntest \"only rejects duplicate match\":\n  let xs = [5, 10, 5]\n  let? _ = only x in xs where x == 5\n  assert true\n"
+    let src = "@budget(cpu: 80_000_000, mem: 300_000)\ntest \"all query forms\":\n  let xs = [10, 20, 30, 40]\n  let? first_big = some x in xs where x > 15\n  assert first_big == 20\n  let? indexed = some x in xs by 2 where x == 30\n  assert indexed == 30\n  let? unique = only x in xs where x == 40\n  assert unique == 40\n  assert all x in xs: x >= 10\n  assert none x in xs where x > 100\n  let total = sum x for x in xs where x >= 20\n  assert total == 90\n  let cnt = count x in xs where x >= 20\n  assert cnt == 3\n  let folded = fold 1 with acc, x in xs: acc + x\n  assert folded == 101\n\ntest \"only rejects duplicate match\":\n  let xs = [5, 10, 5]\n  let? _ = only x in xs where x == 5\n  assert true\n"
 
     let results = run_source_tests(src, CodegenOpts.release_balanced())?
     assert(results.len() == 2u64)
