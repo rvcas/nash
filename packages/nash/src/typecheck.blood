@@ -387,7 +387,7 @@ priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_m
             }
             .None => {}
         }
-        fail .Error(Diag.new(span, "unknown type `${name}`"))
+        fail diag_err(span, "nash::resolve::unknown_type", "unknown type `${name}`", "type not found in scope")
     }
 
     // Qualified type path: `ns::TypeName` or `api::models::User` (traversing `pub import` namespaces)
@@ -401,10 +401,10 @@ priv fn Checker.resolve_type_expr(mut c: Checker, mod_idx: u64, te_id: u32, tp_m
             if full_path == "crypto/bls12_381" && tname == "MlResult" { return TY_NASH_BLS_ML }
             match c.resolve_pub_type_in_module(full_path, tname) {
                 .Some(did) => return c.types.alloc(.Named(did, r_args))
-                .None => fail .Error(Diag.new(span, "type `${tname}` not found or private in `${full_path}`"))
+                .None => fail diag_err(span, "nash::resolve::unknown_type", "type `${tname}` not found or private in `${full_path}`", "type not found or private in `${full_path}`").with_help("check the type name or mark it `pub type` in `${full_path}`")
             }
         }
-        .None => fail .Error(Diag.new(span, "unknown module namespace `${ns_segs[0]}`"))
+        .None => fail diag_err(span, "nash::resolve::unknown_namespace", "unknown module namespace `${ns_segs[0]}`", "namespace `${ns_segs[0]}` is not imported")
     }
 }
 
@@ -421,7 +421,7 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
         if segs[1] == "None" {
             return (.OptionCtor(1u8), Vec.new<u32>(), opt_ty)
         }
-        fail .Error(Diag.new(span, "unknown Option constructor `${segs[1]}`"))
+        fail diag_err(span, "nash::resolve::unknown_variant", "unknown Option constructor `${segs[1]}`", "unknown variant on `Option`").with_help("`Option` variants are `Option::Some(value)` and `Option::None`")
     }
 
     // Single-segment `Some` / `None` prelude constructors
@@ -517,7 +517,7 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
             }
             .None => {}
         }
-        fail .Error(Diag.new(span, "unknown constructor `${cname}`"))
+        fail diag_err(span, "nash::resolve::unknown_constructor", "unknown constructor `${cname}`", "constructor not found in scope")
     }
 
     // 2+ segments: `EnumType::Variant`, `ns::EnumType::Variant`, `api::models::EnumType::Variant`, or `ns::Variant`
@@ -532,7 +532,7 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
                 target_mod = fp
                 type_name = segs[segs.len() - 2u64].clone()
             }
-            .None => fail .Error(Diag.new(span, "unknown module namespace `${segs[0]}`"))
+            .None => fail diag_err(span, "nash::resolve::unknown_namespace", "unknown module namespace `${segs[0]}`", "namespace `${segs[0]}` is not imported")
         }
     } else {
         // Check if segs[0] is a namespace alias (`v4::Spend`, `cardano::PubKeyHash`)
@@ -611,12 +611,12 @@ priv fn Checker.resolve_ctor(mut c: Checker, mod_idx: u64, segs: [str], span: Sp
                             return (.Ctor(did, tag), fs, rty)
                         }
                     }
-                    fail .Error(Diag.new(span, "unknown variant `${var_name}` on enum `${type_name}`"))
+                    fail diag_err(span, "nash::resolve::unknown_variant", "unknown variant `${var_name}` on enum `${type_name}`", "no variant `${var_name}` on `${type_name}`")
                 }
-                _ => fail .Error(Diag.new(span, "`${type_name}` is not an enum"))
+                _ => fail diag_err(span, "nash::type::not_an_enum", "`${type_name}` is not an enum", "expected an enum type here")
             }
         }
-        .None => fail .Error(Diag.new(span, "unknown enum type `${type_name}`"))
+        .None => fail diag_err(span, "nash::resolve::unknown_type", "unknown enum type `${type_name}`", "enum type not found in scope")
     }
 }
 
@@ -704,13 +704,13 @@ priv fn Checker.resolve_all_imports(mut c: Checker) fails { CompileError } {
             match root {
                 .Stdlib => {
                     if !is_bundled_module(path) {
-                        fail .Error(Diag.new(sp, "unknown bundled stdlib module `${path}`"))
+                        fail diag_err(sp, "nash::resolve::unknown_module", "unknown bundled stdlib module `${path}`", "unknown standard library module")
                     }
                 }
                 .Local | .External => {
                     match c.find_module_by_path(path) {
                         .Some(_) => {}
-                        .None => fail .Error(Diag.new(sp, "cannot resolve module `${path}`"))
+                        .None => fail diag_err(sp, "nash::resolve::unknown_module", "cannot resolve module `${path}`", "module `${path}` not found")
                     }
                 }
             }
@@ -781,7 +781,7 @@ priv fn Checker.resolve_all_imports(mut c: Checker) fails { CompileError } {
                                                     }
                                                     .None => {
                                                         if is_final {
-                                                            fail .Error(Diag.new(isp, "item `${orig}` is private or not exported by `${path}`"))
+                                                            fail diag_err(isp, "nash::resolve::private_item", "item `${orig}` is private or not exported by `${path}`", "not exported by `${path}`").with_help("mark `${orig}` as `pub` in `${path}` or check the item name")
                                                         }
                                                     }
                                                 }
@@ -912,7 +912,7 @@ priv fn Checker.add_namespace(mut c: Checker, m: u64, alias: str, root: ImportRo
                 }
                 return false
             }
-            fail .Error(Diag.new(span, "conflicting import namespace `${alias}`"))
+            fail diag_err(span, "nash::resolve::import_conflict", "conflicting import namespace `${alias}`", "namespace `${alias}` is already bound").with_help("rename one import with `import ... as <other_alias>`")
         }
     }
     c.modules[m].namespaces.push(ImportedNamespace {
@@ -934,7 +934,7 @@ priv fn Checker.add_imported_sym(mut c: Checker, m: u64, local_name: str, root: 
                 }
                 return false
             }
-            fail .Error(Diag.new(span, "conflicting explicit import `${local_name}`"))
+            fail diag_err(span, "nash::resolve::import_conflict", "conflicting explicit import `${local_name}`", "name `${local_name}` is already imported").with_help("alias one of the imports with `as <other_name>`")
         }
     }
     c.modules[m].imported_syms.push(ImportedSymbol {
@@ -1296,7 +1296,7 @@ priv fn Checker.check_pat(mut c: Checker, pat_id: u32, expected_ty: u32, is_refu
             let lty = c.types.mk_list(ety)
             c.types.unify(lty, expected_ty, span)?
             if !is_refutable_ok && (n > 0u64 || tail == NO_NODE) {
-                fail .Error(Diag.new(span, "list pattern can fail to match; use `let?` or `match`"))
+                fail diag_err(span, "nash::type::refutable_pattern", "list pattern can fail to match; use `let?` or `match`", "refutable pattern in total `let`").with_help("use `let?` inside a failable context (`fn?`, `script`, `test`) or handle all cases with `match`")
             }
             for i in 0..n {
                 c.check_pat(ecopy[i], ety, is_refutable_ok)?
@@ -1313,7 +1313,7 @@ priv fn Checker.check_pat(mut c: Checker, pat_id: u32, expected_ty: u32, is_refu
             let (_, ftys, rty) = c.resolve_ctor(m, pcopy, span)?
             c.types.unify(rty, expected_ty, span)?
             if acopy.len() != ftys.len() {
-                fail .Error(Diag.new(span, "constructor pattern expects ${std.text.show(ftys.len())} argument(s), found ${std.text.show(acopy.len())}"))
+                fail diag_err(span, "nash::type::pattern_arity", "constructor pattern expects ${std.text.show(ftys.len())} argument(s), found ${std.text.show(acopy.len())}", "expected ${std.text.show(ftys.len())} field pattern(s)")
             }
             for i in 0..acopy.len() {
                 c.check_pat(acopy[i], ftys[i], is_refutable_ok)?
@@ -1365,7 +1365,7 @@ priv fn Checker.check_stmt(mut c: Checker, stmt_id: u32, is_last: bool) -> (u32,
                 let er = c.types.resolve(ety)
                 match c.types.tys[er.to_u64()] {
                     .Unit => {}
-                    _ => fail .Error(Diag.new(span, "discarded non-Unit expression of type `${c.types.format_ty(ety)}`; use `assert` or `let _ = ...`"))
+                    _ => fail diag_err(span, "nash::type::discarded_value", "discarded non-Unit expression of type `${c.types.format_ty(ety)}`; use `assert` or `let _ = ...`", "expression result is discarded").with_help("bind it with `let _ = ...` or check a `Bool` condition with `assert`")
                 }
             }
             (ety, efail)
@@ -1435,7 +1435,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
         .BytesLit { value: _, span: _ } => (TY_NASH_BYTES, false)
         .StrLit { value: _, span: _ } => (TY_NASH_STRING, false)
         .UnitLit { span: _ } => (TY_NASH_UNIT, false)
-        .Hole { span } => fail .Error(Diag.new(span, "unexpected `_` placeholder outside call arguments"))
+        .Hole { span } => fail diag_err(span, "nash::type::unexpected_hole", "unexpected `_` placeholder outside call arguments", "`_` placeholder is only allowed in partial application calls").with_help("use `_` inside a call expression like `add(10, _)`")
 
         .Var { name, span } => {
             let vname = name.clone()
@@ -1655,7 +1655,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                             match c.lookup_const(tm, fname) {
                                 .Some(cidx) => {
                                     if !c.modules[tm].parsed.consts[cidx.to_u64()].is_pub {
-                                        fail .Error(Diag.new(span, "const `${fname}` in `${full_path}` is private"))
+                                        fail diag_err(span, "nash::resolve::private_item", "const `${fname}` in `${full_path}` is private", "constant is private to `${full_path}`").with_help("mark `${fname}` as `pub const` in `${full_path}` to export it")
                                     }
                                     let cty = c.modules[tm].const_tys[cidx.to_u64()]
                                     c.modules[m].expr_meta[expr_id.to_u64()].ty = cty
@@ -1667,7 +1667,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                             match c.lookup_module_fn(tm, fname) {
                                 .Some((_, fidx)) => {
                                     if !c.modules[tm].fn_sigs[fidx.to_u64()].is_pub {
-                                        fail .Error(Diag.new(span, "function `${fname}` in `${full_path}` is private"))
+                                        fail diag_err(span, "nash::resolve::private_item", "function `${fname}` in `${full_path}` is private", "function is private to `${full_path}`").with_help("mark `${fname}` as `pub fn` in `${full_path}` to export it")
                                     }
                                     let fty = c.instantiate_fn_sig(tm, fidx)
                                     c.modules[m].expr_meta[expr_id.to_u64()].ty = fty
@@ -1750,15 +1750,15 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                             }
                             // Modules are not first-class record values!
                             match c.find_pub_namespace(tm, fname) {
-                                .Some(_) => fail .Error(Diag.new(span, "namespace `${fname}` in `${full_path}` is not a first-class value; access a member with `.` or type with `::`"))
-                                .None => fail .Error(Diag.new(span, "unknown member `${fname}` in module `${full_path}`"))
+                                .Some(_) => fail diag_err(span, "nash::resolve::namespace_as_value", "namespace `${fname}` in `${full_path}` is not a first-class value; access a member with `.` or type with `::`", "module namespace cannot be used as a value").with_help("select a member with `${fname}.item` or a type with `${fname}::Type`")
+                                .None => fail diag_err(span, "nash::resolve::unknown_member", "unknown member `${fname}` in module `${full_path}`", "no such member in `${full_path}`")
                             }
                         }
                         .None => {
                             if root == .Stdlib {
-                                fail .Error(Diag.new(span, "unknown member `${fname}` in stdlib module `${full_path}`"))
+                                fail diag_err(span, "nash::resolve::unknown_member", "unknown member `${fname}` in stdlib module `${full_path}`", "no such member in `${full_path}`")
                             }
-                            fail .Error(Diag.new(span, "module `${full_path}` not loaded"))
+                            fail diag_err(span, "nash::resolve::unknown_module", "module `${full_path}` not loaded", "module is not loaded")
                         }
                     }
                 }
@@ -1782,12 +1782,12 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                                     return (fty, tfail)
                                 }
                             }
-                            fail .Error(Diag.new(span, "record `${c.types.defs[did.to_u64()].name}` has no field `${fname}`"))
+                            fail diag_err(span, "nash::type::unknown_field", "record `${c.types.defs[did.to_u64()].name}` has no field `${fname}`", "unknown field `${fname}`")
                         }
-                        _ => fail .Error(Diag.new(span, "cannot access field `${fname}` on non-record type `${c.types.format_ty(tty)}`"))
+                        _ => fail diag_err(span, "nash::type::not_a_record", "cannot access field `${fname}` on non-record type `${c.types.format_ty(tty)}`", "not a record type")
                     }
                 }
-                _ => fail .Error(Diag.new(span, "cannot access field `${fname}` on type `${c.types.format_ty(tty)}`"))
+                _ => fail diag_err(span, "nash::type::no_field_access", "cannot access field `${fname}` on type `${c.types.format_ty(tty)}`", "field access is not supported on this type")
             }
         }
 
@@ -1801,7 +1801,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             match target {
                 .Prelude(0u8) => {
                     if acopy.len() != 1u64 {
-                        fail .Error(Diag.new(span, "`holds` expects 1 argument"))
+                        fail diag_err(span, "nash::type::arity_mismatch", "`holds` expects 1 argument", "expected 1 argument")
                     }
                     let prev_allow = c.allow_fail
                     c.allow_fail = true
@@ -1813,7 +1813,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 }
                 .Prelude(1u8) => {
                     if acopy.len() != 1u64 {
-                        fail .Error(Diag.new(span, "`opt` expects 1 argument"))
+                        fail diag_err(span, "nash::type::arity_mismatch", "`opt` expects 1 argument", "expected 1 argument")
                     }
                     let prev_allow = c.allow_fail
                     c.allow_fail = true
@@ -1834,12 +1834,12 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 }
                 .Prelude(4u8) => {
                     if acopy.len() != 1u64 {
-                        fail .Error(Diag.new(span, "`script_bytes` expects 1 script argument"))
+                        fail diag_err(span, "nash::type::arity_mismatch", "`script_bytes` expects 1 script argument", "expected 1 argument")
                     }
                     let _ = c.check_expr(acopy[0])?
                     match c.modules[m].expr_meta[acopy[0].to_u64()].target {
                         .Script(_, _) => {}
-                        _ => fail .Error(Diag.new(span, "`script_bytes` argument must refer to a `script` declaration"))
+                        _ => fail diag_err(span, "nash::type::invalid_script_bytes", "`script_bytes` argument must refer to a `script` declaration", "expected a `script` identifier").with_help("pass the name of a `script` declaration directly, e.g. `script_bytes(my_validator)`")
                     }
                     c.modules[m].expr_meta[expr_id.to_u64()].ty = TY_NASH_BYTES
                     c.modules[m].expr_meta[expr_id.to_u64()].target = .Prelude(4u8)
@@ -1872,7 +1872,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     c.types.unify(cr, fty, span)?
                     (ps, r, false)
                 }
-                _ => fail .Error(Diag.new(span, "cannot call non-function of type `${c.types.format_ty(cty)}`"))
+                _ => fail diag_err(span, "nash::type::not_callable", "cannot call non-function of type `${c.types.format_ty(cty)}`", "this value is not a function")
             }
 
             let expected_params = fn_info.0
@@ -1880,7 +1880,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             let fn_failable = fn_info.2
 
             if acopy.len() != expected_params.len() {
-                fail .Error(Diag.new(span, "expected ${std.text.show(expected_params.len())} argument(s), found ${std.text.show(acopy.len())}"))
+                fail diag_err(span, "nash::type::arity_mismatch", "expected ${std.text.show(expected_params.len())} argument(s), found ${std.text.show(acopy.len())}", "expected ${std.text.show(expected_params.len())} argument(s)")
             }
 
             let any_fail = cfail
@@ -1946,10 +1946,10 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                             for i in 0..params.len() { ps.push(params[i]) }
                             (ps, ret, failable)
                         }
-                        _ => fail .Error(Diag.new(span, "pipe target is not callable"))
+                        _ => fail diag_err(span, "nash::type::not_callable", "pipe target is not callable", "expected a callable expression on right-hand side of `|>`")
                     }
                     if acopy.len() != fn_info.0.len() {
-                        fail .Error(Diag.new(span, "piped call expects ${std.text.show(fn_info.0.len())} arg(s), got ${std.text.show(acopy.len())}"))
+                        fail diag_err(span, "nash::type::arity_mismatch", "piped call expects ${std.text.show(fn_info.0.len())} arg(s), got ${std.text.show(acopy.len())}", "expected ${std.text.show(fn_info.0.len())} argument(s)")
                     }
                     let any_fail = lfail || cfail
                     for i in 0..acopy.len() {
@@ -1977,7 +1977,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     match c.types.tys[rr.to_u64()] {
                         .Fn { params, ret, failable } => {
                             if params.len() != 1u64 {
-                                fail .Error(Diag.new(span, "pipe target expects ${std.text.show(params.len())} argument(s), got 1"))
+                                fail diag_err(span, "nash::type::arity_mismatch", "pipe target expects ${std.text.show(params.len())} argument(s), got 1", "expected ${std.text.show(params.len())} argument(s)")
                             }
                             let p0 = params[0]
                             c.types.unify(p0, lty, span)?
@@ -1990,7 +1990,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                             c.modules[m].expr_meta[expr_id.to_u64()].target = target
                             return (ret, any_fail)
                         }
-                        _ => fail .Error(Diag.new(span, "pipe target must be a function"))
+                        _ => fail diag_err(span, "nash::type::not_callable", "pipe target must be a function", "expected a function on right-hand side of `|>`")
                     }
                 }
             }
@@ -2025,7 +2025,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             }
             let did = match maybe_did {
                 .Some(d) => d
-                .None => fail .Error(Diag.new(span, "unknown record type `${tname}`"))
+                .None => fail diag_err(span, "nash::resolve::unknown_type", "unknown record type `${tname}`", "record type not found in scope")
             }
             let any_fail = false
             let def_fields = match c.types.defs[did.to_u64()].kind {
@@ -2036,10 +2036,10 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     }
                     out
                 }
-                _ => fail .Error(Diag.new(span, "`${tname}` is not a record type"))
+                _ => fail diag_err(span, "nash::type::not_a_record", "`${tname}` is not a record type", "expected a record type here")
             }
             if fnames.len() != def_fields.len() {
-                fail .Error(Diag.new(span, "record `${tname}` expects ${std.text.show(def_fields.len())} field(s), got ${std.text.show(fnames.len())}"))
+                fail diag_err(span, "nash::type::record_field_count", "record `${tname}` expects ${std.text.show(def_fields.len())} field(s), got ${std.text.show(fnames.len())}", "expected ${std.text.show(def_fields.len())} field(s)")
             }
             for i in 0..fnames.len() {
                 let found = for j in 0..def_fields.len() {
@@ -2053,7 +2053,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     false
                 }
                 if !found {
-                    fail .Error(Diag.new(span, "unknown field `${fnames[i]}` on record `${tname}`"))
+                    fail diag_err(span, "nash::type::unknown_field", "unknown field `${fnames[i]}` on record `${tname}`", "no such field on `${tname}`")
                 }
             }
             let rty = c.types.alloc(.Named(did, Vec.new<u32>()))
@@ -2074,7 +2074,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
             let ur = c.types.underlying(tty)
             let did = match c.types.tys[ur.to_u64()] {
                 .Named(d, _) => d
-                _ => fail .Error(Diag.new(span, "cannot apply record update to non-record type `${c.types.format_ty(tty)}`"))
+                _ => fail diag_err(span, "nash::type::not_a_record", "cannot apply record update to non-record type `${c.types.format_ty(tty)}`", "expected a record value here")
             }
             let tname = c.types.defs[did.to_u64()].name.clone()
             let def_fields = match c.types.defs[did.to_u64()].kind {
@@ -2085,7 +2085,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     }
                     out
                 }
-                _ => fail .Error(Diag.new(span, "`${tname}` is not a record type"))
+                _ => fail diag_err(span, "nash::type::not_a_record", "`${tname}` is not a record type", "expected a record type for record update")
             }
             let any_fail = tfail
             for i in 0..fnames.len() {
@@ -2100,7 +2100,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                     false
                 }
                 if !found {
-                    fail .Error(Diag.new(span, "unknown field `${fnames[i]}` on record `${tname}`"))
+                    fail diag_err(span, "nash::type::unknown_field", "unknown field `${fnames[i]}` on record `${tname}`", "no such field on `${tname}`")
                 }
             }
             c.modules[m].expr_meta[expr_id.to_u64()].ty = tty
@@ -2138,7 +2138,7 @@ priv fn Checker.check_expr(mut c: Checker, expr_id: u32) -> (u32, bool) fails { 
                 .List(e) => e
                 .Array(e) => e
                 .Bytes => TY_NASH_INT
-                _ => fail .Error(Diag.new(span, "cannot index into type `${c.types.format_ty(tty)}`"))
+                _ => fail diag_err(span, "nash::type::cannot_index", "cannot index into type `${c.types.format_ty(tty)}`", "indexing is not supported on this type").with_help("indexing is supported on `List<T>`, `Array<T>`, `Bytes`, `Map<K, V>`, and `Value`")
             }
             if guard != NO_NODE {
                 let (gty, _) = c.check_expr(guard)?

@@ -76,6 +76,15 @@ priv fn Parser.expect(mut p: Parser, kind: u8) -> Token fails { CompileError } {
     p.advance()
 }
 
+priv fn parse_utf8_err(span: Span) -> CompileError {
+    CompileError.Error(
+        Diag.new(span, "invalid UTF-8 string")
+            .with_code("nash::parse::invalid_utf8")
+            .with_label("string literal does not decode as valid UTF-8")
+            .with_help("use a `Bytes` literal (`#...` or `#\"...\"`) for arbitrary raw bytes"),
+    )
+}
+
 priv fn Parser.skip_newlines(mut p: Parser) {
     while p.peek_kind() == TK_NEWLINE {
         let _ = p.advance()
@@ -165,7 +174,12 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
                     budget.has_size = true
                     budget.max_size = val.to_u64()
                 } else {
-                    fail .Error(Diag.new(ktok.span(p.file_id), "unknown @budget field '${key}'"))
+                    fail .Error(
+                        Diag.new(ktok.span(p.file_id), "unknown @budget field '${key}'")
+                            .with_code("nash::parse::unknown_budget_field")
+                            .with_label("unknown `@budget` field")
+                            .with_help("supported `@budget` fields are `cpu`, `mem`, and `size`"),
+                    )
                 }
                 if p.peek_kind() == TK_COMMA {
                     let _ = p.advance()
@@ -175,7 +189,12 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
             }
             let _ = p.expect(TK_RPAREN)?
         } else {
-            fail .Error(Diag.new(at_tok.span(p.file_id), "unknown top-level attribute '@${attr_name}'"))
+            fail .Error(
+                Diag.new(at_tok.span(p.file_id), "unknown top-level attribute '@${attr_name}'")
+                    .with_code("nash::parse::unknown_attribute")
+                    .with_label("unrecognized attribute")
+                    .with_help("supported top-level attributes include `@budget(...)`, `@trusted`, and `@layout(...)`"),
+            )
         }
         p.skip_newlines()
     }
@@ -188,7 +207,12 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
 
     let k = p.peek_kind()
     if has_budget && k != TK_KW_TEST {
-        fail .Error(Diag.new(budget_span, "@budget(...) is only allowed above a `test` declaration"))
+        fail .Error(
+            Diag.new(budget_span, "@budget(...) is only allowed above a `test` declaration")
+                .with_code("nash::parse::misplaced_budget")
+                .with_label("`@budget` cannot be attached to ${token_kind_name(k)}")
+                .with_help("move `@budget(...)` directly above a `test \"...\":` declaration"),
+        )
     }
     if k == TK_KW_IMPORT {
         p.parse_import(is_pub)?
@@ -208,7 +232,12 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
     }
     if k == TK_KW_SCRIPT {
         if is_pub {
-            fail .Error(Diag.new(p.span(), "`script` declarations are implicitly public; remove redundant `pub`"))
+            fail .Error(
+                Diag.new(p.span(), "`script` declarations are implicitly public; remove redundant `pub`")
+                    .with_code("nash::parse::redundant_pub_script")
+                    .with_label("redundant `pub` before `script`")
+                    .with_help("write `script ...` directly without `pub`"),
+            )
         }
         p.parse_script_decl()?
         return
@@ -221,7 +250,12 @@ priv fn Parser.parse_top_decl(mut p: Parser) fails { CompileError } {
         p.parse_fuzz_decl()?
         return
     }
-    fail .Error(Diag.new(p.span(), "unexpected ${token_kind_name(k)} at top level"))
+    fail .Error(
+        Diag.new(p.span(), "unexpected ${token_kind_name(k)} at top level")
+            .with_code("nash::parse::unexpected_top_level")
+            .with_label("unexpected ${token_kind_name(k)} here")
+            .with_help("expected `import`, `type`, `const`, `fn`, `script`, `test`, or `fuzz`"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -255,7 +289,12 @@ priv fn Parser.parse_raw_lower(mut p: Parser) -> str fails { CompileError } {
         let tok = p.advance()
         return p.text(tok)
     }
-    fail .Error(Diag.new(t.span(p.file_id), "expected lowercase module path segment"))
+    fail .Error(
+        Diag.new(t.span(p.file_id), "expected lowercase module path segment")
+            .with_code("nash::parse::expected_module_segment")
+            .with_label("expected lowercase module name here")
+            .with_help("module path segments must be lowercase identifiers (e.g. `~/vault/types`)"),
+    )
 }
 
 priv fn Parser.parse_import_entry(mut p: Parser, is_pub: bool) -> ImportEntry fails { CompileError } {
@@ -316,7 +355,11 @@ priv fn Parser.parse_import_entry(mut p: Parser, is_pub: bool) -> ImportEntry fa
                 let ntok = p.peek()
                 let is_upper = ntok.kind == TK_UPPER_IDENT
                 if ntok.kind != TK_LOWER_IDENT && ntok.kind != TK_UPPER_IDENT {
-                    fail .Error(Diag.new(ntok.span(p.file_id), "expected imported item name"))
+                    fail .Error(
+                        Diag.new(ntok.span(p.file_id), "expected imported item name")
+                            .with_code("nash::parse::expected_import_item")
+                            .with_label("expected an identifier or type name to import"),
+                    )
                 }
                 let _ = p.advance()
                 let iname = p.text(ntok)
@@ -325,7 +368,11 @@ priv fn Parser.parse_import_entry(mut p: Parser, is_pub: bool) -> ImportEntry fa
                     let _ = p.advance()
                     let atok = p.peek()
                     if atok.kind != TK_LOWER_IDENT && atok.kind != TK_UPPER_IDENT {
-                        fail .Error(Diag.new(atok.span(p.file_id), "expected alias name"))
+                        fail .Error(
+                            Diag.new(atok.span(p.file_id), "expected alias name")
+                                .with_code("nash::parse::expected_alias")
+                                .with_label("expected identifier after `as`"),
+                        )
                     }
                     let _ = p.advance()
                     ialias = p.text(atok)
@@ -344,7 +391,12 @@ priv fn Parser.parse_import_entry(mut p: Parser, is_pub: bool) -> ImportEntry fa
             }
             let _ = p.expect(TK_RBRACE)?
         } else {
-            fail .Error(Diag.new(p.span(), "expected `{...}` or `*` after `.` in import"))
+            fail .Error(
+                Diag.new(p.span(), "expected `{...}` or `*` after `.` in import")
+                    .with_code("nash::parse::invalid_import_selector")
+                    .with_label("expected `{...}` or `*` here")
+                    .with_help("use `import path.{A, b}` for selective imports or `import path.*` for a glob import"),
+            )
         }
     }
 
@@ -401,7 +453,11 @@ priv fn Parser.parse_type_expr(mut p: Parser) -> u32 fails { CompileError } {
     let path = Vec.new<str>()
     let first = p.peek()
     if first.kind != TK_UPPER_IDENT && first.kind != TK_LOWER_IDENT {
-        fail .Error(Diag.new(first.span(p.file_id), "expected type name"))
+        fail .Error(
+            Diag.new(first.span(p.file_id), "expected type name")
+                .with_code("nash::parse::expected_type")
+                .with_label("expected a type name here"),
+        )
     }
     let _ = p.advance()
     path.push(p.text(first))
@@ -409,7 +465,11 @@ priv fn Parser.parse_type_expr(mut p: Parser) -> u32 fails { CompileError } {
         let _ = p.advance()
         let seg = p.peek()
         if seg.kind != TK_UPPER_IDENT && seg.kind != TK_LOWER_IDENT {
-            fail .Error(Diag.new(seg.span(p.file_id), "expected type segment after `::`"))
+            fail .Error(
+                Diag.new(seg.span(p.file_id), "expected type segment after `::`")
+                    .with_code("nash::parse::expected_type_segment")
+                    .with_label("expected a type name after `::`"),
+            )
         }
         let _ = p.advance()
         path.push(p.text(seg))
@@ -565,7 +625,11 @@ priv fn Parser.parse_const_decl(mut p: Parser, is_pub: bool) fails { CompileErro
     let _ = p.expect(TK_KW_CONST)?
     let ntok = p.peek()
     if ntok.kind != TK_UPPER_IDENT && ntok.kind != TK_LOWER_IDENT {
-        fail .Error(Diag.new(ntok.span(p.file_id), "expected constant name"))
+        fail .Error(
+            Diag.new(ntok.span(p.file_id), "expected constant name")
+                .with_code("nash::parse::expected_const_name")
+                .with_label("expected constant identifier here"),
+        )
     }
     let _ = p.advance()
     let ty = NO_NODE
@@ -630,7 +694,7 @@ priv fn Parser.parse_test_decl(mut p: Parser, budget: BudgetConstraint) fails { 
     let _ = p.expect(TK_KW_TEST)?
     let ntok = p.expect(TK_STRING)?
     let raw_bytes = decode_quoted_bytes(p.text(ntok), 0u64, ntok.span(p.file_id))?
-    let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail .Error(Diag.new(ntok.span(p.file_id), "invalid UTF-8 string")) }
+    let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail parse_utf8_err(ntok.span(p.file_id)) }
     let _ = p.expect(TK_COLON)?
     p.skip_newlines()
     let _ = p.expect(TK_INDENT)?
@@ -651,7 +715,7 @@ priv fn Parser.parse_fuzz_decl(mut p: Parser) fails { CompileError } {
     let _ = p.expect(TK_KW_FUZZ)?
     let ntok = p.expect(TK_STRING)?
     let raw_bytes = decode_quoted_bytes(p.text(ntok), 0u64, ntok.span(p.file_id))?
-    let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail .Error(Diag.new(ntok.span(p.file_id), "invalid UTF-8 string")) }
+    let name = std.text.from_utf8(raw_bytes) catch { Malformed => fail parse_utf8_err(ntok.span(p.file_id)) }
     let params = p.parse_param_list()?
     let _ = p.expect(TK_COLON)?
     let body = p.parse_suite()?
@@ -706,7 +770,7 @@ priv fn Parser.parse_stmt(mut p: Parser) -> u32 fails { CompileError } {
             let _ = p.advance()
             let mtok = p.expect(TK_STRING)?
             let mb = decode_quoted_bytes(p.text(mtok), 0u64, mtok.span(p.file_id))?
-            msg = std.text.from_utf8(mb) catch { Malformed => fail .Error(Diag.new(mtok.span(p.file_id), "invalid UTF-8 string")) }
+            msg = std.text.from_utf8(mb) catch { Malformed => fail parse_utf8_err(mtok.span(p.file_id)) }
         }
         return p.add_stmt(.Assert { cond, msg, span: sp })
     }
@@ -805,7 +869,11 @@ priv fn Parser.parse_pat(mut p: Parser) -> u32 fails { CompileError } {
             let _ = p.advance()
             let seg = p.peek()
             if seg.kind != TK_UPPER_IDENT && seg.kind != TK_LOWER_IDENT {
-                fail .Error(Diag.new(seg.span(p.file_id), "expected constructor name after `::`"))
+                fail .Error(
+                    Diag.new(seg.span(p.file_id), "expected constructor name after `::`")
+                        .with_code("nash::parse::expected_constructor")
+                        .with_label("expected constructor or variant name after `::`"),
+                )
             }
             let _ = p.advance()
             path.push(p.text(seg))
@@ -837,7 +905,11 @@ priv fn Parser.parse_pat(mut p: Parser) -> u32 fails { CompileError } {
         return p.add_pat(.Bind { name: p.text(t), ty, span: sp })
     }
 
-    fail .Error(Diag.new(sp, "expected pattern, found ${token_kind_name(k)}"))
+    fail .Error(
+        Diag.new(sp, "expected pattern, found ${token_kind_name(k)}")
+            .with_code("nash::parse::expected_pattern")
+            .with_label("expected a pattern here"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,7 +1114,11 @@ priv fn Parser.parse_postfix(mut p: Parser) -> u32 fails { CompileError } {
             let _ = p.advance()
             let ftok = p.peek()
             if ftok.kind != TK_LOWER_IDENT && ftok.kind != TK_UPPER_IDENT && !(ftok.kind >= 20u8 && ftok.kind <= 52u8) {
-                fail .Error(Diag.new(ftok.span(p.file_id), "expected field or member name after `.`"))
+                fail .Error(
+                    Diag.new(ftok.span(p.file_id), "expected field or member name after `.`")
+                        .with_code("nash::parse::expected_field_name")
+                        .with_label("expected field or member name after `.`"),
+                )
             }
             let _ = p.advance()
             expr = p.add_expr(.Field { target: expr, name: p.text(ftok), span: sp })
@@ -1157,7 +1233,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { CompileError } {
     if k == TK_STRING {
         let t = p.advance()
         let b = decode_quoted_bytes(p.text(t), 0u64, sp)?
-        let s = std.text.from_utf8(b) catch { Malformed => fail .Error(Diag.new(sp, "invalid UTF-8 string")) }
+        let s = std.text.from_utf8(b) catch { Malformed => fail parse_utf8_err(sp) }
         return p.add_expr(.StrLit { value: s, span: sp })
     }
     if k == TK_UNDERSCORE {
@@ -1238,7 +1314,11 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { CompileError } {
             let _ = p.advance()
             let seg = p.peek()
             if seg.kind != TK_UPPER_IDENT && seg.kind != TK_LOWER_IDENT {
-                fail .Error(Diag.new(seg.span(p.file_id), "expected identifier after `::`"))
+                fail .Error(
+                    Diag.new(seg.span(p.file_id), "expected identifier after `::`")
+                        .with_code("nash::parse::expected_path_segment")
+                        .with_label("expected identifier or variant name after `::`"),
+                )
             }
             let _ = p.advance()
             segs.push(p.text(seg))
@@ -1276,7 +1356,11 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { CompileError } {
         return p.add_expr(.Var { name: p.text(t), span: sp })
     }
 
-    fail .Error(Diag.new(sp, "expected expression, found ${token_kind_name(k)}"))
+    fail .Error(
+        Diag.new(sp, "expected expression, found ${token_kind_name(k)}")
+            .with_code("nash::parse::expected_expr")
+            .with_label("expected an expression here"),
+    )
 }
 
 priv fn Parser.looks_like_paren_lambda(p: Parser) -> bool {

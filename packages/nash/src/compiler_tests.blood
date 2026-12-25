@@ -1123,3 +1123,43 @@ test "status_metrics_and_styled_lines" {
     assert(diag_contains(sum, "2 fuzz passed"))
 }
 
+test "biopsy_enriched_lexer_and_parser_diagnostics" {
+    // Lexer: tab indentation
+    let tab_src = "fn f(x: Int) -> Int:\n\tx\n"
+    let tab_out = collect_file_diag_plain("src/tab.nash", tab_src)
+    assert(diag_contains(tab_out, "nash::lex::tab_indent"))
+    assert(diag_contains(tab_out, "tab character used for indentation"))
+    assert(diag_contains(tab_out, "help: replace leading tabs with spaces"))
+
+    // Lexer: odd hex bytes length
+    let hex_src = "const H: Bytes = #abc\n"
+    let hex_out = collect_file_diag_plain("src/hex.nash", hex_src)
+    assert(diag_contains(hex_out, "nash::lex::odd_hex_length"))
+    assert(diag_contains(hex_out, "odd number of hex digits"))
+
+    // Lexer: unterminated string literal
+    let str_src = "const S: String = \"unclosed\n"
+    let str_out = collect_file_diag_plain("src/str.nash", str_src)
+    assert(diag_contains(str_out, "nash::lex::unterminated_string"))
+    assert(diag_contains(str_out, "missing closing `\"`"))
+
+    // Parser: unknown @budget field
+    let bud_src = "@budget(gas: 100)\ntest \"t\":\n    assert true\n"
+    let bud_out = collect_file_diag_plain("src/bud.nash", bud_src)
+    assert(diag_contains(bud_out, "nash::parse::unknown_budget_field"))
+    assert(diag_contains(bud_out, "supported `@budget` fields are `cpu`, `mem`, and `size`"))
+
+    // Parser: redundant pub script
+    let pub_src = "pub script main(x: Data):\n    assert true\n"
+    let pub_out = collect_file_diag_plain("src/pub.nash", pub_src)
+    assert(diag_contains(pub_out, "nash::parse::redundant_pub_script"))
+    assert(diag_contains(pub_out, "write `script ...` directly without `pub`"))
+
+    // Typecheck: arity mismatch
+    let arity_src = "fn add(a: Int, b: Int) -> Int:\n    a + b\nfn bad() -> Int:\n    add(1)\n"
+    let arity_out = collect_file_diag_plain("src/arity.nash", arity_src)
+    assert(diag_contains(arity_out, "nash::type::arity_mismatch"))
+    assert(diag_contains(arity_out, "expected 2 argument(s)"))
+}
+
+

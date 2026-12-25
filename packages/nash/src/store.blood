@@ -29,7 +29,11 @@ pub linear struct ContentStore {
 }
 
 priv fn store_err(msg: str) -> CompileError {
-    CompileError.Error(Diag.new(Span.empty(), msg))
+    CompileError.Error(
+        Diag.new(Span.empty(), msg)
+            .with_code("nash::store::error")
+            .with_help("rerun with `--no-cache` or remove `.nash/store.db` to rebuild the cache"),
+    )
 }
 
 priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { CompileError } {

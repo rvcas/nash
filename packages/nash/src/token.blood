@@ -67,6 +67,18 @@ pub enum CompileError {
     Error(Diag),
 }
 
+/// Build a `CompileError` with a structured error code and primary span label.
+pub fn diag_err(span: Span, code: str, msg: str, label: str) -> CompileError {
+    CompileError.Error(Diag.new(span, msg).with_code(code).with_label(label))
+}
+
+/// Attach a help hint onto a `CompileError`.
+pub fn CompileError.with_help(move e: CompileError, help: str) -> CompileError {
+    match move e {
+        .Error(d) => .Error(d.with_help(help))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Token tags (flat u8 discriminants — zero heap allocations per token)
 // ---------------------------------------------------------------------------

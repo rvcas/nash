@@ -130,12 +130,22 @@ pub fn decode_hex_lit(text: str, span: Span) -> Vec<u8> fails { CompileError } {
             continue
         }
         if !is_hex_digit(c) {
-            fail .Error(Diag.new(span, "invalid hex digit in bytes literal"))
+            fail .Error(
+                Diag.new(span, "invalid hex digit in bytes literal")
+                    .with_code("nash::lex::invalid_hex_digit")
+                    .with_label("invalid hex character in bytes literal")
+                    .with_help("use hexadecimal digits `0-9`, `a-f`, `A-F`, and optional `_` separators"),
+            )
         }
         nibbles.push(hex_nibble(c))
     }
     if nibbles.len() % 2u64 != 0u64 {
-        fail .Error(Diag.new(span, "hex bytes literal must have an even number of hex digits"))
+        fail .Error(
+            Diag.new(span, "hex bytes literal must have an even number of hex digits")
+                .with_code("nash::lex::odd_hex_length")
+                .with_label("odd number of hex digits")
+                .with_help("each byte requires 2 hex digits (e.g. pad with a leading `0`)"),
+        )
     }
     let out = Vec.with_capacity<u8>(nibbles.len() / 2u64)
     let idx: u64 = 0u64
@@ -157,7 +167,12 @@ pub fn decode_quoted_bytes(text: str, start_quote: u64, span: Span) -> Vec<u8> f
         if c == 92u8 {
             i += 1u64
             if i >= end {
-                fail .Error(Diag.new(span, "unterminated escape sequence"))
+                fail .Error(
+                    Diag.new(span, "unterminated escape sequence")
+                        .with_code("nash::lex::unterminated_escape")
+                        .with_label("trailing backslash before end of literal")
+                        .with_help("escape a literal backslash as `\\\\` or complete the escape sequence"),
+                )
             }
             let esc = bytes[i]
             match esc {
@@ -167,7 +182,12 @@ pub fn decode_quoted_bytes(text: str, start_quote: u64, span: Span) -> Vec<u8> f
                 92 => out.push(92u8)   // \\
                 34 => out.push(34u8)   // \"
                 48 => out.push(0u8)    // \0
-                _ => fail .Error(Diag.new(span, "unsupported escape sequence"))
+                _ => fail .Error(
+                    Diag.new(span, "unsupported escape sequence")
+                        .with_code("nash::lex::unsupported_escape")
+                        .with_label("unsupported escape sequence")
+                        .with_help("supported escapes are `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, and `\\0`"),
+                )
             }
         } else {
             out.push(c)
@@ -204,7 +224,12 @@ pub fn lex(file_id: u32, src: str) -> LexOutput fails { CompileError } {
                     col += 1u32
                 } else if c == 9u8 {
                     let sp = Span { file_id, off: i.to_u32(), len: 1u32, line, col }
-                    fail .Error(Diag.new(sp, "tabs are not allowed for indentation; use spaces"))
+                    fail .Error(
+                        Diag.new(sp, "tabs are not allowed for indentation; use spaces")
+                            .with_code("nash::lex::tab_indent")
+                            .with_label("tab character used for indentation")
+                            .with_help("replace leading tabs with spaces"),
+                    )
                 } else {
                     break
                 }
@@ -249,7 +274,12 @@ pub fn lex(file_id: u32, src: str) -> LexOutput fails { CompileError } {
                     }
                     if indent_stack[indent_stack.len() - 1u64] != spaces {
                         let sp = Span { file_id, off: line_start_i.to_u32(), len: spaces, line, col }
-                        fail .Error(Diag.new(sp, "inconsistent dedent level"))
+                        fail .Error(
+                            Diag.new(sp, "inconsistent dedent level")
+                                .with_code("nash::lex::inconsistent_dedent")
+                                .with_label("indentation does not match any outer block")
+                                .with_help("align this line with an enclosing indentation level"),
+                        )
                     }
                 }
             }
@@ -322,7 +352,12 @@ pub fn lex(file_id: u32, src: str) -> LexOutput fails { CompileError } {
                     }
                 }
                 if !closed {
-                    fail .Error(Diag.new(Span { file_id, off: start.to_u32(), len: (i - start).to_u32(), line, col: start_col }, "unterminated UTF-8 bytes literal"))
+                    fail .Error(
+                        Diag.new(Span { file_id, off: start.to_u32(), len: (i - start).to_u32(), line, col: start_col }, "unterminated UTF-8 bytes literal")
+                            .with_code("nash::lex::unterminated_bytes")
+                            .with_label("missing closing `\"` for UTF-8 bytes literal")
+                            .with_help("add a closing `\"` before the end of the line"),
+                    )
                 }
                 push_tok(mut toks, TK_UTF8_BYTES, start, i - start, line, start_col)
                 continue
@@ -360,7 +395,12 @@ pub fn lex(file_id: u32, src: str) -> LexOutput fails { CompileError } {
                 }
             }
             if !closed {
-                fail .Error(Diag.new(Span { file_id, off: start.to_u32(), len: (i - start).to_u32(), line, col: start_col }, "unterminated string literal"))
+                fail .Error(
+                    Diag.new(Span { file_id, off: start.to_u32(), len: (i - start).to_u32(), line, col: start_col }, "unterminated string literal")
+                        .with_code("nash::lex::unterminated_string")
+                        .with_label("missing closing `\"` for string literal")
+                        .with_help("add a closing `\"` before the end of the line"),
+                )
             }
             push_tok(mut toks, TK_STRING, start, i - start, line, start_col)
             continue
@@ -500,7 +540,12 @@ pub fn lex(file_id: u32, src: str) -> LexOutput fails { CompileError } {
             60 => push_tok(mut toks, TK_LT, start, 1u64, line, start_col)
             62 => push_tok(mut toks, TK_GT, start, 1u64, line, start_col)
             _ => {
-                fail .Error(Diag.new(Span { file_id, off: start.to_u32(), len: 1u32, line, col: start_col }, "unexpected character"))
+                fail .Error(
+                    Diag.new(Span { file_id, off: start.to_u32(), len: 1u32, line, col: start_col }, "unexpected character")
+                        .with_code("nash::lex::unexpected_char")
+                        .with_label("unrecognized character")
+                        .with_help("remove this character or check Nash syntax"),
+                )
             }
         }
         i += 1u64

@@ -65,7 +65,7 @@ pub fn blake2b_224_hex(data: [u8]) -> str {
 /// names, two alpha-equivalent Nash scripts produce the exact same semantic hash!
 pub fn semantic_hash_ast(ast: uplc.ProgramAst, mut arena: uplc.VmArena) -> str fails { CompileError } {
     let raw_flat = uplc.flat_encode(ast, mut arena) catch {
-        _ => fail .Error(Diag.new(Span.empty(), "failed to encode canonical IR for semantic hashing"))
+        _ => fail .Error(Diag.new(Span.empty(), "failed to encode canonical IR for semantic hashing").with_code("nash::codegen::hash_encode_failed"))
     }
     let tag = std.bytes.of_str(STORE_SCHEMA_VERSION)
     let buf = Vec.with_capacity<u8>(tag.len() + 1u64 + raw_flat.len())

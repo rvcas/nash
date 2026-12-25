@@ -1969,7 +1969,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
         }
         .StrLit { value, span: _ } => (g.emit_str(value.clone()), .Native)
         .UnitLit { span: _ } => (g.emit_unit(), .Native)
-        .Hole { span } => fail .Error(Diag.new(span, "internal: unexpanded `_` hole"))
+        .Hole { span } => fail diag_err(span, "nash::codegen::ice", "internal: unexpanded `_` hole", "unexpanded `_` placeholder reached codegen")
 
         .Var { name, span } => {
             let vname = name.clone()
@@ -1998,7 +1998,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     return g.emit_expr(cval)?
                 }
             }
-            fail .Error(Diag.new(span, "codegen: unbound variable `${vname}`"))
+            fail diag_err(span, "nash::codegen::ice", "codegen: unbound variable `${vname}`", "unbound variable during codegen")
         }
 
         .Path { segs, span: _ } => {
@@ -2042,7 +2042,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
             let fidx = meta.field_idx
             let owner_def = meta.owner_def
             if fidx == NO_NODE {
-                fail .Error(Diag.new(span, "codegen: unresolved field access"))
+                fail diag_err(span, "nash::codegen::ice", "codegen: unresolved field access", "unresolved field access during codegen")
             }
             let (t_term, t_repr) = g.emit_expr(target)?
             let def_layout = g.prog.types.defs[owner_def.to_u64()].layout
@@ -2330,7 +2330,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     let er = if lr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
                     (g.emit_list_dyn_nth(ln, i_nat, msg), er)
                 }
-                _ => fail .Error(Diag.new(span, "codegen: unsupported index target"))
+                _ => fail diag_err(span, "nash::codegen::unsupported_index", "codegen: unsupported index target", "unsupported index target in codegen")
             }
             if guard != NO_NODE {
                 let (gt, gr) = g.emit_expr(guard)?
@@ -2451,7 +2451,7 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                         let (rn, _) = g.ensure_native(rt, TY_NASH_STRING, rr)
                         (g.emit_app2(uplc.BI_APPEND_STRING, ln, rn), .Native)
                     }
-                    _ => fail .Error(Diag.new(span, "codegen: unsupported `++` type"))
+                    _ => fail diag_err(span, "nash::codegen::unsupported_concat", "codegen: unsupported `++` type", "`++` is only supported on `Bytes`, `String`, and `List<T>`")
                 }
                 .Lt | .LtEq | .Gt | .GtEq => match g.prog.types.tys[lu.to_u64()] {
                     .Int => {
@@ -2480,10 +2480,10 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                         match op {
                             .GtEq => (g.emit_app2(uplc.BI_VALUE_CONTAINS, ln, rn), .Native)
                             .LtEq => (g.emit_app2(uplc.BI_VALUE_CONTAINS, rn, ln), .Native)
-                            _ => fail .Error(Diag.new(span, "use `>=` or `<=` for Value containment"))
+                            _ => fail diag_err(span, "nash::type::value_containment_op", "use `>=` or `<=` for Value containment", "strict `<` / `>` is not defined for `Value`").with_help("use `a >= b` or `a <= b` to test Plutus `Value` containment")
                         }
                     }
-                    _ => fail .Error(Diag.new(span, "codegen: unsupported ordered comparison"))
+                    _ => fail diag_err(span, "nash::codegen::unsupported_comparison", "codegen: unsupported ordered comparison", "ordered comparison is not supported for this type")
                 }
                 .In => {
                     // ZERO-COPY MEMBERSHIP: `x in xs`!
@@ -2727,7 +2727,7 @@ priv fn Codegen.emit_call_expr(
                     let dep_bytes = g.compile_dep_script_bytes(tmod.to_u64(), tsidx, span)?
                     return (g.emit_bytes(dep_bytes), .Native)
                 }
-                _ => fail .Error(Diag.new(span, "`script_bytes` argument must refer to a `script` declaration"))
+                _ => fail diag_err(span, "nash::codegen::invalid_script_bytes", "`script_bytes` argument must refer to a `script` declaration", "expected a `script` identifier").with_help("pass the name of a `script` declaration directly")
             }
         }
         .DistinctWrap(_) => {
@@ -3307,7 +3307,7 @@ priv fn Codegen.emit_cps(
                     }
                     g.emit_case_bool(in_bounds, g.emit_cps_fail(k_fail), checked)
                 }
-                _ => fail .Error(Diag.new(span, "codegen: unsupported index target"))
+                _ => fail diag_err(span, "nash::codegen::unsupported_index", "codegen: unsupported index target", "unsupported index target in codegen")
             }
         }
 
@@ -4216,7 +4216,7 @@ priv fn Codegen.compile_dep_script_bytes(mut g: Codegen, target_mod: u64, script
     // Static cycle detection
     for i in 0..g.script_stack.len() {
         if g.script_stack[i] == key {
-            fail .Error(Diag.new(span, "circular `script_bytes` dependency detected involving `${key}`"))
+            fail diag_err(span, "nash::codegen::circular_script_bytes", "circular `script_bytes` dependency detected involving `${key}`", "cyclic `script_bytes` reference").with_help("break the cycle between scripts referencing each other via `script_bytes(...)`")
         }
     }
 
@@ -4272,7 +4272,7 @@ priv fn finalize_artifact(
     fused_query_count: u32,
 ) -> CompiledArtifact fails { CompileError } {
     if !raw_ast.check_closed() {
-        fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for `${name}` is not closed"))
+        fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for `${name}` is not closed").with_code("nash::codegen::ice").with_help("please report this compiler bug"))
     }
     let sem_hash = semantic_hash_ast(raw_ast, mut arena)?
     let final_ast = move raw_ast
@@ -4293,7 +4293,7 @@ priv fn finalize_artifact(
         }
     }
     let flat_bytes = uplc.flat_encode(final_ast, mut arena) catch {
-        _ => fail .Error(Diag.new(Span.empty(), "flat encode failed"))
+        _ => fail .Error(Diag.new(Span.empty(), "flat encode failed").with_code("nash::codegen::flat_encode_failed"))
     }
     let fhash = blake2b_224_hex(flat_bytes)
     CompiledArtifact {
@@ -4318,7 +4318,7 @@ priv fn finalize_artifact_cached(
     mut store: ContentStore,
 ) -> CompiledArtifact needs { std.sys.Fs } fails { CompileError } {
     if !raw_ast.check_closed() {
-        fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for `${name}` is not closed"))
+        fail .Error(Diag.new(Span.empty(), "internal compiler error: emitted UPLC term for `${name}` is not closed").with_code("nash::codegen::ice").with_help("please report this compiler bug"))
     }
     let sem_hash = semantic_hash_ast(raw_ast, mut arena)?
     if opts.enable_egraph {

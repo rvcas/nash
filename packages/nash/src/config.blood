@@ -37,7 +37,11 @@ pub fn parse_optimize_profile(s: str) -> OptimizeProfile fails { CompileError } 
     if s == "size" {
         return .Size
     }
-    fail .Error(Diag.new(Span.empty(), "invalid optimize profile in nash.json: expected 'balanced', 'budget', or 'size'"))
+    fail .Error(
+        Diag.new(Span.empty(), "invalid optimize profile in nash.json: expected 'balanced', 'budget', or 'size'")
+            .with_code("nash::config::invalid_optimize_profile")
+            .with_help("set `\"optimize\"` in `nash.json` to `\"balanced\"`, `\"budget\"`, or `\"size\"`"),
+    )
 }
 
 priv fn read_opt_json_str(cur: std.json.Cursor, key: str) -> Option<str> {

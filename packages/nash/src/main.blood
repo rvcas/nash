@@ -99,8 +99,8 @@ priv fn make_opts(release: bool, no_opt: bool, profile_opt: Option<OptimizeProfi
 priv fn load_project_dir(dir: str) -> (NashConfig, Vec<SourceUnit>) needs { std.sys.Fs } fails { CompileError } {
     let cfg_path = std.path.join(dir, "nash.json")
     let cfg_text = std.sys.Fs.read_text(cfg_path) catch {
-        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${cfg_path}"))
-        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${cfg_path}"))
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${cfg_path}").with_code("nash::io::read_failed").with_help("ensure `nash.json` exists in `${dir}` or pass a `.nash` file path directly"))
+        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${cfg_path}").with_code("nash::io::invalid_utf8"))
     }
     let cfg = NashConfig.from_json(cfg_text)?
     let src_dir = std.path.join(dir, cfg.src)
@@ -111,7 +111,7 @@ priv fn load_project_dir(dir: str) -> (NashConfig, Vec<SourceUnit>) needs { std.
 
 priv fn collect_nash_files(dir: str, mod_prefix: str, mut units: Vec<SourceUnit>) needs { std.sys.Fs } fails { CompileError } {
     let entries = std.sys.Fs.list(dir) catch {
-        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory ${dir}"))
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory ${dir}").with_code("nash::io::list_failed"))
     }
     for i in 0..entries.len() {
         let name = entries[i].name.clone()
@@ -120,8 +120,8 @@ priv fn collect_nash_files(dir: str, mod_prefix: str, mut units: Vec<SourceUnit>
             collect_nash_files(full, "${mod_prefix}/${name}", mut units)?
         } else if name.ends_with(".nash") {
             let src = std.sys.Fs.read_text(full) catch {
-                std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${full}"))
-                std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${full}"))
+                std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${full}").with_code("nash::io::read_failed"))
+                std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${full}").with_code("nash::io::invalid_utf8"))
             }
             let mod_path = if name == "mod.nash" {
                 mod_prefix.clone()
@@ -141,7 +141,7 @@ priv fn open_project_store(dir: str, in_memory: bool) -> ContentStore needs { st
     }
     let cache_dir = std.path.join(dir, ".nash")
     std.sys.Fs.make_dir_all(cache_dir) catch {
-        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to create ${cache_dir}"))
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to create ${cache_dir}").with_code("nash::io::mkdir_failed").with_help("check directory permissions or pass `--no-cache`"))
     }
     let db_path = std.path.join(cache_dir, "store.db")
     ContentStore.open(db_path)?
@@ -149,8 +149,8 @@ priv fn open_project_store(dir: str, in_memory: bool) -> ContentStore needs { st
 
 priv fn read_single_file(path: str) -> str needs { std.sys.Fs } fails { CompileError } {
     std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${path}"))
-        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${path}"))
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read ${path}").with_code("nash::io::read_failed"))
+        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in ${path}").with_code("nash::io::invalid_utf8"))
     }
 }
 
@@ -202,7 +202,7 @@ priv fn make_fuzz_cfg(fuzz_runs: Option<u32>, seed: Option<u64>) -> FuzzConfig {
 
 priv fn collect_nash_paths(dir: str, mut paths: Vec<str>) needs { std.sys.Fs } fails { CompileError } {
     let entries = std.sys.Fs.list(dir) catch {
-        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory ${dir}"))
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory ${dir}").with_code("nash::io::list_failed"))
     }
     for i in 0..entries.len() {
         let name = entries[i].name.clone()
@@ -226,7 +226,7 @@ priv fn format_one_file(file_path: str, check_only: bool) -> bool needs { std.sy
         return true
     }
     std.sys.Fs.write(file_path, std.bytes.of_str(formatted)) catch {
-        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to write ${file_path}"))
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to write ${file_path}").with_code("nash::io::write_failed"))
     }
     Status.fmt_file(file_path, false)
     true
