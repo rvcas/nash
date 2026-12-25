@@ -2079,3 +2079,351 @@ fuzz \"buggy_map_threshold\"(m: Meta):
     assert(!results[1].passed)
     assert(results[1].counterexample == "m = Meta { score: 5, tag: # }")
 }
+
+test "partial application and first-class stdlib functions including Special ops" {
+    let src = "import (
+    bytes,
+    data,
+    int,
+    int.{abs},
+    list,
+    map,
+    option,
+    pair,
+)
+
+fn add_pair(p: Pair<Int, Int>) -> Int:
+    pair.fst(p) + pair.snd(p)
+
+test \"first-class and partial-app stdlib\":
+    -- Partial application on Special stdlib ops
+    let clamp0 = int.max(0, _)
+    let cap10 = int.min(10, _)
+    assert clamp0(-7) == 0
+    assert clamp0(5) == 5
+    assert cap10(25) == 10
+    assert cap10(3) == 3
+
+    -- Captured outer local inside partial app
+    let floor_v = 10
+    let clamp_floor = int.max(floor_v, _)
+    assert clamp_floor(4) == 10
+    assert clamp_floor(12) == 12
+
+    -- Direct builtin partial app + pipe with hole
+    let head4 = bytes.slice(0, 4, _)
+    assert head4(#dead_beef_cafe) == #dead_beef
+    assert (5 |> int.max(_, 10)) == 10
+    assert (12 |> int.max(_, 10)) == 12
+
+    -- First-class bare .StdlibFn via .Var (imported symbol) and .Field (qualified)
+    let f = int.abs
+    let g = abs
+    let blen = bytes.length
+    assert f(-5) == 5
+    assert g(-9) == 9
+    assert blen(#aabbcc) == 3
+
+    -- Partial app on map.has and map.get
+    let m = map.empty() |> map.insert(#61, 42) |> map.insert(#aa, 7)
+    let has_aa = map.has(#aa, _)
+    let has_bb = map.has(#bb, _)
+    assert has_aa(m)
+    assert not has_bb(m)
+    let get_a = map.get(#61, _)
+    assert list.map(get_a, [m]) == [42]
+
+    -- list.map, list.filter, list.reverse, list.foldl with first-class and partial-app stdlib fns
+    let xs = [-3, 0, 5, -2]
+    assert list.map(int.abs, xs) == [3, 0, 5, 2]
+    assert (xs |> list.map(int.abs)) == [3, 0, 5, 2]
+    assert list.map(int.max(0, _), xs) == [0, 0, 5, 0]
+    assert list.reverse(xs) == [-2, 5, 0, -3]
+    assert list.foldl(0, (acc: Int, x: Int) -> acc + x, xs) == 0
+
+    let ps = [(1, 2), (3, 4)]
+    assert list.map(pair.fst, ps) == [1, 3]
+    assert list.map(pair.snd, ps) == [2, 4]
+    assert list.map(pair.swap, ps) == [(2, 1), (4, 3)]
+    assert list.map(add_pair, list.map(pair.swap, ps)) == [3, 7]
+    assert pair.swap((10, 20)) == (20, 10)
+
+    assert list.map(data.to_data, [1, 2]) == [data.int(1), data.int(2)]
+    assert list.filter(list.is_empty, [[], [1], [], [2, 3]]) == [[], []]
+
+    -- option partial app and List<Option<Int>> callback conversion
+    let opts = [Option::Some(-4), Option::None, Option::Some(7)]
+    assert list.map(option.unwrap_or(0, _), opts) == [-4, 0, 7]
+    assert list.map(option.map(int.abs, _), opts) == [Option::Some(4), Option::None, Option::Some(7)]
+    assert list.filter(option.is_some, opts) == [Option::Some(-4), Option::Some(7)]
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "failable stdlib calls, pipes, binary ops, and nested args are CPS-safe" {
+    let src = "import (
+    array,
+    bytes,
+    bytes/bits,
+    cardano/mock,
+    crypto,
+    crypto/bls12_381/g1,
+    crypto/bls12_381/g2,
+    data,
+    int,
+    list,
+    map,
+    option,
+    string,
+    value,
+)
+
+type Item:
+    amt: Int
+
+fn? check_raw_list_head(items: List<Item>) -> Bool:
+    let h = list.head(items)
+    h.amt > 0
+
+fn? div_zero_in_let() -> Int:
+    let q = 10 / 0
+    q
+
+test \"cps guards across failable stdlib\":
+    -- list.head / list.tail (native + RawData)
+    let empty_ints: List<Int> = []
+    assert not holds(list.head(empty_ints))
+    assert not holds(list.tail(empty_ints))
+    assert holds([1, 2] |> list.head)
+    assert not holds(empty_ints |> list.head)
+    assert opt(list.head(list.tail([1]))) == Option::None
+    assert opt(list.head(list.tail([1, 2]))) == Option::Some(2)
+    let raw_items_d = data.list([data.constr(0, [data.int(9)])])
+    let? raw_items: List<Item> = raw_items_d
+    assert holds(check_raw_list_head(raw_items))
+    let raw_empty_d = data.list([])
+    let? raw_empty: List<Item> = raw_empty_d
+    assert not holds(check_raw_list_head(raw_empty))
+    assert opt(list.tail(raw_items)) == Option::Some([])
+    assert opt(list.tail(raw_empty)) == Option::None
+
+    -- array.index / array.multi_index
+    let arr = array.from_list([10, 20, 30])
+    assert opt(array.index(1, arr)) == Option::Some(20)
+    assert opt(array.index(-1, arr)) == Option::None
+    assert opt(array.index(3, arr)) == Option::None
+    assert not holds(arr |> array.index(5))
+    assert opt(array.multi_index([2, 0], arr)) == Option::Some([30, 10])
+    assert opt(array.multi_index([0, 3], arr)) == Option::None
+    assert opt(array.multi_index([-1], arr)) == Option::None
+
+    -- int div / mod / quot / rem + / and % + exp_mod
+    assert opt(int.div(10, 3)) == Option::Some(3)
+    assert opt(int.div(10, 0)) == Option::None
+    assert opt(int.mod(10, 0)) == Option::None
+    assert opt(int.quot(10, 0)) == Option::None
+    assert opt(int.rem(10, 0)) == Option::None
+    assert not holds(10 / 0)
+    assert not holds(10 % 0)
+    assert not holds(10 / 0 == 0)
+    assert not holds(10 % 0 == 0)
+    assert opt(10 |> int.div(_, 0)) == Option::None
+    assert opt(10 |> int.div(_, 2)) == Option::Some(5)
+    let z = 0
+    assert holds(z == 0 or 10 / z > 1)
+    assert opt(z != 0 and 10 / z > 1) == Option::Some(false)
+    assert opt(div_zero_in_let()) == Option::None
+    assert opt(int.exp_mod(2, 5, 13)) == Option::Some(6)
+    assert opt(int.exp_mod(2, 5, 0)) == Option::None
+    assert opt(int.exp_mod(2, 5, -3)) == Option::None
+    assert opt(int.exp_mod(999, 999, 1)) == Option::Some(0)
+    assert opt(int.exp_mod(0, -1, 5)) == Option::None
+    assert opt(int.exp_mod(2, -1, 4)) == Option::None
+    assert opt(int.exp_mod(3, -1, 10)) == Option::Some(7)
+
+    -- int.to_bytes_be / bytes / bits / utf8
+    assert opt(int.to_bytes_be(2, 258)) == Option::Some(#0102)
+    assert opt(int.to_bytes_be(1, 256)) == Option::None
+    assert opt(int.to_bytes_be(0, -1)) == Option::None
+    assert opt(int.to_bytes_be(-1, 1)) == Option::None
+    assert opt(int.to_bytes_be(8193, 1)) == Option::None
+    assert opt(int.to_bytes_le(2, 258)) == Option::Some(#0201)
+    assert opt(bytes.cons(65, #42)) == Option::Some(#4142)
+    assert opt(bytes.cons(-1, #42)) == Option::None
+    assert opt(bytes.cons(256, #42)) == Option::None
+    assert opt(bytes.index(1, #aabb)) == Option::Some(187)
+    assert opt(bytes.index(-1, #aabb)) == Option::None
+    assert opt(bytes.index(2, #aabb)) == Option::None
+    assert opt(bits.read_bit(0, #01)) == Option::Some(true)
+    assert opt(bits.read_bit(8, #01)) == Option::None
+    assert opt(bits.read_bit(-1, #01)) == Option::None
+    assert opt(bits.write_bits([0, 7], true, #00)) == Option::Some(#81)
+    assert opt(bits.write_bits([8], true, #00)) == Option::None
+    assert opt(bits.replicate(3, 170)) == Option::Some(#aaaaaa)
+    assert opt(bits.replicate(-1, 0)) == Option::None
+    assert opt(bits.replicate(8193, 0)) == Option::None
+    assert opt(bits.replicate(1, 256)) == Option::None
+    assert opt(bytes.to_utf8(#6869)) == Option::Some(\"hi\")
+    assert opt(bytes.to_utf8(#ff)) == Option::None
+    assert opt(string.from_bytes(#ff)) == Option::None
+
+    -- data.* / map.*
+    let d_int = data.int(7)
+    let d_bs = data.bytes(#aa)
+    let d_ls = data.list([data.int(1)])
+    let d_mp = data.map([])
+    let d_cn = data.constr(0, [data.int(5)])
+    assert opt(d_int |> data.un_int) == Option::Some(7)
+    assert opt(d_bs |> data.un_int) == Option::None
+    assert opt(d_bs |> data.un_bytes) == Option::Some(#aa)
+    assert opt(d_int |> data.un_bytes) == Option::None
+    assert opt(d_ls |> data.un_list) == Option::Some([data.int(1)])
+    assert opt(d_int |> data.un_list) == Option::None
+    assert holds(d_mp |> data.un_map)
+    assert not holds(d_int |> data.un_map)
+    assert holds(d_cn |> data.un_constr)
+    assert not holds(d_int |> data.un_constr)
+    assert holds(d_mp |> map.from_data)
+    assert not holds(d_int |> map.from_data)
+    let m = map.empty() |> map.insert(#aa, 11)
+    assert opt(m |> map.get(#aa)) == Option::Some(11)
+    assert opt(m |> map.get(#bb)) == Option::None
+
+    -- Nested failable arguments
+    assert not holds(int.div(10, data.un_int(data.int(0))))
+    assert opt(int.div(10, data.un_int(data.int(2)))) == Option::Some(5)
+    assert opt(int.div(10, data.un_int(data.bytes(#00)))) == Option::None
+
+    -- value.*
+    let bad_pol = #000000000000000000000000000000000000000000000000000000000000000000
+    assert opt(value.coin(bad_pol, #\"\", 1)) == Option::None
+    assert opt(value.coin(bad_pol, #\"\", 0)) == Option::Some(value.empty())
+    assert opt(value.insert(bad_pol, #\"\", 5, value.empty())) == Option::None
+    assert holds(value.from_data(data.to_data(value.coin(#\"\", #\"\", 10))))
+    assert not holds(value.from_data(data.int(99)))
+    let v_pos = value.coin(#\"\", #\"\", 10)
+    let v_neg = value.coin(#\"\", #\"\", -5)
+    assert opt(value.contains(v_pos, value.coin(#\"\", #\"\", 5))) == Option::Some(true)
+    assert opt(value.contains(v_pos, v_neg)) == Option::None
+    assert not holds(v_pos >= v_neg)
+    let two62 = 4611686018427387904
+    let two126 = two62 * two62 * 4
+    let v_big = value.coin(#\"\", #\"\", two126)
+    let v_min128 = value.coin(#\"\", #\"\", -2 * two126)
+    assert opt(value.scale(2, v_big)) == Option::None
+    assert opt(value.scale(1, v_big)) == Option::Some(v_big)
+    assert opt(value.union(v_big, v_big)) == Option::None
+    assert opt(value.sub(v_min128, v_big)) == Option::None
+    assert opt(value.sub(value.empty(), v_min128)) == Option::None
+    assert opt(value.sub(v_pos, value.coin(#\"\", #\"\", 3))) == Option::Some(value.coin(#\"\", #\"\", 7))
+    assert holds(value.keep_policies([#\"\"], v_pos))
+    assert holds(value.drop_policies([#\"\"], v_pos))
+
+    -- crypto & BLS length preconditions
+    assert not holds(crypto.verify_ed25519(#00, #01, #02))
+    assert not holds(crypto.verify_ecdsa_secp256k1(#00, #01, #02))
+    assert not holds(crypto.verify_schnorr_secp256k1(#00, #01, #02))
+    assert not holds(g1.uncompress(#00))
+    assert not holds(g2.uncompress(#00))
+
+    -- option.unwrap in CPS (Native + RawData)
+    let none_i: Option<Int> = Option::None
+    assert not holds(option.unwrap(none_i))
+    assert opt(option.unwrap(Option::Some(7))) == Option::Some(7)
+    let raw_some_d = data.constr(0, [data.int(19)])
+    let raw_none_d = data.constr(1, [])
+    let? raw_some: Option<Int> = raw_some_d
+    let? raw_none: Option<Int> = raw_none_d
+    assert opt(option.unwrap(raw_some)) == Option::Some(19)
+    assert opt(option.unwrap(raw_none)) == Option::None
+    let _ = mock.tx()
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+
+test "bundled option stdlib works on both Native SOP and RawData Option values" {
+    let src = "import (
+    data,
+    int,
+    option,
+)
+
+fn double_pos(x: Int) -> Option<Int>:
+    if x > 0:
+        Option::Some(x * 2)
+    else:
+        Option::None
+
+test \"option module native and raw\":
+    -- Native SOP Option
+    let s = Option::Some(-5)
+    let n: Option<Int> = Option::None
+    assert option.is_some(s)
+    assert not option.is_none(s)
+    assert not option.is_some(n)
+    assert option.is_none(n)
+    assert option.unwrap(s) == -5
+    assert option.unwrap_or(99, s) == -5
+    assert option.unwrap_or(99, n) == 99
+    assert option.map(int.abs, s) == Option::Some(5)
+    assert option.map(int.abs, n) == Option::None
+    assert option.and_then(double_pos, Option::Some(3)) == Option::Some(6)
+    assert option.and_then(double_pos, Option::Some(-1)) == Option::None
+    assert option.and_then(double_pos, n) == Option::None
+    assert option.filter((x: Int) -> x > 0, Option::Some(4)) == Option::Some(4)
+    assert option.filter((x: Int) -> x > 0, Option::Some(-4)) == Option::None
+    assert option.filter((x: Int) -> x > 0, n) == Option::None
+    assert option.or_else(Option::Some(42), s) == s
+    assert option.or_else(Option::Some(42), n) == Option::Some(42)
+    assert option.to_list(s) == [-5]
+    assert option.to_list(n) == []
+
+    -- RawData Option (CBOR Data Constr(0, [I]) / Constr(1, []))
+    let rs_d = data.constr(0, [data.int(-8)])
+    let rn_d = data.constr(1, [])
+    let? rs: Option<Int> = rs_d
+    let? rn: Option<Int> = rn_d
+    assert option.is_some(rs)
+    assert not option.is_none(rs)
+    assert not option.is_some(rn)
+    assert option.is_none(rn)
+    assert option.unwrap(rs) == -8
+    assert option.unwrap_or(11, rs) == -8
+    assert option.unwrap_or(11, rn) == 11
+    assert option.map(int.abs, rs) == Option::Some(8)
+    assert option.map(int.abs, rn) == Option::None
+    assert option.and_then(double_pos, rs) == Option::None
+    let rs_pos_d = data.constr(0, [data.int(6)])
+    let? rs_pos: Option<Int> = rs_pos_d
+    assert option.and_then(double_pos, rs_pos) == Option::Some(12)
+    assert option.filter((x: Int) -> x > 0, rs) == Option::None
+    assert option.filter((x: Int) -> x > 0, rs_pos) == Option::Some(6)
+    assert option.or_else(Option::Some(77), rs) == Option::Some(-8)
+    assert option.or_else(Option::Some(77), rn) == Option::Some(77)
+    assert option.or_else(rs_pos, rn) == Option::Some(6)
+    assert option.to_list(rs) == [-8]
+    assert option.to_list(rn) == []
+
+    -- Pipe chain on RawData Option + partial application
+    let chained = rs
+        |> option.map(int.abs)
+        |> option.filter((x: Int) -> x > 5)
+        |> option.and_then(double_pos)
+        |> option.unwrap_or(0)
+    assert chained == 16
+    let none_chained = rn
+        |> option.map(int.abs)
+        |> option.unwrap_or(0)
+    assert none_chained == 0
+    assert (rs |> option.unwrap_or(0, _)) == -8
+    assert (rn |> option.unwrap_or(0, _)) == 0
+"
+    let results = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(results.len() == 1u64)
+    assert(results[0].passed)
+}
+

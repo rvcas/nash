@@ -104,10 +104,11 @@ priv fn get_class_const(eg: SlottedEGraph, cid: u32) -> Option<uplc.Val> {
 }
 
 /// Check if `body` contains self-application `Apply(Var(b), Var(b))` (to avoid unrolling fixpoint combinators).
-priv fn body_has_self_app(eg: SlottedEGraph, body: AppliedId, bound_slot: u32, depth: u32) -> bool {
-    if depth > 6u32 {
-        return false
+priv fn body_has_self_app(eg: SlottedEGraph, body: AppliedId, bound_slot: u32, depth: u32, mut budget: u32) -> bool {
+    if depth > 6u32 || budget == 0u32 {
+        return budget == 0u32
     }
+    budget -= 1u32
     let f = eg.find(body)
     let nodes = eg.classes[f.id.to_u64()].nodes.view_of()
     for i in 0..nodes.len() {
@@ -118,8 +119,8 @@ priv fn body_has_self_app(eg: SlottedEGraph, body: AppliedId, bound_slot: u32, d
                 if is_var_slot(eg, mf, bound_slot) && is_var_slot(eg, ma, bound_slot) {
                     return true
                 }
-                if body_has_self_app(eg, mf, bound_slot, depth + 1u32)
-                    || body_has_self_app(eg, ma, bound_slot, depth + 1u32)
+                if body_has_self_app(eg, mf, bound_slot, depth + 1u32, mut budget)
+                    || body_has_self_app(eg, ma, bound_slot, depth + 1u32, mut budget)
                 {
                     return true
                 }
@@ -128,18 +129,18 @@ priv fn body_has_self_app(eg: SlottedEGraph, body: AppliedId, bound_slot: u32, d
                 let m2 = f.map.clone_map()
                 m2.insert(b2, EG_NONE)
                 let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, m2) }
-                if body_has_self_app(eg, mi, bound_slot, depth + 1u32) {
+                if body_has_self_app(eg, mi, bound_slot, depth + 1u32, mut budget) {
                     return true
                 }
             }
             .Case(sc, brs) => {
                 let msc = AppliedId { id: sc.id, map: SlotMap.compose(sc.map, f.map) }
-                if body_has_self_app(eg, msc, bound_slot, depth + 1u32) {
+                if body_has_self_app(eg, msc, bound_slot, depth + 1u32, mut budget) {
                     return true
                 }
                 for k in 0..brs.len() {
                     let mk = AppliedId { id: brs[k].id, map: SlotMap.compose(brs[k].map, f.map) }
-                    if body_has_self_app(eg, mk, bound_slot, depth + 1u32) {
+                    if body_has_self_app(eg, mk, bound_slot, depth + 1u32, mut budget) {
                         return true
                     }
                 }
@@ -167,10 +168,11 @@ priv fn is_var_slot(eg: SlottedEGraph, a: AppliedId, slot: u32) -> bool {
 }
 
 /// Count approximate occurrences of `slot` in the representative term of `a` (capped at 2).
-priv fn count_slot_uses(eg: SlottedEGraph, a: AppliedId, slot: u32, depth: u32) -> u32 {
-    if depth > 24u32 {
+priv fn count_slot_uses(eg: SlottedEGraph, a: AppliedId, slot: u32, depth: u32, mut budget: u32) -> u32 {
+    if depth > 24u32 || budget == 0u32 {
         return 2u32
     }
+    budget -= 1u32
     let f = eg.find(a)
     let mentions = for i in 0..f.map.vals.len() {
         if f.map.vals[i] == slot {
@@ -191,41 +193,41 @@ priv fn count_slot_uses(eg: SlottedEGraph, a: AppliedId, slot: u32, depth: u32) 
         .Const(_) | .Builtin(_) | .Error => 0u32
         .Delay(inner) | .Force(inner) => {
             let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, f.map) }
-            count_slot_uses(eg, mi, slot, depth + 1u32)
+            count_slot_uses(eg, mi, slot, depth + 1u32, mut budget)
         }
         .Lam(b, inner) => {
             let m2 = f.map.clone_map()
             m2.insert(b, EG_NONE)
             let mi = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, m2) }
             // Lambda may be invoked multiple times -> treat uses under Lam conservatively as 2 if used at all!
-            let c = count_slot_uses(eg, mi, slot, depth + 1u32)
+            let c = count_slot_uses(eg, mi, slot, depth + 1u32, mut budget)
             if c > 0u32 { 2u32 } else { 0u32 }
         }
         .Apply(fun, arg) => {
             let mf = AppliedId { id: fun.id, map: SlotMap.compose(fun.map, f.map) }
             let ma = AppliedId { id: arg.id, map: SlotMap.compose(arg.map, f.map) }
-            let c1 = count_slot_uses(eg, mf, slot, depth + 1u32)
+            let c1 = count_slot_uses(eg, mf, slot, depth + 1u32, mut budget)
             if c1 >= 2u32 { return 2u32 }
-            let c2 = count_slot_uses(eg, ma, slot, depth + 1u32)
+            let c2 = count_slot_uses(eg, ma, slot, depth + 1u32, mut budget)
             if c1 + c2 >= 2u32 { 2u32 } else { c1 + c2 }
         }
         .Constr(_, fs) => {
             let sum: u32 = 0u32
             for i in 0..fs.len() {
                 let mi = AppliedId { id: fs[i].id, map: SlotMap.compose(fs[i].map, f.map) }
-                sum += count_slot_uses(eg, mi, slot, depth + 1u32)
+                sum += count_slot_uses(eg, mi, slot, depth + 1u32, mut budget)
                 if sum >= 2u32 { return 2u32 }
             }
             sum
         }
         .Case(sc, brs) => {
             let msc = AppliedId { id: sc.id, map: SlotMap.compose(sc.map, f.map) }
-            let sum = count_slot_uses(eg, msc, slot, depth + 1u32)
+            let sum = count_slot_uses(eg, msc, slot, depth + 1u32, mut budget)
             if sum >= 2u32 { return 2u32 }
             let max_br: u32 = 0u32
             for i in 0..brs.len() {
                 let mi = AppliedId { id: brs[i].id, map: SlotMap.compose(brs[i].map, f.map) }
-                let cb = count_slot_uses(eg, mi, slot, depth + 1u32)
+                let cb = count_slot_uses(eg, mi, slot, depth + 1u32, mut budget)
                 if cb > max_br { max_br = cb }
             }
             if sum + max_br >= 2u32 { 2u32 } else { sum + max_br }
@@ -413,10 +415,13 @@ priv fn saturation_step(
                                     m2.insert(b, fresh_b)
                                     let mapped_body = AppliedId { id: body.id, map: SlotMap.compose(body.map, m2) }
                                     // Never unroll self-application fixpoint `(λf. f f) X`!
-                                    if !body_has_self_app(eg, mapped_body, fresh_b, 0u32) {
-                                        let uses = count_slot_uses(eg, mapped_body, fresh_b, 0u32)
+                                    let sa_budget: u32 = 128u32
+                                    if !body_has_self_app(eg, mapped_body, fresh_b, 0u32, mut sa_budget) {
+                                        let use_budget: u32 = 128u32
+                                        let uses = count_slot_uses(eg, mapped_body, fresh_b, 0u32, mut use_budget)
                                         if arg_is_atomic || uses <= 1u32 {
-                                            match eg.subst(mapped_body, fresh_b, ar.clone_id(), 0u32) {
+                                            let sub_budget: u32 = 256u32
+                                            match eg.subst(mapped_body, fresh_b, ar.clone_id(), 0u32, mut sub_budget) {
                                                 .Some(reduced) => {
                                                     pending.push(PendingUnion { lhs_id: cid.to_u32(), rhs: reduced })
                                                 }

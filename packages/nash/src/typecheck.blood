@@ -140,6 +140,14 @@ priv fn Checker.decode_std_ty(mut c: Checker, code: u8, tv_a: u32, tv_b: u32) ->
             ps.push(tv_a)
             c.types.mk_fn(ps, tv_b, true)
         }
+        79 => c.types.mk_option(tv_a)             // 'O' = Option<A>
+        81 => c.types.mk_option(tv_b)             // 'Q' = Option<B>
+        111 => {                                  // 'o' = fn?(A) -> Option<B>
+            let ps = Vec.new<u32>()
+            ps.push(tv_a)
+            let ob = c.types.mk_option(tv_b)
+            c.types.mk_fn(ps, ob, true)
+        }
         _ => c.types.fresh_var()
     }
 }

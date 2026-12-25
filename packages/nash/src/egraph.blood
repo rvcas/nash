@@ -867,6 +867,16 @@ pub fn SlottedEGraph.rebuild(mut eg: SlottedEGraph) {
                 }
             }
             if eg.uf[cid].parent == cid.to_u32() && !new_nodes.is_empty() {
+                let k = nn
+                while k < eg.classes[cid].nodes.len() {
+                    let extra = eg.canon_children_only(eg.classes[cid].nodes[k].clone_node())
+                    let ekey = enode_hash_key(extra)
+                    if !seen_raw.contains(ekey) {
+                        seen_raw.insert(move ekey)
+                        new_nodes.push(extra)
+                    }
+                    k += 1u64
+                }
                 eg.classes[cid].nodes = new_nodes
             }
         }
@@ -881,10 +891,12 @@ pub fn SlottedEGraph.subst(
     target_slot: u32,
     replacement: AppliedId,
     depth: u32,
+    mut budget: u32,
 ) -> Option<AppliedId> {
-    if depth > 48u32 {
+    if depth > 48u32 || budget == 0u32 {
         return .None
     }
+    budget -= 1u32
     let f = eg.find(expr)
     // Fast path: if `target_slot` is NOT in `f`'s caller slots, zero work — return `f` unchanged!
     let mentions = for i in 0..f.map.vals.len() {
@@ -934,14 +946,14 @@ pub fn SlottedEGraph.subst(
         .Error => .Some(eg.add(.Error))
         .Delay(inner) => {
             let mapped = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, f.map) }
-            match eg.subst(mapped, target_slot, replacement, depth + 1u32) {
+            match eg.subst(mapped, target_slot, replacement, depth + 1u32, mut budget) {
                 .Some(s) => .Some(eg.add(.Delay(s)))
                 .None => .None
             }
         }
         .Force(inner) => {
             let mapped = AppliedId { id: inner.id, map: SlotMap.compose(inner.map, f.map) }
-            match eg.subst(mapped, target_slot, replacement, depth + 1u32) {
+            match eg.subst(mapped, target_slot, replacement, depth + 1u32, mut budget) {
                 .Some(s) => .Some(eg.add(.Force(s)))
                 .None => .None
             }
@@ -952,7 +964,7 @@ pub fn SlottedEGraph.subst(
             let m2 = f.map.clone_map()
             m2.insert(b, fresh_b)
             let mapped = AppliedId { id: body.id, map: SlotMap.compose(body.map, m2) }
-            match eg.subst(mapped, target_slot, replacement, depth + 1u32) {
+            match eg.subst(mapped, target_slot, replacement, depth + 1u32, mut budget) {
                 .Some(s) => .Some(eg.add(.Lam(fresh_b, s)))
                 .None => .None
             }
@@ -960,11 +972,11 @@ pub fn SlottedEGraph.subst(
         .Apply(fun, arg) => {
             let mf = AppliedId { id: fun.id, map: SlotMap.compose(fun.map, f.map) }
             let ma = AppliedId { id: arg.id, map: SlotMap.compose(arg.map, f.map) }
-            let sf = match eg.subst(mf, target_slot, replacement.clone_id(), depth + 1u32) {
+            let sf = match eg.subst(mf, target_slot, replacement.clone_id(), depth + 1u32, mut budget) {
                 .Some(v) => v
                 .None => return .None
             }
-            let sa = match eg.subst(ma, target_slot, replacement, depth + 1u32) {
+            let sa = match eg.subst(ma, target_slot, replacement, depth + 1u32, mut budget) {
                 .Some(v) => v
                 .None => return .None
             }
@@ -974,7 +986,7 @@ pub fn SlottedEGraph.subst(
             let out = Vec.with_capacity<AppliedId>(fs.len())
             for i in 0..fs.len() {
                 let mi = AppliedId { id: fs[i].id, map: SlotMap.compose(fs[i].map, f.map) }
-                match eg.subst(mi, target_slot, replacement.clone_id(), depth + 1u32) {
+                match eg.subst(mi, target_slot, replacement.clone_id(), depth + 1u32, mut budget) {
                     .Some(v) => out.push(v)
                     .None => return .None
                 }
@@ -983,14 +995,14 @@ pub fn SlottedEGraph.subst(
         }
         .Case(sc, brs) => {
             let msc = AppliedId { id: sc.id, map: SlotMap.compose(sc.map, f.map) }
-            let ssc = match eg.subst(msc, target_slot, replacement.clone_id(), depth + 1u32) {
+            let ssc = match eg.subst(msc, target_slot, replacement.clone_id(), depth + 1u32, mut budget) {
                 .Some(v) => v
                 .None => return .None
             }
             let out = Vec.with_capacity<AppliedId>(brs.len())
             for i in 0..brs.len() {
                 let mi = AppliedId { id: brs[i].id, map: SlotMap.compose(brs[i].map, f.map) }
-                match eg.subst(mi, target_slot, replacement.clone_id(), depth + 1u32) {
+                match eg.subst(mi, target_slot, replacement.clone_id(), depth + 1u32, mut budget) {
                     .Some(v) => out.push(v)
                     .None => return .None
                 }

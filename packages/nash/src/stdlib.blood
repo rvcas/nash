@@ -53,13 +53,22 @@ pub const SP_MAP_KEYS: u16 = 34u16
 pub const SP_MAP_VALUES: u16 = 35u16
 pub const SP_MAP_TO_DATA: u16 = 36u16
 pub const SP_MAP_FROM_DATA: u16 = 37u16
+pub const SP_OPTION_IS_SOME: u16 = 38u16
+pub const SP_OPTION_IS_NONE: u16 = 39u16
+pub const SP_OPTION_UNWRAP: u16 = 40u16
+pub const SP_OPTION_UNWRAP_OR: u16 = 41u16
+pub const SP_OPTION_MAP: u16 = 42u16
+pub const SP_OPTION_AND_THEN: u16 = 43u16
+pub const SP_OPTION_FILTER: u16 = 44u16
+pub const SP_OPTION_OR_ELSE: u16 = 45u16
+pub const SP_OPTION_TO_LIST: u16 = 46u16
 
 /// Simple descriptor for a bundled stdlib function signature.
 /// Type codes: 'I'=Int, 'B'=Bytes, 'b'=Bool, 'S'=String, 'D'=Data, 'U'=Unit, 'V'=Value,
 /// '1'=BlsG1, '2'=BlsG2, 'M'=BlsMlResult, 'L'=List<A>, 'A'=Array<A>, 'P'=Pair<A,B>, 'm'=Map<A,B>,
-/// 'a'=TyVar A, 'c'=TyVar B, 'i'=List<Int>, 'x'=List<Pair<Data,Data>>, 'd'=List<Data>,
-/// 'k'=List<Bytes>, 'f'=fn(A)->B, 'p'=fn(A)->Bool, 'g'=fn(B,A)->B, 'q'=List<B>, 'u'=Pair<Int,List<Data>>,
-/// 'G'=List<BlsG1>, 'H'=List<BlsG2>.
+/// 'O'=Option<A>, 'Q'=Option<B>, 'a'=TyVar A, 'c'=TyVar B, 'i'=List<Int>, 'x'=List<Pair<Data,Data>>,
+/// 'd'=List<Data>, 'k'=List<Bytes>, 'f'=fn(A)->B, 'p'=fn(A)->Bool, 'g'=fn(B,A)->B,
+/// 'o'=fn(A)->Option<B>, 'q'=List<B>, 'u'=Pair<Int,List<Data>>, 'G'=List<BlsG1>, 'H'=List<BlsG2>.
 pub struct StdFnSpec {
     pub module: str,
     pub name: str,
@@ -174,7 +183,7 @@ pub fn bundled_stdlib_specs() -> Vec<StdFnSpec> {
     v.push(sf("array", "from_list", false, "L", "A", .Direct(uplc.BI_LIST_TO_ARRAY)))
     v.push(sf("array", "length", false, "A", "I", .Direct(uplc.BI_LENGTH_OF_ARRAY)))
     v.push(sf("array", "index", true, "IA", "a", .Swap2(uplc.BI_INDEX_ARRAY)))
-    v.push(sf("array", "multi_index", true, "iA", "L", .Direct(uplc.BI_MULTI_INDEX_ARRAY)))
+    v.push(sf("array", "multi_index", true, "iA", "L", .Swap2(uplc.BI_MULTI_INDEX_ARRAY)))
 
     // --- pair ---
     v.push(sf("pair", "fst", false, "P", "a", .Special(SP_PAIR_FST)))
@@ -272,6 +281,17 @@ pub fn bundled_stdlib_specs() -> Vec<StdFnSpec> {
     v.push(sf("crypto/bls12_381/g2", "uncompress", true, "B", "2", .Direct(uplc.BI_BLS12_381_G2_UNCOMPRESS)))
     v.push(sf("crypto/bls12_381/g2", "hash_to_group", true, "BB", "2", .Direct(uplc.BI_BLS12_381_G2_HASH_TO_GROUP)))
     v.push(sf("crypto/bls12_381/g2", "equal", false, "22", "b", .Direct(uplc.BI_BLS12_381_G2_EQUAL)))
+
+    // --- option (data-last; handles both Native SOP and RawData Option<A>) ---
+    v.push(sf("option", "is_some", false, "O", "b", .Special(SP_OPTION_IS_SOME)))
+    v.push(sf("option", "is_none", false, "O", "b", .Special(SP_OPTION_IS_NONE)))
+    v.push(sf("option", "unwrap", true, "O", "a", .Special(SP_OPTION_UNWRAP)))
+    v.push(sf("option", "unwrap_or", false, "aO", "a", .Special(SP_OPTION_UNWRAP_OR)))
+    v.push(sf("option", "map", false, "fO", "Q", .Special(SP_OPTION_MAP)))
+    v.push(sf("option", "and_then", false, "oO", "Q", .Special(SP_OPTION_AND_THEN)))
+    v.push(sf("option", "filter", false, "pO", "O", .Special(SP_OPTION_FILTER)))
+    v.push(sf("option", "or_else", false, "OO", "O", .Special(SP_OPTION_OR_ELSE)))
+    v.push(sf("option", "to_list", false, "O", "L", .Special(SP_OPTION_TO_LIST)))
 
     // --- debug ---
     v.push(sf("debug", "trace", false, "Sa", "a", .Special(SP_DEBUG_TRACE)))
