@@ -104,6 +104,205 @@ priv fn get_class_const(eg: SlottedEGraph, cid: u32) -> Option<uplc.Val> {
     .Some(eg.consts[c.to_u64()])
 }
 
+/// True iff `btag` is a UPLC builtin whose saturated application always produces a 0-ary `Bool`.
+priv fn is_bool_returning_builtin(btag: u8) -> bool {
+    btag == uplc.BI_EQUALS_INTEGER
+        || btag == uplc.BI_LESS_THAN_INTEGER
+        || btag == uplc.BI_LESS_THAN_EQUALS_INTEGER
+        || btag == uplc.BI_EQUALS_BYTESTRING
+        || btag == uplc.BI_LESS_THAN_BYTESTRING
+        || btag == uplc.BI_LESS_THAN_EQUALS_BYTESTRING
+        || btag == uplc.BI_EQUALS_STRING
+        || btag == uplc.BI_NULL_LIST
+        || btag == uplc.BI_EQUALS_DATA
+        || btag == uplc.BI_VERIFY_ED25519_SIGNATURE
+        || btag == uplc.BI_VERIFY_ECDSA_SECP256K1_SIGNATURE
+        || btag == uplc.BI_VERIFY_SCHNORR_SECP256K1_SIGNATURE
+        || btag == uplc.BI_BLS12_381_G1_EQUAL
+        || btag == uplc.BI_BLS12_381_G2_EQUAL
+        || btag == uplc.BI_BLS12_381_FINAL_VERIFY
+        || btag == uplc.BI_READ_BIT
+        || btag == uplc.BI_VALUE_CONTAINS
+}
+
+/// True iff `cid` is provably a UPLC `List` (so `Case(list, [λhd tl. b0, b1])` applies `b0` to 2 args and `b1` to 0 args).
+priv fn is_provably_list(eg: SlottedEGraph, cid: u32) -> bool {
+    let r = eg.find_id(cid)
+    let nodes = eg.classes[r.to_u64()].nodes.view_of()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Apply(fun, arg) => {
+                match match_builtin_app(eg, fun, arg) {
+                    .Some((btag, _)) => {
+                        if btag == uplc.BI_UN_LIST_DATA
+                            || btag == uplc.BI_UN_MAP_DATA
+                            || btag == uplc.BI_DROP_LIST
+                            || btag == uplc.BI_TAIL_LIST
+                            || btag == uplc.BI_MK_CONS
+                        {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True iff `cid` is a 2-arg lambda `λ_ _. body` where `body` is provably `Bool`.
+priv fn is_lam2_returning_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
+    let r = eg.find_id(cid)
+    let nodes = eg.classes[r.to_u64()].nodes.view_of()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Lam(_, inner1) => {
+                let r1 = eg.find_id(inner1.id)
+                let n1 = eg.classes[r1.to_u64()].nodes.view_of()
+                for j in 0..n1.len() {
+                    match n1[j] {
+                        .Lam(_, body) => {
+                            if is_provably_bool(eg, body.id, depth + 1u32) {
+                                return true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True iff `cid` is provably a 0-ary UPLC `Bool` (never an unconstrained `Var`, `Data`, `Constr`,
+/// `List`, `Pair`, or `Int` whose `case` applies branch lambdas to fields!).
+priv fn is_provably_bool(eg: SlottedEGraph, cid: u32, depth: u32) -> bool {
+    if depth > 4u32 {
+        return false
+    }
+    let r = eg.find_id(cid)
+    match get_class_const(eg, r) {
+        .Some(v) => {
+            if v.tag() == uplc.VAL_BOOL {
+                return true
+            }
+        }
+        .None => {}
+    }
+    let nodes = eg.classes[r.to_u64()].nodes.view_of()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Apply(fun, arg) => {
+                match match_builtin_app(eg, fun, arg) {
+                    .Some((btag, _)) => {
+                        if is_bool_returning_builtin(btag) {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Case(inner_sc, inner_brs) => {
+                if !inner_brs.is_empty() && is_provably_bool(eg, inner_sc.id, depth + 1u32) {
+                    let has_bool_br = false
+                    let all_ok = for k in 0..inner_brs.len() {
+                        let br_id = eg.find_id(inner_brs[k].id)
+                        if is_provably_bool(eg, br_id, depth + 1u32) {
+                            has_bool_br = true
+                        } else {
+                            let is_err = for m in 0..eg.classes[br_id.to_u64()].nodes.len() {
+                                match eg.classes[br_id.to_u64()].nodes[m] {
+                                    .Error => break true
+                                    _ => {}
+                                }
+                            } else {
+                                false
+                            }
+                            if !is_err {
+                                break false
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                    if all_ok && has_bool_br {
+                        return true
+                    }
+                } else if inner_brs.len() == 2u64
+                    && is_provably_list(eg, inner_sc.id)
+                    && is_lam2_returning_bool(eg, inner_brs[0].id, depth + 1u32)
+                    && is_provably_bool(eg, inner_brs[1].id, depth + 1u32)
+                {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True iff `cid` is the Z/omega fixpoint combinator `λf. f f`.
+priv fn is_self_app_lam(eg: SlottedEGraph, cid: u32) -> bool {
+    let r = eg.find_id(cid)
+    let nodes = eg.classes[r.to_u64()].nodes.view_of()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Lam(b, body) => {
+                let br = eg.find(body)
+                let bnodes = eg.classes[br.id.to_u64()].nodes.view_of()
+                for j in 0..bnodes.len() {
+                    match bnodes[j] {
+                        .Apply(f, x) => {
+                            let mf = AppliedId { id: f.id, map: SlotMap.compose(f.map, br.map) }
+                            let mx = AppliedId { id: x.id, map: SlotMap.compose(x.map, br.map) }
+                            if is_var_slot(eg, mf, b) && is_var_slot(eg, mx, b) {
+                                return true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True iff `body` is a recursive fixpoint application `(λf. f f) loop_fn` (possibly wrapped in a `Lam`),
+/// so we keep closed helper combinators (`in`, `map.get`, `map.has`) shareable for CSE under `Balanced`/`Size`!
+priv fn is_fixpoint_combinator_body(eg: SlottedEGraph, body_cid: u32, depth: u32) -> bool {
+    if depth > 2u32 {
+        return false
+    }
+    let r = eg.find_id(body_cid)
+    let nodes = eg.classes[r.to_u64()].nodes.view_of()
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            .Apply(fun, _) => {
+                if is_self_app_lam(eg, fun.id) {
+                    return true
+                }
+                if is_fixpoint_combinator_body(eg, fun.id, depth + 1u32) {
+                    return true
+                }
+            }
+            .Lam(_, inner) => {
+                if is_fixpoint_combinator_body(eg, inner.id, depth + 1u32) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Check if `body` contains self-application `Apply(Var(b), Var(b))` (to avoid unrolling fixpoint combinators).
 priv fn body_has_self_app(eg: SlottedEGraph, body: AppliedId, bound_slot: u32, depth: u32, mut budget: u32) -> bool {
     if depth > 6u32 || budget == 0u32 {
@@ -324,6 +523,7 @@ priv fn saturation_step(
     mut eg: SlottedEGraph,
     mut arena: uplc.VmArena,
     cm: uplc.CostModel,
+    profile: OptimizeProfile,
     mut vm_folds: u32,
 ) -> u32 {
     let pending = Vec.new<PendingUnion>()
@@ -416,8 +616,13 @@ priv fn saturation_step(
                                     m2.insert(b, fresh_b)
                                     let mapped_body = AppliedId { id: body.id, map: SlotMap.compose(body.map, m2) }
                                     // Never unroll self-application fixpoint `(λf. f f) X`!
+                                    // Under Balanced/Size, also keep closed fixpoint combinators `(λk. (λf. f f) loop)`
+                                    // intact so closed-eclass CSE can deduplicate repeated `in` / `map.get` / `map.has`!
+                                    let keep_closed_fix = profile != .Budget
+                                        && eg.classes[fr.id.to_u64()].slots.is_empty()
+                                        && is_fixpoint_combinator_body(eg, body.id, 0u32)
                                     let sa_budget: u32 = 128u32
-                                    if !body_has_self_app(eg, mapped_body, fresh_b, 0u32, mut sa_budget) {
+                                    if !keep_closed_fix && !body_has_self_app(eg, mapped_body, fresh_b, 0u32, mut sa_budget) {
                                         let use_budget: u32 = 128u32
                                         let uses = count_slot_uses(eg, mapped_body, fresh_b, 0u32, mut use_budget)
                                         if arg_is_atomic || uses <= 1u32 {
@@ -634,8 +839,12 @@ priv fn saturation_step(
                                 }
                             }
                             // 4c. `not`-branch flip: `Case(Case(c, [true, false]), [b0, b1]) -> Case(c, [b1, b0])`!
+                            //     Only sound when `c` is provably a 0-ary `Bool`!
                             .Case(inner_sc, inner_brs) => {
-                                if inner_brs.len() == 2u64 && brs.len() == 2u64 {
+                                if inner_brs.len() == 2u64
+                                    && brs.len() == 2u64
+                                    && is_provably_bool(eg, inner_sc.id, 0u32)
+                                {
                                     let ib0 = get_class_const(eg, inner_brs[0].id)
                                     let ib1 = get_class_const(eg, inner_brs[1].id)
                                     match ib0 {
@@ -666,8 +875,10 @@ priv fn saturation_step(
                     }
 
                     // 4d. Redundant bool identity: `Case(c, [false, true]) -> c`
-                    //     Dead branch collapse: `Case(c, [b, b]) -> b` when `c` is pure value
-                    if brs.len() == 2u64 {
+                    //     Dead branch collapse: `Case(c, [b, b]) -> b` when `c` is a pure 0-ary `Bool`!
+                    //     CRITICAL: On UPLC 1.2 `Data`/`Constr`/`List`/`Pair`, `case` applies the selected
+                    //     branch to fields/elements; NEVER fire on non-Bool or unconstrained `Var` scrutinees!
+                    if brs.len() == 2u64 && is_provably_bool(eg, sr.id, 0u32) {
                         let b0 = eg.find(brs[0])
                         let b1 = eg.find(brs[1])
                         if b0.eq(b1) && eg.classes[sr.id.to_u64()].is_value {
@@ -726,7 +937,7 @@ pub fn optimize_uplc(
 
     while iters < max_iters {
         iters += 1u32
-        let n_rewrites = saturation_step(mut eg, mut arena, cm, mut vm_folds)
+        let n_rewrites = saturation_step(mut eg, mut arena, cm, profile, mut vm_folds)
         total_rewrites += n_rewrites
         eg.rebuild()
         if n_rewrites == 0u32 || eg.classes.len() > 4096u64 {

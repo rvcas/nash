@@ -2,7 +2,7 @@ namespace nash
 
 /// Compiler store schema version mixed into semantic hash keys and checked on `.nash/store.db`
 /// open so compiler upgrades cleanly wipe and rebuild stale caches.
-pub const STORE_SCHEMA_VERSION: str = "nash-v2-uplc12"
+pub const STORE_SCHEMA_VERSION: str = "nash-v3-uplc12"
 
 priv fn hex_digit_str(nibble: u8) -> str {
     match nibble {

@@ -72,6 +72,17 @@ priv struct HoistedArrayEntry {
     pub elem_repr: ValRepr,
 }
 
+/// Active scoped hoisted expression binding (for query LICM, per-element projection CSE,
+/// and bare `unListData` hoisting when `listToArray` is not profitable).
+priv struct HoistedExprEntry {
+    pub mod_idx: u64,
+    pub src_expr: u32,
+    pub root_var: str,
+    pub root_env_slot: u64,
+    pub bound_var: str,
+    pub bound_repr: ValRepr,
+}
+
 /// Lowering & UPLC 1.2 code generator backed directly by `uplc.ProgramAst` + `uplc.VmArena`.
 priv struct Codegen {
     pub prog: CheckedProgram,
@@ -84,6 +95,7 @@ priv struct Codegen {
     pub hoisted_array_count: u32,
     pub hoisted_seq: u32,
     pub hoisted_arrays: Vec<HoistedArrayEntry>,
+    pub hoisted_exprs: Vec<HoistedExprEntry>,
     pub cost_model: uplc.CostModel,
     /// Active stack of `module::script` keys currently compiling (static cycle detection for `script_bytes`).
     pub script_stack: Vec<str>,
@@ -1471,14 +1483,53 @@ priv fn Codegen.emit_list_nth(mut g: Codegen, xs: u32, n: u64, err_msg: str) -> 
     g.emit_case_list(list_term, cons_lam, nil_err)
 }
 
-/// Emit `dropList idx_term xs` + 1-step `case [λhd tl. hd, err]`.
+/// True iff `tid` is a compile-time non-negative integer constant literal (`>= 0`).
+priv fn Codegen.is_nonneg_int_const(g: Codegen, tid: u32) -> bool {
+    let node = g.ast.terms[tid.to_u64()]
+    if node.tag != uplc.TERM_CONST {
+        return false
+    }
+    let val = g.ast.consts[node.a.to_u64()]
+    val.tag() == uplc.VAL_SMALL_INT && val.as_small_int() >= 0i64
+}
+
+/// True iff `tid` is a bare De Bruijn `Var` reference (zero cost, pure).
+priv fn Codegen.is_var_term(g: Codegen, tid: u32) -> bool {
+    g.ast.terms[tid.to_u64()].tag == uplc.TERM_VAR
+}
+
+/// Emit guarded `dropList idx_term xs` + 1-step `case [λhd tl. hd, err]`.
+/// Guards `idx < 0` because UPLC `dropList(-k, xs)` returns `xs` unchanged (which would silently alias index 0!).
+/// Skips the `< 0` check when `idx_term` is a compile-time non-negative constant literal.
 priv fn Codegen.emit_list_dyn_nth(mut g: Codegen, xs: u32, idx_term: u32, err_msg: str) -> u32 {
-    let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_term, xs)
+    if g.is_nonneg_int_const(idx_term) {
+        let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_term, xs)
+        let hd_var = g.ast.add_var(2u32)
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(hd_var))
+        let nil_err = g.emit_fail(err_msg)
+        return g.emit_case_list(dropped, cons_lam, nil_err)
+    }
+    if g.is_var_term(idx_term) {
+        let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_term, xs)
+        let hd_var = g.ast.add_var(2u32)
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(hd_var))
+        let nil_err = g.emit_fail(err_msg)
+        let lookup = g.emit_case_list(dropped, cons_lam, nil_err)
+        let is_neg = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, idx_term, g.emit_int(0i64))
+        let neg_err = g.emit_fail(err_msg)
+        return g.emit_case_bool(is_neg, lookup, neg_err)
+    }
+    // Non-atomic index: bind both `xs` (db 2) and `idx` (db 1) once so `idx_term` is never evaluated twice!
+    let dropped = g.emit_app2(uplc.BI_DROP_LIST, g.ast.add_var(1u32), g.ast.add_var(2u32))
     let hd_var = g.ast.add_var(2u32)
-    let inner = g.ast.add_lam(hd_var)
-    let cons_lam = g.ast.add_lam(inner)
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(hd_var))
     let nil_err = g.emit_fail(err_msg)
-    g.emit_case_list(dropped, cons_lam, nil_err)
+    let lookup = g.emit_case_list(dropped, cons_lam, nil_err)
+    let is_neg = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, g.ast.add_var(1u32), g.emit_int(0i64))
+    let neg_err = g.emit_fail(err_msg)
+    let guarded = g.emit_case_bool(is_neg, lookup, neg_err)
+    let lam = g.ast.add_lam(g.ast.add_lam(guarded))
+    g.ast.add_apply(g.ast.add_apply(lam, xs), idx_term)
 }
 
 // ---------------------------------------------------------------------------
@@ -1763,24 +1814,30 @@ priv fn Codegen.ensure_data(mut g: Codegen, term: u32, ty: u32, repr: ValRepr) -
     }
 }
 
-/// Emit equality `a == b` — ZERO-COPY `equalsData` whenever both sides are `RawData`!
+/// Emit equality `a == b`:
+/// - For `Int` / `Bytes` (including `distinct` newtypes like `PubKeyHash`, `PolicyId`, `TokenName`),
+///   unbox via `unIData`/`unBData` and compare with `equalsInteger`/`equalsByteString` (~20-22x cheaper CPU than `equalsData`!).
+/// - For structural `RawData` types (`Address`, `Credential`, records, enums, `Data`), use zero-copy `equalsData`.
 priv fn Codegen.emit_eq(mut g: Codegen, lt: u32, lr: ValRepr, rt: u32, rr: ValRepr, ty: u32) -> u32 fails { CompileError } {
-    // Fast path 1: Both RawData -> ONE single `equalsData` builtin!
-    if lr == .RawData && rr == .RawData {
-        return g.emit_app2(uplc.BI_EQUALS_DATA, lt, rt)
-    }
     let u = g.prog.types.underlying(ty)
     match g.prog.types.tys[u.to_u64()] {
         .Int => {
             let (ln, _) = g.ensure_native(lt, ty, lr)
             let (rn, _) = g.ensure_native(rt, ty, rr)
-            g.emit_app2(uplc.BI_EQUALS_INTEGER, ln, rn)
+            return g.emit_app2(uplc.BI_EQUALS_INTEGER, ln, rn)
         }
         .Bytes => {
             let (ln, _) = g.ensure_native(lt, ty, lr)
             let (rn, _) = g.ensure_native(rt, ty, rr)
-            g.emit_app2(uplc.BI_EQUALS_BYTESTRING, ln, rn)
+            return g.emit_app2(uplc.BI_EQUALS_BYTESTRING, ln, rn)
         }
+        _ => {}
+    }
+    // Fast path: Both RawData for structural types -> ONE single `equalsData` builtin!
+    if lr == .RawData && rr == .RawData {
+        return g.emit_app2(uplc.BI_EQUALS_DATA, lt, rt)
+    }
+    match g.prog.types.tys[u.to_u64()] {
         .String => {
             let (ln, _) = g.ensure_native(lt, ty, lr)
             let (rn, _) = g.ensure_native(rt, ty, rr)
@@ -2526,7 +2583,12 @@ priv fn Codegen.emit_pat_work(
                     for _ in 0..nf { b = g.ast.add_lam(b) }
                     brs.push(b)
                 } else {
-                    brs.push(g.emit_pat_fail(fail_var, err_msg))
+                    let var_arity = g.enum_variant_arity(g.prog.types.underlying(scrut_ty), vi)
+                    for _ in 0..var_arity { g.push_var("_", TY_NASH_DATA, .Native) }
+                    let fb = g.emit_pat_fail(fail_var, err_msg)
+                    g.pop_vars(var_arity)
+                    for _ in 0..var_arity { fb = g.ast.add_lam(fb) }
+                    brs.push(fb)
                 }
             }
             (g.ast.add_case(scrut_var, brs), out_repr)
@@ -3060,6 +3122,22 @@ priv fn Codegen.try_fuse_only_and_sum(
         prof_end_msg = em
         g.push_var("__prof_s", TY_NASH_UNIT, .Native)
     }
+    let licm_inits = Vec.new<u32>()
+    let licm_n_env: u64 = 0u64
+    let licm_n_hoist: u64 = 0u64
+    if g.opts.enable_egraph {
+        let licm_cands = Vec.new<u32>()
+        g.collect_licm_cands(q1_pred, q1_var, q2_var, "", mut licm_cands)
+        g.collect_licm_cands(q2_pred, q1_var, q2_var, "", mut licm_cands)
+        g.collect_licm_cands(q2_body, q1_var, q2_var, "", mut licm_cands)
+        if !licm_cands.is_empty() {
+            let (inits, ne, nh) = g.push_licm_bindings(licm_cands.view_of())?
+            licm_inits = move inits
+            licm_n_env = ne
+            licm_n_hoist = nh
+        }
+    }
+
     let src_ty = g.prog.modules[m].expr_meta[q1_src.to_u64()].ty
     let (src_raw, src_r) = g.emit_expr(q1_src)?
     let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
@@ -3101,12 +3179,55 @@ priv fn Codegen.try_fuse_only_and_sum(
     let nil_br = g.emit_case_bool(found_v_nil, fail_none, call_cont)
 
     // Cons branch: `λ__el. λ__tl. ...`
+    let q1_slot = g.env.len()
     g.push_var(q1_var, a_ty, elem_repr)
     g.push_var("__tl", src_ty, list_repr)
 
+    // Per-element projection CSE: hoist any `el.<field>` used >= 2 times across fused predicates/bodies!
+    let el_inits = Vec.new<u32>()
+    let el_n_env: u64 = 0u64
+    let el_n_hoist: u64 = 0u64
+    let el2_alias_exprs = Vec.new<u32>()
+    let el2_alias_vars = Vec.new<str>()
+    let el2_alias_reprs = Vec.new<ValRepr>()
+    if g.opts.enable_egraph {
+        let ef_cands = Vec.new<ElemFieldCand>()
+        g.collect_elem_field_cands(q1_pred, q1_var, q2_var, true, mut ef_cands)
+        g.collect_elem_field_cands(q2_pred, q1_var, q2_var, true, mut ef_cands)
+        g.collect_elem_field_cands(q2_body, q1_var, q2_var, q2_pred == NO_NODE, mut ef_cands)
+        for fi in 0..ef_cands.len() {
+            if ef_cands[fi].count >= 2u32 && ef_cands[fi].uncond && ef_cands[fi].el1_expr != NO_NODE {
+                let e1 = ef_cands[fi].el1_expr
+                let fty = g.prog.modules[m].expr_meta[e1.to_u64()].ty
+                let (ft, fr) = g.emit_expr(e1)?
+                let hid = g.hoisted_seq
+                g.hoisted_seq += 1u32
+                let bname = "__elf_${std.text.show(hid)}"
+                g.push_var(bname, fty, fr)
+                g.hoisted_exprs.push(HoistedExprEntry {
+                    mod_idx: m,
+                    src_expr: e1,
+                    root_var: q1_var.clone(),
+                    root_env_slot: q1_slot,
+                    bound_var: bname.clone(),
+                    bound_repr: fr,
+                })
+                el_inits.push(ft)
+                el_n_env += 1u64
+                el_n_hoist += 1u64
+                if q2_var != q1_var && ef_cands[fi].el2_expr != NO_NODE {
+                    el2_alias_exprs.push(ef_cands[fi].el2_expr)
+                    el2_alias_vars.push(bname)
+                    el2_alias_reprs.push(fr)
+                }
+            }
+        }
+    }
+    let el_shift = el_n_env.to_u32()
+
     // Compute `next_acc` (bind `q2_var` -> `__el` if different name!)
     let next_acc_term = if q2_var == q1_var {
-        let acc_v = g.ast.add_var(3u32)
+        let acc_v = g.ast.add_var(3u32 + el_shift)
         let delta = if q2_kind == .Count {
             g.emit_int(1i64)
         } else {
@@ -3123,10 +3244,21 @@ priv fn Codegen.try_fuse_only_and_sum(
             g.emit_case_bool(pn, acc_v, added)
         }
     } else {
-        // Alias `q2_var` to `q1_var` (`__el` is db 2)
-        let el_ref = g.ast.add_var(2u32)
+        // Alias `q2_var` to `q1_var` (`__el` is db `2 + el_shift`)
+        let el_ref = g.ast.add_var(2u32 + el_shift)
+        let q2_slot = g.env.len()
         g.push_var(q2_var, a_ty, elem_repr)
-        let acc_v = g.ast.add_var(4u32)
+        for ai in 0..el2_alias_exprs.len() {
+            g.hoisted_exprs.push(HoistedExprEntry {
+                mod_idx: m,
+                src_expr: el2_alias_exprs[ai],
+                root_var: q2_var.clone(),
+                root_env_slot: q2_slot,
+                bound_var: el2_alias_vars[ai].clone(),
+                bound_repr: el2_alias_reprs[ai],
+            })
+        }
+        let acc_v = g.ast.add_var(4u32 + el_shift)
         let delta = if q2_kind == .Count {
             g.emit_int(1i64)
         } else {
@@ -3142,28 +3274,32 @@ priv fn Codegen.try_fuse_only_and_sum(
             let (pn, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
             g.emit_case_bool(pn, acc_v, added)
         }
+        if !el2_alias_exprs.is_empty() && g.hoisted_exprs.len() >= el2_alias_exprs.len() {
+            g.hoisted_exprs.truncate(g.hoisted_exprs.len() - el2_alias_exprs.len())
+        }
         g.pop_vars(1u64)
         g.ast.add_apply(g.ast.add_lam(res), el_ref)
     }
 
     // Bind `__next_acc` so we compute it once per element!
     g.push_var("__next_acc", TY_NASH_INT, .Native)
-    // Inside scope: __cont(9), __f(8), __xs(7), __found(6), __elem(5), __acc(4), q1_var(3), __tl(2), __next_acc(1)
+    // Inside scope: __cont(9+s), __f(8+s), __xs(7+s), __found(6+s), __elem(5+s), __acc(4+s), q1_var(3+s), __tl(2+s), __elf*(s), __next_acc(1)
     let (p1_raw, p1_r) = g.emit_expr(q1_pred)?
     let (p1_bool, _) = g.ensure_native(p1_raw, TY_NASH_BOOL, p1_r)
 
     // Branch P1 == false: `__f __f __tl __found __elem __next_acc`
-    let f_no = g.ast.add_apply(g.ast.add_var(8u32), g.ast.add_var(8u32))
-    let r_no = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(f_no, g.ast.add_var(2u32)), g.ast.add_var(6u32)), g.ast.add_var(5u32)), g.ast.add_var(1u32))
+    let f_no = g.ast.add_apply(g.ast.add_var(8u32 + el_shift), g.ast.add_var(8u32 + el_shift))
+    let r_no = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(f_no, g.ast.add_var(2u32 + el_shift)), g.ast.add_var(6u32 + el_shift)), g.ast.add_var(5u32 + el_shift)), g.ast.add_var(1u32))
 
     // Branch P1 == true: `case __found [ __f __f __tl true __el __next_acc, fail_dup ]`
-    let f_yes = g.ast.add_apply(g.ast.add_var(8u32), g.ast.add_var(8u32))
-    let r_yes = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(f_yes, g.ast.add_var(2u32)), g.emit_bool(true)), g.ast.add_var(3u32)), g.ast.add_var(1u32))
-    let yes_br = g.emit_case_bool(g.ast.add_var(6u32), r_yes, fail_dup)
+    let f_yes = g.ast.add_apply(g.ast.add_var(8u32 + el_shift), g.ast.add_var(8u32 + el_shift))
+    let r_yes = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(f_yes, g.ast.add_var(2u32 + el_shift)), g.emit_bool(true)), g.ast.add_var(3u32 + el_shift)), g.ast.add_var(1u32))
+    let yes_br = g.emit_case_bool(g.ast.add_var(6u32 + el_shift), r_yes, fail_dup)
 
     let step_body = g.emit_case_bool(p1_bool, r_no, yes_br)
     g.pop_vars(1u64) // __next_acc
-    let cons_body = g.ast.add_apply(g.ast.add_lam(step_body), next_acc_term)
+    let raw_cons_body = g.ast.add_apply(g.ast.add_lam(step_body), next_acc_term)
+    let cons_body = g.pop_and_wrap_hoisted(raw_cons_body, el_inits.view_of(), el_n_env, el_n_hoist)
 
     g.pop_vars(2u64) // q1_var, __tl
     let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
@@ -3188,11 +3324,12 @@ priv fn Codegen.try_fuse_only_and_sum(
         ),
         g.emit_int(0i64),
     )
+    let wrapped_applied = g.pop_and_wrap_hoisted(applied, licm_inits.view_of(), licm_n_env, licm_n_hoist)
     if prof_on {
         g.pop_vars(1u64) // __prof_s
-        return .Some((g.ast.add_apply(g.ast.add_lam(applied), prof_start_call), cont_repr))
+        return .Some((g.ast.add_apply(g.ast.add_lam(wrapped_applied), prof_start_call), cont_repr))
     }
-    .Some((applied, cont_repr))
+    .Some((wrapped_applied, cont_repr))
 }
 
 // ---------------------------------------------------------------------------
@@ -3210,7 +3347,8 @@ pub struct HoistCostQuery {
 
 /// Estimate `(hoist_cpu, hoist_mem, droplist_cpu, droplist_mem)` from the live Plutus V4
 /// `CostModel` for `q.lookup_count` dynamic indexed lookups over an immutable list of estimated
-/// length `q.list_len_est`.
+/// length `q.list_len_est` (assuming bare `unListData` + any field projection is already hoisted
+/// once for both strategies when `k >= 2`).
 pub fn estimate_hoist_vs_droplist(
     cm: uplc.CostModel,
     q: HoistCostQuery,
@@ -3231,43 +3369,27 @@ pub fn estimate_hoist_vs_droplist(
     let lt_cpu = cm.builtins[uplc.BI_LESS_THAN_INTEGER.to_u64()].cpu.eval(1i64, 1i64, 0i64, 0i64)
     let lt_mem = cm.builtins[uplc.BI_LESS_THAN_INTEGER.to_u64()].mem.eval(1i64, 1i64, 0i64, 0i64)
 
-    // Field projection from CBOR Data (e.g. `tx.outputs`): unConstrData + sndPair + dropList(2) + case_list + unListData + CEK steps.
-    let (proj_cpu, proj_mem) = if q.is_field_proj {
-        let uc_cpu = cm.builtins[uplc.BI_UN_CONSTR_DATA.to_u64()].cpu.eval(0i64, 0i64, 0i64, 0i64)
-        let uc_mem = cm.builtins[uplc.BI_UN_CONSTR_DATA.to_u64()].mem.eval(0i64, 0i64, 0i64, 0i64)
-        let sp_cpu = cm.builtins[uplc.BI_SND_PAIR.to_u64()].cpu.eval(0i64, 0i64, 0i64, 0i64)
-        let sp_mem = cm.builtins[uplc.BI_SND_PAIR.to_u64()].mem.eval(0i64, 0i64, 0i64, 0i64)
-        let ul_cpu = cm.builtins[uplc.BI_UN_LIST_DATA.to_u64()].cpu.eval(0i64, 0i64, 0i64, 0i64)
-        let ul_mem = cm.builtins[uplc.BI_UN_LIST_DATA.to_u64()].mem.eval(0i64, 0i64, 0i64, 0i64)
-        let df_cpu = cm.builtins[uplc.BI_DROP_LIST.to_u64()].cpu.eval(2i64, 0i64, 0i64, 0i64)
-        let df_mem = cm.builtins[uplc.BI_DROP_LIST.to_u64()].mem.eval(2i64, 0i64, 0i64, 0i64)
-        (
-            uc_cpu + sp_cpu + ul_cpu + df_cpu + 16i64 * step_cpu,
-            uc_mem + sp_mem + ul_mem + df_mem + 16i64 * step_mem,
-        )
-    } else {
-        (step_cpu, step_mem)
-    }
+    // Both strategies hoist field projection + `unListData(xs)` once for `k >= 2`,
+    // so only the marginal `listToArray + indexArray` vs guarded `dropList` cost differs!
+    let _ = q.is_field_proj
 
-    // Repeated `dropList` + `case_list` (11 CEK steps per lookup; + negative-index check in CPS)
-    let cps_drop_cpu = if q.is_cps { lt_cpu + 4i64 * step_cpu } else { 0i64 }
-    let cps_drop_mem = if q.is_cps { lt_mem + 4i64 * step_mem } else { 0i64 }
-    let droplist_cpu = k * (proj_cpu + drop_cpu + 11i64 * step_cpu + cps_drop_cpu)
-    let droplist_mem = k * (proj_mem + drop_mem + 11i64 * step_mem + cps_drop_mem)
+    // Guarded `dropList` + `case_list` (negative-index check `idx < 0` in both direct & CPS; ~12 CEK steps vs ~6 for `indexArray`, delta ≈ 6 steps)
+    let droplist_cpu = k * (drop_cpu + lt_cpu + 12i64 * step_cpu)
+    let droplist_mem = k * (drop_mem + lt_mem + 12i64 * step_mem)
 
-    // Hoisted `listToArray(xs)` (plus one-time `lengthOfArray` + per-lookup 2-sided bounds check in CPS)
+    // Hoisted `listToArray(xs)` + `indexArray` (in CPS, also needs one-time `lengthOfArray` + 2-sided bounds check per lookup)
     let cps_once_cpu = if q.is_cps { len_cpu + 4i64 * step_cpu } else { 0i64 }
     let cps_once_mem = if q.is_cps { len_mem + 4i64 * step_mem } else { 0i64 }
-    let cps_per_cpu = if q.is_cps { 2i64 * lt_cpu + 6i64 * step_cpu } else { 0i64 }
-    let cps_per_mem = if q.is_cps { 2i64 * lt_mem + 6i64 * step_mem } else { 0i64 }
-    let hoist_cpu = proj_cpu + l2a_cpu + 5i64 * step_cpu + cps_once_cpu + k * (idx_cpu + 5i64 * step_cpu + cps_per_cpu)
-    let hoist_mem = proj_mem + l2a_mem + 5i64 * step_mem + cps_once_mem + k * (idx_mem + 5i64 * step_mem + cps_per_mem)
+    let cps_per_cpu = if q.is_cps { 2i64 * lt_cpu + 8i64 * step_cpu } else { 0i64 }
+    let cps_per_mem = if q.is_cps { 2i64 * lt_mem + 8i64 * step_mem } else { 0i64 }
+    let hoist_cpu = l2a_cpu + 4i64 * step_cpu + cps_once_cpu + k * (idx_cpu + 6i64 * step_cpu + cps_per_cpu)
+    let hoist_mem = l2a_mem + 4i64 * step_mem + cps_once_mem + k * (idx_mem + 6i64 * step_mem + cps_per_mem)
 
     (hoist_cpu, hoist_mem, droplist_cpu, droplist_mem)
 }
 
-/// Decide whether hoisting `listToArray(xs)` beats repeated `dropList` under the active
-/// Plutus V4 `CostModel` and `OptimizeProfile` (`Budget`, `Balanced`, `Size`).
+/// Decide whether hoisting `listToArray(xs)` beats bare `unListData`-hoisted guarded `dropList`
+/// under the active Plutus V4 `CostModel` and `OptimizeProfile` (`Budget`, `Balanced`, `Size`).
 pub fn should_hoist_list_to_array(
     cm: uplc.CostModel,
     profile: OptimizeProfile,
@@ -3282,16 +3404,17 @@ pub fn should_hoist_list_to_array(
     let h_score = h_cpu + h_mem * mem_weight
     let d_score = d_cpu + d_mem * mem_weight
     match profile {
-        .Budget => h_score < d_score
+        .Budget => {
+            // Under `-O budget`, avoid paying `listToArray` CPU penalty unless CPU wins or fee-weighted win is decisive
+            h_cpu < d_cpu || (h_score + 800_000i64 < d_score && h_cpu < d_cpu + 250_000i64)
+        }
         .Balanced => {
-            // Account for small Flat wire-size overhead (~8 bytes) of introducing `listToArray`
-            let size_bias: i64 = if q.is_field_proj { 0i64 } else { 100_000i64 }
-            h_score + size_bias < d_score
+            // Require clear fee-weighted savings over bare `unListData` + guarded `dropList` (typically k >= 3 direct)
+            h_score + 350_000i64 < d_score
         }
         .Size => {
-            // Under `-O size`, hoisting a repeated field projection shrinks Flat bytes at k >= 2;
-            // for bare local variables, require k >= 3 so Flat byte trade-off stays favorable.
-            if !q.is_field_proj && q.lookup_count < 3u32 {
+            // Under `-O size`, `indexArray` avoids duplicating `< 0` guard + `dropList` + `case_list` at k >= 2 direct
+            if q.is_cps {
                 return false
             }
             h_score < d_score
@@ -3347,6 +3470,357 @@ priv fn Codegen.lookup_hoisted_array(g: Codegen, expr_id: u32) -> Option<u64> {
         }
     }
     .None
+}
+
+/// Look up an active hoisted expression binding (LICM / per-element CSE / hoisted `unListData`)
+/// matching `expr_id` in the current lexical scope.
+priv fn Codegen.lookup_hoisted_expr(g: Codegen, expr_id: u32) -> Option<u64> {
+    let i = g.hoisted_exprs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if g.hoisted_exprs[i].mod_idx == g.mod_idx
+            && g.same_source_expr(g.hoisted_exprs[i].src_expr, expr_id)
+        {
+            match g.env_slot_of(g.hoisted_exprs[i].root_var) {
+                .Some(slot) if slot == g.hoisted_exprs[i].root_env_slot => return .Some(i)
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+/// True iff `a` and `b` represent the same field-projection path modulo two aliased root names (`r1` / `r2`).
+priv fn Codegen.same_path_modulo_root(g: Codegen, a: u32, b: u32, r1: str, r2: str) -> bool {
+    let m = g.mod_idx
+    match g.prog.modules[m].parsed.exprs[a.to_u64()] {
+        .Var { name: n1, span: _ } => match g.prog.modules[m].parsed.exprs[b.to_u64()] {
+            .Var { name: n2, span: _ } => {
+                n1 == n2 || ((n1 == r1 || n1 == r2) && (n2 == r1 || n2 == r2))
+            }
+            _ => false
+        }
+        .Field { target: t1, name: f1, span: _ } => match g.prog.modules[m].parsed.exprs[b.to_u64()] {
+            .Field { target: t2, name: f2, span: _ } => f1 == f2 && g.same_path_modulo_root(t1, t2, r1, r2)
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Candidate per-element field projection for CSE inside fused or unfused query loops.
+@derive(Copy)
+priv struct ElemFieldCand {
+    pub el1_expr: u32,
+    pub el2_expr: u32,
+    pub count: u32,
+    pub uncond: bool,
+}
+
+/// Collect loop-invariant field chains and `RawData` unboxable variables referenced inside `expr_id`
+/// (excluding loop binders `excl1`, `excl2`, `excl3`).
+priv fn Codegen.collect_licm_cands(
+    g: Codegen,
+    expr_id: u32,
+    excl1: str,
+    excl2: str,
+    excl3: str,
+    mut out: Vec<u32>,
+) {
+    if expr_id == NO_NODE {
+        return
+    }
+    let m = g.mod_idx
+    let meta = g.prog.modules[m].expr_meta[expr_id.to_u64()]
+    match g.prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Field { target, name: _, span: _ } => {
+            if meta.field_idx != NO_NODE {
+                match g.pure_path_root(expr_id) {
+                    .Some((root_var, true)) => {
+                        if root_var != excl1 && root_var != excl2 && root_var != excl3 {
+                            match g.env_slot_of(root_var) {
+                                .Some(_) => {
+                                    match g.lookup_hoisted_expr(expr_id) {
+                                        .None => {
+                                            let dup = for k in 0..out.len() {
+                                                if g.same_source_expr(out[k], expr_id) { break true }
+                                            } else {
+                                                false
+                                            }
+                                            if !dup {
+                                                out.push(expr_id)
+                                            }
+                                        }
+                                        .Some(_) => {}
+                                    }
+                                    return
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            g.collect_licm_cands(target, excl1, excl2, excl3, mut out)
+        }
+        .Var { name, span: _ } => {
+            if name != excl1 && name != excl2 && name != excl3 {
+                match g.lookup_env(name) {
+                    .Some((_, ty, repr, is_self)) => {
+                        if !is_self && repr == .RawData {
+                            match g.lookup_hoisted_expr(expr_id) {
+                                .None => {
+                                    let u = g.prog.types.underlying(ty)
+                                    let worth_unbox = match g.prog.types.tys[u.to_u64()] {
+                                        .Int | .Bytes | .List(_) | .Map(_, _) | .Value => true
+                                        _ => false
+                                    }
+                                    if worth_unbox {
+                                        let dup = for k in 0..out.len() {
+                                            if g.same_source_expr(out[k], expr_id) { break true }
+                                        } else {
+                                            false
+                                        }
+                                        if !dup {
+                                            out.push(expr_id)
+                                        }
+                                    }
+                                }
+                                .Some(_) => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Unary { op: _, operand, span: _ } => g.collect_licm_cands(operand, excl1, excl2, excl3, mut out)
+        .Binary { op: _, lhs, rhs, span: _ } => {
+            g.collect_licm_cands(lhs, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(rhs, excl1, excl2, excl3, mut out)
+        }
+        .If { cond, then_br: _, else_br: _, span: _ } => {
+            // Only hoist unconditionally-evaluated `cond` (avoid speculative hoisting from guarded branches)
+            g.collect_licm_cands(cond, excl1, excl2, excl3, mut out)
+        }
+        .Index { target, index, guard, span: _ } => {
+            g.collect_licm_cands(target, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(index, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(guard, excl1, excl2, excl3, mut out)
+        }
+        .ValueIndex { target, policy, token, span: _ } => {
+            g.collect_licm_cands(target, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(policy, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(token, excl1, excl2, excl3, mut out)
+        }
+        .Call { callee, args, span: _ } => {
+            g.collect_licm_cands(callee, excl1, excl2, excl3, mut out)
+            for i in 0..args.len() {
+                g.collect_licm_cands(args[i], excl1, excl2, excl3, mut out)
+            }
+        }
+        .Pipe { lhs, rhs, span: _ } => {
+            g.collect_licm_cands(lhs, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(rhs, excl1, excl2, excl3, mut out)
+        }
+        .ListLit { elems, span: _ } => {
+            for i in 0..elems.len() {
+                g.collect_licm_cands(elems[i], excl1, excl2, excl3, mut out)
+            }
+        }
+        .PairLit { fst, snd, span: _ } => {
+            g.collect_licm_cands(fst, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(snd, excl1, excl2, excl3, mut out)
+        }
+        .RecordLit { path: _, fields, span: _ } => {
+            for i in 0..fields.len() {
+                g.collect_licm_cands(fields[i].value, excl1, excl2, excl3, mut out)
+            }
+        }
+        .RecordUpdate { target, fields, span: _ } => {
+            g.collect_licm_cands(target, excl1, excl2, excl3, mut out)
+            for i in 0..fields.len() {
+                g.collect_licm_cands(fields[i].value, excl1, excl2, excl3, mut out)
+            }
+        }
+        .Query { kind: _, var_name: _, acc_name: _, init_expr, source, by_index, predicate: _, body_expr: _, span: _ } => {
+            g.collect_licm_cands(init_expr, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(source, excl1, excl2, excl3, mut out)
+            g.collect_licm_cands(by_index, excl1, excl2, excl3, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Collect repeated per-element field projections (`o.address`, `o.value`, etc.) inside a query body.
+priv fn Codegen.collect_elem_field_cands(
+    g: Codegen,
+    expr_id: u32,
+    el1: str,
+    el2: str,
+    is_uncond: bool,
+    mut out: Vec<ElemFieldCand>,
+) {
+    if expr_id == NO_NODE {
+        return
+    }
+    let m = g.mod_idx
+    let meta = g.prog.modules[m].expr_meta[expr_id.to_u64()]
+    match g.prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Field { target, name: _, span: _ } => {
+            if meta.field_idx != NO_NODE {
+                match g.pure_path_root(expr_id) {
+                    .Some((root_var, true)) => {
+                        let is_el1 = root_var == el1
+                        let is_el2 = el2 != "" && root_var == el2
+                        if is_el1 || is_el2 {
+                            let found_idx: u64 = out.len()
+                            for k in 0..out.len() {
+                                let rep = if out[k].el1_expr != NO_NODE { out[k].el1_expr } else { out[k].el2_expr }
+                                if g.same_path_modulo_root(rep, expr_id, el1, el2) {
+                                    found_idx = k
+                                    break
+                                }
+                            }
+                            if found_idx < out.len() {
+                                out[found_idx].count += 1u32
+                                if is_uncond { out[found_idx].uncond = true }
+                                if is_el1 && out[found_idx].el1_expr == NO_NODE {
+                                    out[found_idx].el1_expr = expr_id
+                                }
+                                if is_el2 && out[found_idx].el2_expr == NO_NODE {
+                                    out[found_idx].el2_expr = expr_id
+                                }
+                            } else {
+                                out.push(ElemFieldCand {
+                                    el1_expr: if is_el1 { expr_id } else { NO_NODE },
+                                    el2_expr: if is_el2 { expr_id } else { NO_NODE },
+                                    count: 1u32,
+                                    uncond: is_uncond,
+                                })
+                            }
+                            return
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            g.collect_elem_field_cands(target, el1, el2, is_uncond, mut out)
+        }
+        .Unary { op: _, operand, span: _ } => g.collect_elem_field_cands(operand, el1, el2, is_uncond, mut out)
+        .Binary { op, lhs, rhs, span: _ } => {
+            if op == .And || op == .Or {
+                g.collect_elem_field_cands(lhs, el1, el2, is_uncond, mut out)
+                g.collect_elem_field_cands(rhs, el1, el2, false, mut out)
+            } else {
+                g.collect_elem_field_cands(lhs, el1, el2, is_uncond, mut out)
+                g.collect_elem_field_cands(rhs, el1, el2, is_uncond, mut out)
+            }
+        }
+        .If { cond, then_br, else_br, span: _ } => {
+            g.collect_elem_field_cands(cond, el1, el2, is_uncond, mut out)
+            g.collect_elem_field_cands(then_br, el1, el2, false, mut out)
+            g.collect_elem_field_cands(else_br, el1, el2, false, mut out)
+        }
+        .Index { target, index, guard, span: _ } => {
+            g.collect_elem_field_cands(target, el1, el2, is_uncond, mut out)
+            g.collect_elem_field_cands(index, el1, el2, is_uncond, mut out)
+            g.collect_elem_field_cands(guard, el1, el2, false, mut out)
+        }
+        .ValueIndex { target, policy, token, span: _ } => {
+            g.collect_elem_field_cands(target, el1, el2, is_uncond, mut out)
+            g.collect_elem_field_cands(policy, el1, el2, is_uncond, mut out)
+            g.collect_elem_field_cands(token, el1, el2, is_uncond, mut out)
+        }
+        .Call { callee, args, span: _ } => {
+            g.collect_elem_field_cands(callee, el1, el2, is_uncond, mut out)
+            for i in 0..args.len() {
+                g.collect_elem_field_cands(args[i], el1, el2, is_uncond, mut out)
+            }
+        }
+        .Pipe { lhs, rhs, span: _ } => {
+            g.collect_elem_field_cands(lhs, el1, el2, is_uncond, mut out)
+            g.collect_elem_field_cands(rhs, el1, el2, is_uncond, mut out)
+        }
+        .ListLit { elems, span: _ } => {
+            for i in 0..elems.len() {
+                g.collect_elem_field_cands(elems[i], el1, el2, is_uncond, mut out)
+            }
+        }
+        .PairLit { fst, snd, span: _ } => {
+            g.collect_elem_field_cands(fst, el1, el2, is_uncond, mut out)
+            g.collect_elem_field_cands(snd, el1, el2, is_uncond, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Push a batch of loop-invariant hoisted bindings into `g.env` and `g.hoisted_exprs`.
+/// Returns `(init_terms, n_env_pushed, n_hoist_pushed)`.
+priv fn Codegen.push_licm_bindings(
+    mut g: Codegen,
+    cands: [u32],
+) -> (Vec<u32>, u64, u64) fails { CompileError } {
+    let m = g.mod_idx
+    let init_terms = Vec.with_capacity<u32>(cands.len())
+    let n_env: u64 = 0u64
+    let n_hoist: u64 = 0u64
+    for i in 0..cands.len() {
+        let cid = cands[i]
+        match g.pure_path_root(cid) {
+            .Some((root_var, _)) => {
+                match g.env_slot_of(root_var) {
+                    .Some(slot) => {
+                        let cty = g.prog.modules[m].expr_meta[cid.to_u64()].ty
+                        let (ct, cr) = g.emit_expr(cid)?
+                        let (cn, nr) = g.ensure_native(ct, cty, cr)
+                        let hid = g.hoisted_seq
+                        g.hoisted_seq += 1u32
+                        let bname = "__licm_${std.text.show(hid)}"
+                        g.push_var(bname, cty, nr)
+                        g.hoisted_exprs.push(HoistedExprEntry {
+                            mod_idx: m,
+                            src_expr: cid,
+                            root_var,
+                            root_env_slot: slot,
+                            bound_var: bname,
+                            bound_repr: nr,
+                        })
+                        init_terms.push(cn)
+                        n_env += 1u64
+                        n_hoist += 1u64
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    (init_terms, n_env, n_hoist)
+}
+
+/// Pop LICM/CSE bindings and wrap `body` in nested `(λ__h0. (λ__h1. ... body) t1) t0`!
+priv fn Codegen.pop_and_wrap_hoisted(
+    mut g: Codegen,
+    body: u32,
+    init_terms: [u32],
+    n_env: u64,
+    n_hoist: u64,
+) -> u32 {
+    if n_hoist > 0u64 && g.hoisted_exprs.len() >= n_hoist {
+        g.hoisted_exprs.truncate(g.hoisted_exprs.len() - n_hoist)
+    }
+    if n_env > 0u64 {
+        g.pop_vars(n_env)
+    }
+    let wrapped = body
+    let i = init_terms.len()
+    while i > 0u64 {
+        i -= 1u64
+        wrapped = g.ast.add_apply(g.ast.add_lam(wrapped), init_terms[i])
+    }
+    wrapped
 }
 
 priv fn Codegen.pat_binds_name(g: Codegen, pat_id: u32, target_name: str) -> bool {
@@ -3664,14 +4138,28 @@ priv fn Codegen.collect_index_targets_in_stmt(g: Codegen, stmt_id: u32, mut out:
     }
 }
 
+/// True iff `expr_id` (rooted at `root_var`) is a field projection or a `RawData` local variable
+/// whose `unListData` conversion is worth hoisting once across `k >= 2` lookups.
+priv fn Codegen.list_expr_needs_unlist_hoist(g: Codegen, expr_id: u32, root_var: str, is_field_proj: bool) -> bool {
+    if is_field_proj {
+        return true
+    }
+    let _ = expr_id
+    match g.lookup_env(root_var) {
+        .Some((_, _, repr, is_self)) => !is_self && repr == .RawData
+        .None => false
+    }
+}
+
 /// Find the first profitable immutable list expression used at `stmts[idx]` that should be hoisted
-/// via `listToArray(xs)` right before `stmts[idx]`.
+/// right before `stmts[idx]` — either via `listToArray(xs)` (`use_array = true`) or bare
+/// `unListData(xs)` / field-projection hoisting (`use_array = false`) when `k >= 2`!
 priv fn Codegen.find_hoistable_list_in_stmts(
     g: Codegen,
     stmts: [u32],
     idx: u64,
     is_cps: bool,
-) -> Option<(u32, str, u64)> {
+) -> Option<(u32, str, u64, bool)> {
     if !g.opts.enable_egraph || idx >= stmts.len() {
         return .None
     }
@@ -3688,9 +4176,20 @@ priv fn Codegen.find_hoistable_list_in_stmts(
                             .None => {}
                         }
                         let total = g.count_list_lookups_in_stmts(stmts, idx, cand, root_var)
-                        let q = HoistCostQuery { lookup_count: total, list_len_est: 8i64, is_field_proj, is_cps }
+                        if total < 2u32 {
+                            continue
+                        }
+                        let q = HoistCostQuery { lookup_count: total, list_len_est: 12i64, is_field_proj, is_cps }
                         if should_hoist_list_to_array(g.cost_model, g.opts.profile, q) {
-                            return .Some((cand, root_var, slot))
+                            return .Some((cand, root_var, slot, true))
+                        }
+                        // Even when `listToArray` is not profitable, ALWAYS hoist bare `unListData(xs)`
+                        // + field projection once when `k >= 2` (0 extra builtins, strictly saves `(k-1)` calls!).
+                        if g.list_expr_needs_unlist_hoist(cand, root_var, is_field_proj) {
+                            match g.lookup_hoisted_expr(cand) {
+                                .None => return .Some((cand, root_var, slot, false))
+                                .Some(_) => {}
+                            }
                         }
                     }
                     .None => {}
@@ -3707,7 +4206,7 @@ priv fn Codegen.find_hoistable_list_in_expr(
     g: Codegen,
     expr_id: u32,
     is_cps: bool,
-) -> Option<(u32, str, u64)> {
+) -> Option<(u32, str, u64, bool)> {
     if !g.opts.enable_egraph || expr_id == NO_NODE {
         return .None
     }
@@ -3724,9 +4223,18 @@ priv fn Codegen.find_hoistable_list_in_expr(
                             .None => {}
                         }
                         let total = g.count_list_lookups_in_expr(expr_id, cand, root_var)
-                        let q = HoistCostQuery { lookup_count: total, list_len_est: 8i64, is_field_proj, is_cps }
+                        if total < 2u32 {
+                            continue
+                        }
+                        let q = HoistCostQuery { lookup_count: total, list_len_est: 12i64, is_field_proj, is_cps }
                         if should_hoist_list_to_array(g.cost_model, g.opts.profile, q) {
-                            return .Some((cand, root_var, slot))
+                            return .Some((cand, root_var, slot, true))
+                        }
+                        if g.list_expr_needs_unlist_hoist(cand, root_var, is_field_proj) {
+                            match g.lookup_hoisted_expr(cand) {
+                                .None => return .Some((cand, root_var, slot, false))
+                                .Some(_) => {}
+                            }
                         }
                     }
                     .None => {}
@@ -3738,13 +4246,13 @@ priv fn Codegen.find_hoistable_list_in_expr(
     .None
 }
 
-/// Emit `let __harr = listToArray(src)` around a direct statement chain `stmts[idx..]`.
+/// Emit `let __harr = listToArray(src)` (or bare `let __hlist = unListData(src)`) around a direct statement chain.
 priv fn Codegen.try_hoist_list_in_stmts(
     mut g: Codegen,
     stmts: [u32],
     idx: u64,
 ) -> Option<(u32, ValRepr)> fails { CompileError } {
-    let (src_expr, root_var, root_slot) = match g.find_hoistable_list_in_stmts(stmts, idx, false) {
+    let (src_expr, root_var, root_slot, use_array) = match g.find_hoistable_list_in_stmts(stmts, idx, false) {
         .Some(v) => v
         .None => return .None
     }
@@ -3757,10 +4265,27 @@ priv fn Codegen.try_hoist_list_in_stmts(
     let (src_raw, src_r) = g.emit_expr(src_expr)?
     let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
     let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
-    let arr_term = g.emit_app1(uplc.BI_LIST_TO_ARRAY, src_list)
 
     let hid = g.hoisted_seq
     g.hoisted_seq += 1u32
+    if !use_array {
+        let l_name = "__hlist_${std.text.show(hid)}"
+        g.push_var(l_name, src_ty, list_repr)
+        g.hoisted_exprs.push(HoistedExprEntry {
+            mod_idx: m,
+            src_expr,
+            root_var,
+            root_env_slot: root_slot,
+            bound_var: l_name,
+            bound_repr: list_repr,
+        })
+        let (body, brepr) = g.emit_stmt_chain(stmts, idx)?
+        if !g.hoisted_exprs.is_empty() { g.hoisted_exprs.truncate(g.hoisted_exprs.len() - 1u64) }
+        g.pop_vars(1u64)
+        return .Some((g.ast.add_apply(g.ast.add_lam(body), src_list), brepr))
+    }
+
+    let arr_term = g.emit_app1(uplc.BI_LIST_TO_ARRAY, src_list)
     g.hoisted_array_count += 1u32
     let arr_name = "__harr_${std.text.show(hid)}"
 
@@ -3781,7 +4306,7 @@ priv fn Codegen.try_hoist_list_in_stmts(
     .Some((g.ast.add_apply(g.ast.add_lam(body), arr_term), brepr))
 }
 
-/// Emit `let __harr = listToArray(src)` and `let __hlen = lengthOfArray(__harr)` around a CPS statement chain.
+/// Emit `let __harr = listToArray(src)` (or bare `let __hlist = unListData(src)`) around a CPS statement chain.
 priv fn Codegen.try_hoist_list_in_stmts_cps(
     mut g: Codegen,
     stmts: [u32],
@@ -3790,7 +4315,7 @@ priv fn Codegen.try_hoist_list_in_stmts_cps(
     k_fail: str,
     res_ty: u32,
 ) -> Option<u32> fails { CompileError } {
-    let (src_expr, root_var, root_slot) = match g.find_hoistable_list_in_stmts(stmts, idx, true) {
+    let (src_expr, root_var, root_slot, use_array) = match g.find_hoistable_list_in_stmts(stmts, idx, true) {
         .Some(v) => v
         .None => return .None
     }
@@ -3803,10 +4328,27 @@ priv fn Codegen.try_hoist_list_in_stmts_cps(
     let (src_raw, src_r) = g.emit_expr(src_expr)?
     let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
     let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
-    let arr_term = g.emit_app1(uplc.BI_LIST_TO_ARRAY, src_list)
 
     let hid = g.hoisted_seq
     g.hoisted_seq += 1u32
+    if !use_array {
+        let l_name = "__hlist_${std.text.show(hid)}"
+        g.push_var(l_name, src_ty, list_repr)
+        g.hoisted_exprs.push(HoistedExprEntry {
+            mod_idx: m,
+            src_expr,
+            root_var,
+            root_env_slot: root_slot,
+            bound_var: l_name,
+            bound_repr: list_repr,
+        })
+        let body = g.emit_stmt_chain_cps(stmts, idx, k_ok, k_fail, res_ty)?
+        if !g.hoisted_exprs.is_empty() { g.hoisted_exprs.truncate(g.hoisted_exprs.len() - 1u64) }
+        g.pop_vars(1u64)
+        return .Some(g.ast.add_apply(g.ast.add_lam(body), src_list))
+    }
+
+    let arr_term = g.emit_app1(uplc.BI_LIST_TO_ARRAY, src_list)
     g.hoisted_array_count += 1u32
     let arr_name = "__harr_${std.text.show(hid)}"
     let len_name = "__hlen_${std.text.show(hid)}"
@@ -3831,7 +4373,7 @@ priv fn Codegen.try_hoist_list_in_stmts_cps(
     .Some(g.ast.add_apply(g.ast.add_lam(with_len), arr_term))
 }
 
-/// Emit `let __harr = listToArray(src)` around a non-block expression body (e.g. single-line `fn`).
+/// Emit `let __harr = listToArray(src)` (or bare `let __hlist = unListData(src)`) around a non-block expression body.
 priv fn Codegen.emit_expr_with_hoist(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails { CompileError } {
     match g.prog.modules[g.mod_idx].parsed.exprs[expr_id.to_u64()] {
         .Block { stmts: _, span: _ } => return g.emit_expr(expr_id)?
@@ -3839,7 +4381,7 @@ priv fn Codegen.emit_expr_with_hoist(mut g: Codegen, expr_id: u32) -> (u32, ValR
     }
     match g.find_hoistable_list_in_expr(expr_id, false) {
         .None => g.emit_expr(expr_id)?
-        .Some((src_expr, root_var, root_slot)) => {
+        .Some((src_expr, root_var, root_slot, use_array)) => {
             let m = g.mod_idx
             let src_ty = g.prog.modules[m].expr_meta[src_expr.to_u64()].ty
             let elem_ty = match g.prog.types.tys[g.prog.types.underlying(src_ty).to_u64()] {
@@ -3849,9 +4391,25 @@ priv fn Codegen.emit_expr_with_hoist(mut g: Codegen, expr_id: u32) -> (u32, ValR
             let (src_raw, src_r) = g.emit_expr(src_expr)?
             let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
             let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
-            let arr_term = g.emit_app1(uplc.BI_LIST_TO_ARRAY, src_list)
             let hid = g.hoisted_seq
             g.hoisted_seq += 1u32
+            if !use_array {
+                let l_name = "__hlist_${std.text.show(hid)}"
+                g.push_var(l_name, src_ty, list_repr)
+                g.hoisted_exprs.push(HoistedExprEntry {
+                    mod_idx: m,
+                    src_expr,
+                    root_var,
+                    root_env_slot: root_slot,
+                    bound_var: l_name,
+                    bound_repr: list_repr,
+                })
+                let (body, brepr) = g.emit_expr_with_hoist(expr_id)?
+                if !g.hoisted_exprs.is_empty() { g.hoisted_exprs.truncate(g.hoisted_exprs.len() - 1u64) }
+                g.pop_vars(1u64)
+                return (g.ast.add_apply(g.ast.add_lam(body), src_list), brepr)
+            }
+            let arr_term = g.emit_app1(uplc.BI_LIST_TO_ARRAY, src_list)
             g.hoisted_array_count += 1u32
             let arr_name = "__harr_${std.text.show(hid)}"
             g.push_var(arr_name, TY_NASH_UNIT, .Native)
@@ -5570,25 +6128,63 @@ priv fn Codegen.emit_stdlib_special(
         return (g.emit_app2(uplc.BI_MK_CONS, pair, ml), .DataPairList)
     }
     if sid == SP_MAP_HAS {
-        let kd = g.ensure_data(terms[0], tys[0], reprs[0])?
+        let ku = g.prog.types.underlying(tys[0])
+        let k_kind: u8 = match g.prog.types.tys[ku.to_u64()] {
+            .Int => 1u8
+            .Bytes => 2u8
+            _ => 0u8
+        }
+        let k_val = if k_kind != 0u8 {
+            let (kn, _) = g.ensure_native(terms[0], tys[0], reprs[0])
+            kn
+        } else {
+            g.ensure_data(terms[0], tys[0], reprs[0])?
+        }
         let (ml, _) = g.ensure_native(terms[1], tys[1], reprs[1])
-        // ((λ__k. (λf. f f) (λf xs. case xs [λhd tl. case hd [λpk pv. case (equalsData pk __k) [f f tl, true]], false])) kd) ml
+        // ((λ__k. (λf. f f) (λf xs. case xs [λhd tl. case hd [λpk pv. case (eq pk __k) [f f tl, true]], false])) k_val) ml
         // Inside pair_lam: __k(7), f(6), xs(5), hd(4), tl(3), pk(2), pv(1)
-        let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+        let eq = if k_kind == 1u8 {
+            let pk_i = g.emit_app1(uplc.BI_UN_I_DATA, g.ast.add_var(2u32))
+            g.emit_app2(uplc.BI_EQUALS_INTEGER, pk_i, g.ast.add_var(7u32))
+        } else if k_kind == 2u8 {
+            let pk_b = g.emit_app1(uplc.BI_UN_B_DATA, g.ast.add_var(2u32))
+            g.emit_app2(uplc.BI_EQUALS_BYTESTRING, pk_b, g.ast.add_var(7u32))
+        } else {
+            g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+        }
         let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32)), g.ast.add_var(3u32))
         let pair_body = g.emit_case_bool(eq, rec, g.emit_bool(true))
         let cons_body = g.emit_case_pair(g.ast.add_var(2u32), g.ast.add_lam(g.ast.add_lam(pair_body)))
         let loop_body = g.emit_case_list(g.ast.add_var(1u32), g.ast.add_lam(g.ast.add_lam(cons_body)), g.emit_bool(false))
         let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
         let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
-        let with_k = g.ast.add_apply(g.ast.add_lam(g.ast.add_apply(fix, loop_fn)), kd)
+        let with_k = g.ast.add_apply(g.ast.add_lam(g.ast.add_apply(fix, loop_fn)), k_val)
         return (g.ast.add_apply(with_k, ml), .Native)
     }
     if sid == SP_MAP_GET {
-        let kd = g.ensure_data(terms[0], tys[0], reprs[0])?
+        let ku = g.prog.types.underlying(tys[0])
+        let k_kind: u8 = match g.prog.types.tys[ku.to_u64()] {
+            .Int => 1u8
+            .Bytes => 2u8
+            _ => 0u8
+        }
+        let k_val = if k_kind != 0u8 {
+            let (kn, _) = g.ensure_native(terms[0], tys[0], reprs[0])
+            kn
+        } else {
+            g.ensure_data(terms[0], tys[0], reprs[0])?
+        }
         let (ml, _) = g.ensure_native(terms[1], tys[1], reprs[1])
-        // ((λ__k. (λf. f f) (λf xs. case xs [λhd tl. case hd [λpk pv. case (equalsData pk __k) [f f tl, pv]], fail])) kd) ml
-        let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+        // ((λ__k. (λf. f f) (λf xs. case xs [λhd tl. case hd [λpk pv. case (eq pk __k) [f f tl, pv]], fail])) k_val) ml
+        let eq = if k_kind == 1u8 {
+            let pk_i = g.emit_app1(uplc.BI_UN_I_DATA, g.ast.add_var(2u32))
+            g.emit_app2(uplc.BI_EQUALS_INTEGER, pk_i, g.ast.add_var(7u32))
+        } else if k_kind == 2u8 {
+            let pk_b = g.emit_app1(uplc.BI_UN_B_DATA, g.ast.add_var(2u32))
+            g.emit_app2(uplc.BI_EQUALS_BYTESTRING, pk_b, g.ast.add_var(7u32))
+        } else {
+            g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+        }
         let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32)), g.ast.add_var(3u32))
         let pair_body = g.emit_case_bool(eq, rec, g.ast.add_var(1u32))
         let cons_body = g.emit_case_pair(g.ast.add_var(2u32), g.ast.add_lam(g.ast.add_lam(pair_body)))
@@ -5596,7 +6192,7 @@ priv fn Codegen.emit_stdlib_special(
         let loop_body = g.emit_case_list(g.ast.add_var(1u32), g.ast.add_lam(g.ast.add_lam(cons_body)), nil_fail)
         let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
         let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
-        let with_k = g.ast.add_apply(g.ast.add_lam(g.ast.add_apply(fix, loop_fn)), kd)
+        let with_k = g.ast.add_apply(g.ast.add_lam(g.ast.add_apply(fix, loop_fn)), k_val)
         return (g.ast.add_apply(with_k, ml), .RawData)
     }
     if sid == SP_MAP_LENGTH {
@@ -5647,7 +6243,18 @@ priv fn Codegen.emit_map_get_terms_cps(
     k_ok: str,
     k_fail: str,
 ) -> u32 fails { CompileError } {
-    let kd = g.ensure_data(kt, k_ty, kr)?
+    let ku = g.prog.types.underlying(k_ty)
+    let k_kind: u8 = match g.prog.types.tys[ku.to_u64()] {
+        .Int => 1u8
+        .Bytes => 2u8
+        _ => 0u8
+    }
+    let k_val = if k_kind != 0u8 {
+        let (kn, _) = g.ensure_native(kt, k_ty, kr)
+        kn
+    } else {
+        g.ensure_data(kt, k_ty, kr)?
+    }
     let (ml, _) = g.ensure_native(mt, m_ty, mr)
     let ok_ref = match g.lookup_env(k_ok) {
         .Some((db, _, _, _)) => g.ast.add_var(db)
@@ -5657,9 +6264,17 @@ priv fn Codegen.emit_map_get_terms_cps(
         .Some((db, _, _, _)) => g.ast.add_var(db)
         .None => g.ast.add_delay(g.emit_fail("map.get: key not found"))
     }
-    // ((((λ__ok. λ__fail. λ__k. (λf. f f) loop_fn) ok_ref) fail_ref) kd) ml
+    // ((((λ__ok. λ__fail. λ__k. (λf. f f) loop_fn) ok_ref) fail_ref) k_val) ml
     // Inside pair_lam: __ok(9), __fail(8), __k(7), f(6), xs(5), hd(4), tl(3), pk(2), pv(1)
-    let eq = g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+    let eq = if k_kind == 1u8 {
+        let pk_i = g.emit_app1(uplc.BI_UN_I_DATA, g.ast.add_var(2u32))
+        g.emit_app2(uplc.BI_EQUALS_INTEGER, pk_i, g.ast.add_var(7u32))
+    } else if k_kind == 2u8 {
+        let pk_b = g.emit_app1(uplc.BI_UN_B_DATA, g.ast.add_var(2u32))
+        g.emit_app2(uplc.BI_EQUALS_BYTESTRING, pk_b, g.ast.add_var(7u32))
+    } else {
+        g.emit_app2(uplc.BI_EQUALS_DATA, g.ast.add_var(2u32), g.ast.add_var(7u32))
+    }
     let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32)), g.ast.add_var(3u32))
     let (vn, _) = g.ensure_native(g.ast.add_var(1u32), val_ty, .RawData)
     let ok_call = g.ast.add_apply(g.ast.add_var(9u32), vn)
@@ -5671,7 +6286,7 @@ priv fn Codegen.emit_map_get_terms_cps(
     let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
     let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
     let outer = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(g.ast.add_apply(fix, loop_fn))))
-    g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(outer, ok_ref), fail_ref), kd), ml)
+    g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(outer, ok_ref), fail_ref), k_val), ml)
 }
 
 /// Emit any Nash expression to UPLC 1.2 + its runtime representation (`Native` / `RawData` / `DataElemList`).
@@ -5691,6 +6306,14 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
         .Hole { span } => fail diag_err(span, "nash::codegen::ice", "internal: unexpanded `_` hole", "unexpanded `_` placeholder reached codegen")
 
         .Var { name, span } => {
+            match g.lookup_hoisted_expr(expr_id) {
+                .Some(hi) => {
+                    let bvar = g.hoisted_exprs[hi].bound_var.clone()
+                    let brepr = g.hoisted_exprs[hi].bound_repr
+                    return (g.env_var(bvar), brepr)
+                }
+                .None => {}
+            }
             let vname = name.clone()
             match g.lookup_env(vname) {
                 .Some((db, _, repr, is_self)) => {
@@ -5758,6 +6381,14 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                 .Script(tmod, sidx) => return (g.emit_script_lambda_in(tmod.to_u64(), sidx)?, .Native)
                 .StdlibFn(si) => return (g.emit_stdlib_fn_value(si, meta.ty)?, .Native)
                 _ => {}
+            }
+            match g.lookup_hoisted_expr(expr_id) {
+                .Some(hi) => {
+                    let bvar = g.hoisted_exprs[hi].bound_var.clone()
+                    let brepr = g.hoisted_exprs[hi].bound_repr
+                    return (g.env_var(bvar), brepr)
+                }
+                .None => {}
             }
             // Demand-driven sparse record field projection!
             let fidx = meta.field_idx
@@ -6317,25 +6948,32 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                     _ => fail diag_err(span, "nash::codegen::unsupported_comparison", "codegen: unsupported ordered comparison", "ordered comparison is not supported for this type")
                 }
                 .In => {
-                    // ZERO-COPY MEMBERSHIP: `x in xs`!
-                    // When `xs` is `List<Data>` (e.g. `tx.signatories`!) and `x` is `RawData` (e.g. `datum.beneficiary`!),
-                    // compare directly via `equalsData` inside a 1-step UPLC 1.2 `case xs` loop!
+                    // Fast membership: `x in xs`!
+                    // For `Int` / `Bytes` (and `distinct` newtypes like `PubKeyHash` in `tx.signatories`),
+                    // unbox `needle` ONCE outside the loop and compare `equalsByteString(needle, unBData(hd))`
+                    // / `equalsInteger(needle, unIData(hd))` (~22x cheaper CPU than `equalsData`!).
                     let (xs_term, xs_repr) = g.ensure_native(rt, rty, rr)
                     let elem_r = if xs_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
-                    let needle = if elem_r == .RawData {
+                    let lu = g.prog.types.underlying(lty)
+                    let unbox_needle_once = xs_repr == .DataElemList && match g.prog.types.tys[lu.to_u64()] {
+                        .Int | .Bytes => true
+                        _ => false
+                    }
+                    let needle_r = if unbox_needle_once { ValRepr.Native } else { elem_r }
+                    let needle = if needle_r == .RawData {
                         g.ensure_data(lt, lty, lr)?
                     } else {
                         let (ln, _) = g.ensure_native(lt, lty, lr)
                         ln
                     }
-                    // (λneedle. (λf. f f) (λf l. case l [λhd tl. case (eq needle hd) [f f tl, true], false]) xs) needle
+                    // ((λneedle. (λf. f f) (λf l. case l [λhd tl. case (eq needle hd) [f f tl, true], false])) needle) xs
                     // Inside cons: needle(5), f(4), l(3), hd(2), tl(1)
-                    g.push_var("__needle", lty, elem_r)
+                    g.push_var("__needle", lty, needle_r)
                     g.push_var("__f", TY_NASH_UNIT, .Native)
                     g.push_var("__l", rty, xs_repr)
                     g.push_var("__hd", lty, elem_r)
                     g.push_var("__tl", rty, xs_repr)
-                    let eq_t = g.emit_eq(g.ast.add_var(5u32), elem_r, g.ast.add_var(2u32), elem_r, lty)?
+                    let eq_t = g.emit_eq(g.ast.add_var(5u32), needle_r, g.ast.add_var(2u32), elem_r, lty)?
                     let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(4u32), g.ast.add_var(4u32)), g.ast.add_var(1u32))
                     let cons_body = g.emit_case_bool(eq_t, rec, g.emit_bool(true))
                     g.pop_vars(2u64)
@@ -6691,6 +7329,413 @@ priv fn Codegen.emit_call_expr(
     (cur, .Native)
 }
 
+/// True iff `expr_id` is a trivial `fail()` expression (no side effects, just immediate failure).
+priv fn Codegen.is_trivial_fail_expr(g: Codegen, expr_id: u32) -> bool {
+    if expr_id == NO_NODE {
+        return false
+    }
+    let m = g.mod_idx
+    match g.prog.modules[m].parsed.exprs[expr_id.to_u64()] {
+        .Call { callee, args: _, span: _ } => {
+            match g.prog.modules[m].expr_meta[callee.to_u64()].target {
+                .Prelude(2u8) => true
+                _ => false
+            }
+        }
+        .Block { stmts, span: _ } => {
+            if stmts.len() == 1u64 {
+                match g.prog.modules[m].parsed.stmts[stmts[0].to_u64()] {
+                    .Expr { expr, span: _ } => g.is_trivial_fail_expr(expr)
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Number of constructor fields for variant `vi` of an `Option` or `Enum` underlying type `su`.
+priv fn Codegen.enum_variant_arity(g: Codegen, su: u32, vi: u64) -> u64 {
+    match g.prog.types.tys[su.to_u64()] {
+        .Option(_) => if vi == 0u64 { 1u64 } else { 0u64 }
+        .Named(did, _) => match g.prog.types.defs[did.to_u64()].kind {
+            .Enum(vars) => if vi < vars.len() { vars[vi].fields.len() } else { 0u64 }
+            _ => 0u64
+        }
+        _ => 0u64
+    }
+}
+
+/// Compile an Enum or Option `match` (including arbitrarily nested constructor sub-patterns!)
+/// into ONE single outer UPLC 1.2 `case` table indexed by outer constructor tag `0..nv-1`,
+/// sharing a single fallback thunk ONLY when a non-trivial fallback is actually reachable!
+priv fn Codegen.emit_match_enum_switch(
+    mut g: Codegen,
+    scrut: u32,
+    scrut_ty: u32,
+    scrut_repr: ValRepr,
+    nv: u64,
+    pats: [u32],
+    bodies: [u32],
+    res_ty: u32,
+    k_ok: str,
+    k_fail: str,
+    is_cps: bool,
+    span: Span,
+) -> Option<u32> fails { CompileError } {
+    let m = g.mod_idx
+    let su = g.prog.types.underlying(scrut_ty)
+    let err_msg = "line ${std.text.show(span.line)}: non-exhaustive match"
+
+    // Verify every arm is a Ctor, Wildcard, or unannotated Bind; locate first fallback arm (if any).
+    let fb_arm: u64 = pats.len()
+    let fb_bind_name: str = ""
+    for ai in 0..pats.len() {
+        match g.prog.modules[m].parsed.pats[pats[ai].to_u64()] {
+            .Ctor { path: _, args: _, span: _ } => {}
+            .Wildcard { span: _ } => {
+                if fb_arm >= pats.len() {
+                    fb_arm = ai
+                }
+            }
+            .Bind { name, ty: ann_te, span: _ } => {
+                if ann_te != NO_NODE {
+                    return .None
+                }
+                if fb_arm >= pats.len() {
+                    fb_arm = ai
+                    fb_bind_name = name.clone()
+                }
+            }
+            _ => return .None
+        }
+    }
+
+    // Group outer Ctor arms (before `fb_arm`) by outer constructor tag `0..nv-1`
+    let tag_arms = Vec.with_capacity<Vec<u64>>(nv)
+    for _ in 0..nv {
+        tag_arms.push(Vec.new<u64>())
+    }
+    for ai in 0..fb_arm {
+        match g.prog.modules[m].parsed.pats[pats[ai].to_u64()] {
+            .Ctor { path, args: _, span: _ } => {
+                let pcopy = Vec.with_capacity<str>(path.len())
+                for k in 0..path.len() { pcopy.push(path[k].clone()) }
+                let (tag, _, _) = g.resolve_ctor_layout(pcopy, scrut_ty)
+                if tag < nv {
+                    tag_arms[tag].push(ai)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let fb_is_trivial_fail = fb_arm >= pats.len() || g.is_trivial_fail_expr(bodies[fb_arm])
+
+    // Count how many branches need fallback (either empty tag or nested/multi-arm tag that can fall through)
+    let fb_refs: u64 = 0u64
+    let any_nested_needs_fb = false
+    for vi in 0..nv {
+        if tag_arms[vi].is_empty() {
+            fb_refs += 1u64
+        } else if tag_arms[vi].len() > 1u64 || !g.pat_is_simple_flat(pats[tag_arms[vi][0]]) {
+            fb_refs += 1u64
+            any_nested_needs_fb = true
+        }
+    }
+
+    // If the fallback is a `.Bind(name)`, bind `scrut` once outside the `case` so fallback sees `name`.
+    let bound_scrut = fb_bind_name != "" && fb_refs > 0u64 && !fb_is_trivial_fail
+    let scrut_for_case = if bound_scrut {
+        g.push_var(fb_bind_name, scrut_ty, scrut_repr)
+        g.ast.add_var(1u32)
+    } else {
+        scrut
+    }
+
+    // Bind ONE shared fallback thunk `(delay <fallback_body>)` only if a non-trivial fallback is
+    // referenced by >= 2 tags OR needed as a `fail_var` target by a nested pattern arm!
+    let use_shared_fb_thunk = !fb_is_trivial_fail && (any_nested_needs_fb || fb_refs >= 2u64)
+    let fb_thunk_term: u32 = 0u32
+    let fb_fail_var: str = if fb_is_trivial_fail {
+        if is_cps { k_fail.clone() } else { "" }
+    } else if use_shared_fb_thunk {
+        let fb_body = if is_cps {
+            g.emit_cps(bodies[fb_arm], k_ok, k_fail, res_ty)?
+        } else {
+            let (bt, br) = g.emit_expr(bodies[fb_arm])?
+            let (bn, _) = g.ensure_native(bt, res_ty, br)
+            bn
+        }
+        fb_thunk_term = g.ast.add_delay(fb_body)
+        let fbn = "__mfb_${std.text.show(g.env.len())}"
+        g.push_var(fbn, TY_NASH_UNIT, .Native)
+        fbn
+    } else {
+        ""
+    }
+    // Re-resolve `scrut_for_case` if `use_shared_fb_thunk` pushed a var on top of `bound_scrut`
+    let final_scrut = if bound_scrut {
+        g.env_var(fb_bind_name)
+    } else if use_shared_fb_thunk {
+        // `scrut` was emitted outside `fb_thunk` -> lift it by binding or evaluating outside!
+        // We emit `(λ__mfb. case __ms ...) fb_thunk` only if `scrut` is shifted; bind `__ms` outside `__mfb`!
+        scrut_for_case
+    } else {
+        scrut
+    }
+    // IMPORTANT: If `use_shared_fb_thunk && !bound_scrut`, `scrut` was emitted BEFORE `g.push_var(fb_fail_var)`!
+    // To keep `scrut`'s De Bruijn indices 100% valid, wrap `((λ__ms. (λ__mfb. case __ms brs) fb_thunk) scrut)`!
+    let extra_scrut_bind = use_shared_fb_thunk && !bound_scrut
+    let case_scrut = if extra_scrut_bind {
+        // `__mfb` is db 1, `__ms` will sit right outside `__mfb` -> db 2!
+        // Wait: `fb_thunk_term` was already emitted BEFORE `g.push_var(fb_fail_var)` with NO `__ms` in scope,
+        // so we wrap `((λ__mfb. (λ__ms. case __ms brs) scrut_shifted) ...)` NO — even cleaner:
+        // apply `(λ__mfb. case scrut brs)` is only valid if `scrut` sits OUTSIDE `λ__mfb`, i.e.:
+        // `(λ__ms. (λ__mfb. case __ms brs) fb_thunk)` only works if `fb_thunk` saw `__ms`!
+        // Instead: emit `((λ__mfb. λ__ms. case __ms brs) fb_thunk) scrut`!!
+        // Inside `λ__mfb. λ__ms.`: `__mfb` is db 2, `__ms` is db 1, and BOTH `fb_thunk` and `scrut`
+        // were emitted at the EXACT SAME outer `g.env` depth!
+        let ms_name = "__ms_${std.text.show(g.env.len())}"
+        g.push_var(ms_name, scrut_ty, scrut_repr)
+        g.ast.add_var(1u32)
+    } else {
+        final_scrut
+    }
+
+    let brs = Vec.with_capacity<u32>(nv)
+    for vi in 0..nv {
+        let arms_v = tag_arms[vi].view_of()
+        let arity = g.enum_variant_arity(su, vi)
+        if arms_v.is_empty() {
+            if scrut_repr == .RawData {
+                g.push_var("_", TY_NASH_DATA, .DataElemList)
+                let bt = if fb_fail_var != "" {
+                    g.emit_pat_fail(fb_fail_var, err_msg)
+                } else if fb_is_trivial_fail {
+                    if is_cps { g.emit_cps_fail(k_fail) } else { g.emit_fail(err_msg) }
+                } else if is_cps {
+                    g.emit_cps(bodies[fb_arm], k_ok, k_fail, res_ty)?
+                } else {
+                    let (raw_b, raw_r) = g.emit_expr(bodies[fb_arm])?
+                    let (bn, _) = g.ensure_native(raw_b, res_ty, raw_r)
+                    bn
+                }
+                g.pop_vars(1u64)
+                brs.push(g.ast.add_lam(bt))
+            } else {
+                for _ in 0..arity { g.push_var("_", TY_NASH_DATA, .Native) }
+                let bt = if fb_fail_var != "" {
+                    g.emit_pat_fail(fb_fail_var, err_msg)
+                } else if fb_is_trivial_fail {
+                    if is_cps { g.emit_cps_fail(k_fail) } else { g.emit_fail(err_msg) }
+                } else if is_cps {
+                    g.emit_cps(bodies[fb_arm], k_ok, k_fail, res_ty)?
+                } else {
+                    let (raw_b, raw_r) = g.emit_expr(bodies[fb_arm])?
+                    let (bn, _) = g.ensure_native(raw_b, res_ty, raw_r)
+                    bn
+                }
+                g.pop_vars(arity)
+                let lam = bt
+                for _ in 0..arity { lam = g.ast.add_lam(lam) }
+                brs.push(lam)
+            }
+        } else if arms_v.len() == 1u64 && g.pat_is_simple_flat(pats[arms_v[0]]) {
+            // Fast path: single flat arm for this constructor tag (zero delay/force!)
+            let ai = arms_v[0]
+            let (acopy, ftys) = match g.prog.modules[m].parsed.pats[pats[ai].to_u64()] {
+                .Ctor { path, args, span: _ } => {
+                    let pc = Vec.with_capacity<str>(path.len())
+                    for k in 0..path.len() { pc.push(path[k].clone()) }
+                    let ac = Vec.with_capacity<u32>(args.len())
+                    for k in 0..args.len() { ac.push(args[k]) }
+                    let (_, _, ft) = g.resolve_ctor_layout(pc, scrut_ty)
+                    (ac, ft)
+                }
+                _ => (Vec.new<u32>(), Vec.new<u32>())
+            }
+            if scrut_repr == .RawData {
+                g.push_var("__mfields", TY_NASH_DATA, .DataElemList)
+                let fv = g.ast.add_var(1u32)
+                let bt = if is_cps {
+                    g.emit_match_arm_data_fields_cps(acopy, ftys, fv, 0u64, bodies[ai], res_ty, k_ok, k_fail)?
+                } else {
+                    g.emit_match_arm_data_fields(acopy, ftys, fv, 0u64, bodies[ai], res_ty)?
+                }
+                g.pop_vars(1u64)
+                brs.push(g.ast.add_lam(bt))
+            } else {
+                let nf = acopy.len()
+                for k in 0..nf {
+                    let bname = match g.prog.modules[m].parsed.pats[acopy[k].to_u64()] {
+                        .Bind { name, ty: _, span: _ } => name.clone()
+                        _ => "_"
+                    }
+                    let fty = if k < ftys.len() { ftys[k] } else { TY_NASH_DATA }
+                    g.push_var(bname, fty, .Native)
+                }
+                let bn = if is_cps {
+                    g.emit_cps(bodies[ai], k_ok, k_fail, res_ty)?
+                } else {
+                    let (bt, br) = g.emit_expr(bodies[ai])?
+                    let (n, _) = g.ensure_native(bt, res_ty, br)
+                    n
+                }
+                g.pop_vars(nf)
+                let lam = bn
+                for _ in 0..nf { lam = g.ast.add_lam(lam) }
+                brs.push(lam)
+            }
+        } else {
+            // Nested sub-patterns or multiple arms matching this outer constructor tag `vi`!
+            if scrut_repr == .RawData {
+                let fvar_name = "__mfields_${std.text.show(g.env.len())}"
+                g.push_var(fvar_name, TY_NASH_DATA, .DataElemList)
+                let cur: u32 = 0u32
+                let ti = arms_v.len()
+                while ti > 0u64 {
+                    ti -= 1u64
+                    let ai = arms_v[ti]
+                    let is_last_arm = ti + 1u64 == arms_v.len()
+                    let (acopy, ftys) = match g.prog.modules[m].parsed.pats[pats[ai].to_u64()] {
+                        .Ctor { path, args, span: _ } => {
+                            let pc = Vec.with_capacity<str>(path.len())
+                            for k in 0..path.len() { pc.push(path[k].clone()) }
+                            let ac = Vec.with_capacity<u32>(args.len())
+                            for k in 0..args.len() { ac.push(args[k]) }
+                            let (_, _, ft) = g.resolve_ctor_layout(pc, scrut_ty)
+                            (ac, ft)
+                        }
+                        _ => (Vec.new<u32>(), Vec.new<u32>())
+                    }
+                    let cont = if is_cps {
+                        PatCont.ExprBodyCps { body: bodies[ai], res_ty, k_ok: k_ok.clone(), k_fail: k_fail.clone() }
+                    } else {
+                        PatCont.ExprBody { body: bodies[ai], res_ty }
+                    }
+                    if is_last_arm {
+                        let (arm_t, _) = g.emit_pat_data_ctor_peel(
+                            acopy,
+                            ftys,
+                            0u64,
+                            g.env_var(fvar_name),
+                            .Checked,
+                            Vec.new<PatWork>(),
+                            0u64,
+                            cont,
+                            fb_fail_var,
+                            err_msg,
+                        )?
+                        cur = arm_t
+                    } else {
+                        let next_thunk = g.ast.add_delay(cur)
+                        let lfvar = "__mf_${std.text.show(g.env.len())}"
+                        g.push_var(lfvar, TY_NASH_UNIT, .Native)
+                        let (arm_t, _) = g.emit_pat_data_ctor_peel(
+                            acopy,
+                            ftys,
+                            0u64,
+                            g.env_var(fvar_name),
+                            .Checked,
+                            Vec.new<PatWork>(),
+                            0u64,
+                            cont,
+                            lfvar,
+                            err_msg,
+                        )?
+                        g.pop_vars(1u64)
+                        cur = g.ast.add_apply(g.ast.add_lam(arm_t), next_thunk)
+                    }
+                }
+                g.pop_vars(1u64) // fvar_name
+                brs.push(g.ast.add_lam(cur))
+            } else {
+                // Native SOP constr fields
+                let first_ftys = match g.prog.modules[m].parsed.pats[pats[arms_v[0]].to_u64()] {
+                    .Ctor { path, args: _, span: _ } => {
+                        let pc = Vec.with_capacity<str>(path.len())
+                        for k in 0..path.len() { pc.push(path[k].clone()) }
+                        let (_, _, ft) = g.resolve_ctor_layout(pc, scrut_ty)
+                        ft
+                    }
+                    _ => Vec.new<u32>()
+                }
+                let nf = first_ftys.len()
+                let sf_names = Vec.with_capacity<str>(nf)
+                let sf_reprs = Vec.with_capacity<ValRepr>(nf)
+                for k in 0..nf {
+                    let fty = first_ftys[k]
+                    let frepr = if g.is_data_ty(fty) { ValRepr.RawData } else { ValRepr.Native }
+                    let sname = "__sf_${std.text.show(g.env.len())}"
+                    g.push_var(sname, fty, frepr)
+                    sf_names.push(sname)
+                    sf_reprs.push(frepr)
+                }
+                let cur: u32 = 0u32
+                let ti = arms_v.len()
+                while ti > 0u64 {
+                    ti -= 1u64
+                    let ai = arms_v[ti]
+                    let is_last_arm = ti + 1u64 == arms_v.len()
+                    let acopy = match g.prog.modules[m].parsed.pats[pats[ai].to_u64()] {
+                        .Ctor { path: _, args, span: _ } => {
+                            let ac = Vec.with_capacity<u32>(args.len())
+                            for k in 0..args.len() { ac.push(args[k]) }
+                            ac
+                        }
+                        _ => Vec.new<u32>()
+                    }
+                    let work = Vec.with_capacity<PatWork>(nf)
+                    for k in 0..nf {
+                        if k < acopy.len() {
+                            work.push(PatWork { pat: acopy[k], var_name: sf_names[k].clone(), ty: first_ftys[k], repr: sf_reprs[k], mode: .Checked })
+                        }
+                    }
+                    let cont = if is_cps {
+                        PatCont.ExprBodyCps { body: bodies[ai], res_ty, k_ok: k_ok.clone(), k_fail: k_fail.clone() }
+                    } else {
+                        PatCont.ExprBody { body: bodies[ai], res_ty }
+                    }
+                    if is_last_arm {
+                        let (arm_t, _) = g.emit_pat_work(work, 0u64, cont, fb_fail_var, err_msg)?
+                        cur = arm_t
+                    } else {
+                        let next_thunk = g.ast.add_delay(cur)
+                        let lfvar = "__mf_${std.text.show(g.env.len())}"
+                        g.push_var(lfvar, TY_NASH_UNIT, .Native)
+                        let (arm_t, _) = g.emit_pat_work(work, 0u64, cont, lfvar, err_msg)?
+                        g.pop_vars(1u64)
+                        cur = g.ast.add_apply(g.ast.add_lam(arm_t), next_thunk)
+                    }
+                }
+                g.pop_vars(nf)
+                let lam = cur
+                for _ in 0..nf { lam = g.ast.add_lam(lam) }
+                brs.push(lam)
+            }
+        }
+    }
+
+    let res = g.ast.add_case(case_scrut, brs)
+    if extra_scrut_bind {
+        g.pop_vars(2u64) // __ms, __mfb
+        let lam = g.ast.add_lam(g.ast.add_lam(res))
+        return .Some(g.ast.add_apply(g.ast.add_apply(lam, fb_thunk_term), scrut))
+    }
+    if use_shared_fb_thunk {
+        g.pop_vars(1u64) // __mfb
+        res = g.ast.add_apply(g.ast.add_lam(res), fb_thunk_term)
+    }
+    if bound_scrut {
+        g.pop_vars(1u64) // fb_bind_name
+        res = g.ast.add_apply(g.ast.add_lam(res), scrut)
+    }
+    .Some(res)
+}
+
 /// Emit `match` expression using 1-step UPLC 1.2 `case` on `Data` Constr, SOP `constr`, `Bool`, or `Int`!
 priv fn Codegen.emit_match_expr(
     mut g: Codegen,
@@ -6702,117 +7747,29 @@ priv fn Codegen.emit_match_expr(
     res_ty: u32,
     span: Span,
 ) -> (u32, ValRepr) fails { CompileError } {
-    let m = g.mod_idx
     let su = g.prog.types.underlying(scrut_ty)
 
-    // Check if all arms are flat (simple Ctor(var/wildcard) or wildcard/bind) for 1-step UPLC 1.2 `case` jump table!
-    let all_flat = for ai in 0..pats.len() {
-        if !g.pat_is_simple_flat(pats[ai]) {
-            break false
-        }
-    } else {
-        true
-    }
-
-    // Enum or Option match -> UPLC 1.2 1-step `case`!
-    let maybe_num_variants: Option<u64> = if all_flat {
-        match g.prog.types.tys[su.to_u64()] {
-            .Option(_) => .Some(2u64)
-            .Named(did, _) => match g.prog.types.defs[did.to_u64()].kind {
-                .Enum(vars) => .Some(vars.len())
-                _ => .None
-            }
+    // Enum or Option match -> single outer UPLC 1.2 `case` jump table (handles BOTH flat AND nested patterns!)
+    let maybe_num_variants: Option<u64> = match g.prog.types.tys[su.to_u64()] {
+        .Option(_) => .Some(2u64)
+        .Named(did, _) => match g.prog.types.defs[did.to_u64()].kind {
+            .Enum(vars) => .Some(vars.len())
             _ => .None
         }
-    } else {
-        .None
+        _ => .None
     }
 
     match maybe_num_variants {
         .Some(nv) => {
-            let brs = Vec.with_capacity<u32>(nv)
-            for vi in 0..nv {
-                // Find matching arm (exact Ctor tag or wildcard/bind fallback)
-                let matched_arm: u64 = pats.len()
-                let is_fallback = false
-                for ai in 0..pats.len() {
-                    match g.prog.modules[m].parsed.pats[pats[ai].to_u64()] {
-                        .Ctor { path, args: _, span: _ } => {
-                            let pcopy = Vec.with_capacity<str>(path.len())
-                            for k in 0..path.len() { pcopy.push(path[k].clone()) }
-                            let (tag, _, _) = g.resolve_ctor_layout(pcopy, scrut_ty)
-                            if tag == vi {
-                                matched_arm = ai
-                                break
-                            }
-                        }
-                        .Wildcard { span: _ } | .Bind { name: _, ty: _, span: _ } => {
-                            matched_arm = ai
-                            is_fallback = true
-                            break
-                        }
-                        _ => {}
-                    }
-                }
-
-                if matched_arm >= pats.len() {
-                    let err = g.emit_fail("line ${std.text.show(span.line)}: non-exhaustive match")
-                    if scrut_repr == .RawData {
-                        brs.push(g.ast.add_lam(err))
-                    } else {
-                        brs.push(err)
-                    }
-                } else if is_fallback {
-                    let (bt, br) = g.emit_expr(bodies[matched_arm])?
-                    let (bn, _) = g.ensure_native(bt, res_ty, br)
-                    if scrut_repr == .RawData {
-                        brs.push(g.ast.add_lam(bn))
-                    } else {
-                        brs.push(bn)
-                    }
-                } else {
-                    let (acopy, ftys) = match g.prog.modules[m].parsed.pats[pats[matched_arm].to_u64()] {
-                        .Ctor { path, args, span: _ } => {
-                            let pc = Vec.with_capacity<str>(path.len())
-                            for k in 0..path.len() { pc.push(path[k].clone()) }
-                            let ac = Vec.with_capacity<u32>(args.len())
-                            for k in 0..args.len() { ac.push(args[k]) }
-                            let (_, _, ft) = g.resolve_ctor_layout(pc, scrut_ty)
-                            (ac, ft)
-                        }
-                        _ => (Vec.new<u32>(), Vec.new<u32>())
-                    }
-                    if scrut_repr == .RawData {
-                        g.push_var("__mfields", TY_NASH_DATA, .DataElemList)
-                        let fv = g.ast.add_var(1u32)
-                        let bt = g.emit_match_arm_data_fields(acopy, ftys, fv, 0u64, bodies[matched_arm], res_ty)?
-                        g.pop_vars(1u64)
-                        brs.push(g.ast.add_lam(bt))
-                    } else {
-                        let nf = acopy.len()
-                        for k in 0..nf {
-                            let bname = match g.prog.modules[m].parsed.pats[acopy[k].to_u64()] {
-                                .Bind { name, ty: _, span: _ } => name.clone()
-                                _ => "_"
-                            }
-                            let fty = if k < ftys.len() { ftys[k] } else { TY_NASH_DATA }
-                            g.push_var(bname, fty, .Native)
-                        }
-                        let (bt, br) = g.emit_expr(bodies[matched_arm])?
-                        let (bn, _) = g.ensure_native(bt, res_ty, br)
-                        g.pop_vars(nf)
-                        let lam = bn
-                        for _ in 0..nf { lam = g.ast.add_lam(lam) }
-                        brs.push(lam)
-                    }
-                }
+            match g.emit_match_enum_switch(scrut, scrut_ty, scrut_repr, nv, pats, bodies, res_ty, "", "", false, span)? {
+                .Some(t) => return (t, .Native)
+                .None => {}
             }
-            return (g.ast.add_case(scrut, brs), .Native)
         }
         .None => {}
     }
 
-    // General match chain for List (`[]`, `[h, ..t]`), Pair, nested Ctor, Int, Bool, Bytes
+    // General match chain for List (`[]`, `[h, ..t]`), Pair, Int, Bool, Bytes
     g.emit_match_general(scrut, scrut_ty, scrut_repr, pats, bodies, res_ty, "", "", false, span)?
 }
 
@@ -6889,14 +7846,49 @@ priv fn Codegen.emit_query(
             }
             .None => {}
         }
-        let (src_raw, src_r) = g.emit_expr(source)?
-        let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
-        let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
         let (it, ir) = g.emit_expr(by_index)?
         let (idx_nat, _) = g.ensure_native(it, TY_NASH_INT, ir)
         let fail_oob = g.emit_fail("line ${std.text.show(span.line)}: `some ... by idx` out of bounds")
         let fail_pred = g.emit_fail("line ${std.text.show(span.line)}: `some ... by idx` predicate failed")
-        let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+        if g.is_nonneg_int_const(idx_nat) {
+            let (src_raw, src_r) = g.emit_expr(source)?
+            let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
+            let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+            let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+            g.push_var(var_name, elem_ty, elem_repr)
+            g.push_var("__tl", src_ty, list_repr)
+            let (pt, pr) = g.emit_expr(predicate)?
+            let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
+            let elem_v = g.ast.add_var(2u32)
+            let body = g.emit_case_bool(pb, fail_pred, elem_v)
+            g.pop_vars(2u64)
+            let cons_lam = g.ast.add_lam(g.ast.add_lam(body))
+            return (g.emit_case_list(dropped, cons_lam, fail_oob), elem_repr)
+        }
+        if g.is_var_term(idx_nat) {
+            let (src_raw, src_r) = g.emit_expr(source)?
+            let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
+            let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+            let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+            g.push_var(var_name, elem_ty, elem_repr)
+            g.push_var("__tl", src_ty, list_repr)
+            let (pt, pr) = g.emit_expr(predicate)?
+            let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
+            let elem_v = g.ast.add_var(2u32)
+            let body = g.emit_case_bool(pb, fail_pred, elem_v)
+            g.pop_vars(2u64)
+            let cons_lam = g.ast.add_lam(g.ast.add_lam(body))
+            let lookup = g.emit_case_list(dropped, cons_lam, fail_oob)
+            let is_neg = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, idx_nat, g.emit_int(0i64))
+            let fail_neg = g.emit_fail("line ${std.text.show(span.line)}: `some ... by idx` negative index")
+            return (g.emit_case_bool(is_neg, lookup, fail_neg), elem_repr)
+        }
+        let idx_vname = "__by_idx_${std.text.show(g.env.len())}"
+        g.push_var(idx_vname, TY_NASH_INT, .Native)
+        let (src_raw, src_r) = g.emit_expr(source)?
+        let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
+        let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+        let dropped = g.emit_app2(uplc.BI_DROP_LIST, g.env_var(idx_vname), src_list)
         g.push_var(var_name, elem_ty, elem_repr)
         g.push_var("__tl", src_ty, list_repr)
         let (pt, pr) = g.emit_expr(predicate)?
@@ -6905,35 +7897,57 @@ priv fn Codegen.emit_query(
         let body = g.emit_case_bool(pb, fail_pred, elem_v)
         g.pop_vars(2u64)
         let cons_lam = g.ast.add_lam(g.ast.add_lam(body))
-        return (g.emit_case_list(dropped, cons_lam, fail_oob), elem_repr)
+        let lookup = g.emit_case_list(dropped, cons_lam, fail_oob)
+        let is_neg = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, g.env_var(idx_vname), g.emit_int(0i64))
+        let fail_neg = g.emit_fail("line ${std.text.show(span.line)}: `some ... by idx` negative index")
+        let guarded = g.emit_case_bool(is_neg, lookup, fail_neg)
+        g.pop_vars(1u64)
+        return (g.ast.add_apply(g.ast.add_lam(guarded), idx_nat), elem_repr)
+    }
+
+    let licm_inits = Vec.new<u32>()
+    let licm_n_env: u64 = 0u64
+    let licm_n_hoist: u64 = 0u64
+    if g.opts.enable_egraph {
+        let licm_cands = Vec.new<u32>()
+        g.collect_licm_cands(predicate, var_name, acc_name, "", mut licm_cands)
+        g.collect_licm_cands(body_expr, var_name, acc_name, "", mut licm_cands)
+        if !licm_cands.is_empty() {
+            let (inits, ne, nh) = g.push_licm_bindings(licm_cands.view_of())?
+            licm_inits = move inits
+            licm_n_env = ne
+            licm_n_hoist = nh
+        }
     }
 
     let (src_raw, src_r) = g.emit_expr(source)?
     let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
     let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
 
-    // 2. Linear `some x in xs where P`
-    if kind == .Some {
+    let (loop_res, out_repr): (u32, ValRepr) = if kind == .Some {
+        // 2. Linear `some x in xs where P`
         let fail_none = g.emit_fail("line ${std.text.show(span.line)}: `some` matched zero elements")
         g.push_var("__f", TY_NASH_UNIT, .Native)
         g.push_var("__l", src_ty, list_repr)
+        let el_slot = g.env.len()
         g.push_var(var_name, elem_ty, elem_repr)
         g.push_var("__tl", src_ty, list_repr)
+        let (el_inits, el_ne, el_nh) = g.push_elem_cse_bindings(var_name, el_slot, predicate, NO_NODE)?
+        let s = el_ne.to_u32()
         let (pt, pr) = g.emit_expr(predicate)?
         let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
-        let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(4u32), g.ast.add_var(4u32)), g.ast.add_var(1u32))
-        let cons_body = g.emit_case_bool(pb, rec, g.ast.add_var(2u32))
+        let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(4u32 + s), g.ast.add_var(4u32 + s)), g.ast.add_var(1u32 + s))
+        let raw_cons = g.emit_case_bool(pb, rec, g.ast.add_var(2u32 + s))
+        let cons_body = g.pop_and_wrap_hoisted(raw_cons, el_inits.view_of(), el_ne, el_nh)
         g.pop_vars(2u64)
         let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
         let loop_body = g.emit_case_list(g.ast.add_var(1u32), cons_lam, fail_none)
         g.pop_vars(2u64)
         let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
         let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
-        return (g.ast.add_apply(g.ast.add_apply(fix, loop_fn), src_list), elem_repr)
-    }
-
-    // 3. Uniqueness `only x in xs where P` (fails if 0 OR >= 2 match — zero Option allocation!)
-    if kind == .Only {
+        (g.ast.add_apply(g.ast.add_apply(fix, loop_fn), src_list), elem_repr)
+    } else if kind == .Only {
+        // 3. Uniqueness `only x in xs where P` (fails if 0 OR >= 2 match — zero Option allocation!)
         let fail_none = g.emit_fail("line ${std.text.show(span.line)}: `only` matched zero elements")
         let fail_dup = g.emit_fail("line ${std.text.show(span.line)}: `only` matched more than once")
         // Loop state: (f, l, found: Bool, winner: elem)
@@ -6942,18 +7956,22 @@ priv fn Codegen.emit_query(
         g.push_var("__found", TY_NASH_BOOL, .Native)
         g.push_var("__win", elem_ty, elem_repr)
         let nil_br = g.emit_case_bool(g.ast.add_var(2u32), fail_none, g.ast.add_var(1u32))
+        let el_slot = g.env.len()
         g.push_var(var_name, elem_ty, elem_repr)
         g.push_var("__tl", src_ty, list_repr)
+        let (el_inits, el_ne, el_nh) = g.push_elem_cse_bindings(var_name, el_slot, predicate, NO_NODE)?
+        let s = el_ne.to_u32()
         let (pt, pr) = g.emit_expr(predicate)?
         let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
         // P == false: f f tl found win
-        let f_no = g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32))
-        let r_no = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(f_no, g.ast.add_var(1u32)), g.ast.add_var(4u32)), g.ast.add_var(3u32))
+        let f_no = g.ast.add_apply(g.ast.add_var(6u32 + s), g.ast.add_var(6u32 + s))
+        let r_no = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(f_no, g.ast.add_var(1u32 + s)), g.ast.add_var(4u32 + s)), g.ast.add_var(3u32 + s))
         // P == true: case found [ f f tl true el, fail_dup ]
-        let f_yes = g.ast.add_apply(g.ast.add_var(6u32), g.ast.add_var(6u32))
-        let r_yes = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(f_yes, g.ast.add_var(1u32)), g.emit_bool(true)), g.ast.add_var(2u32))
-        let yes_br = g.emit_case_bool(g.ast.add_var(4u32), r_yes, fail_dup)
-        let cons_body = g.emit_case_bool(pb, r_no, yes_br)
+        let f_yes = g.ast.add_apply(g.ast.add_var(6u32 + s), g.ast.add_var(6u32 + s))
+        let r_yes = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(f_yes, g.ast.add_var(1u32 + s)), g.emit_bool(true)), g.ast.add_var(2u32 + s))
+        let yes_br = g.emit_case_bool(g.ast.add_var(4u32 + s), r_yes, fail_dup)
+        let raw_cons = g.emit_case_bool(pb, r_no, yes_br)
+        let cons_body = g.pop_and_wrap_hoisted(raw_cons, el_inits.view_of(), el_ne, el_nh)
         g.pop_vars(2u64)
         let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
         let loop_body = g.emit_case_list(g.ast.add_var(3u32), cons_lam, nil_br)
@@ -6967,41 +7985,44 @@ priv fn Codegen.emit_query(
             ),
             g.emit_unit(),
         )
-        return (res, elem_repr)
-    }
-
-    // 4. `all x in xs: P` and `none x in xs where P` -> short-circuit straight to `(error)`!
-    if kind == .All || kind == .None {
+        (res, elem_repr)
+    } else if kind == .All || kind == .None {
+        // 4. `all x in xs: P` and `none x in xs where P` -> short-circuit straight to `(error)`!
         let fail_q = g.emit_fail("line ${std.text.show(span.line)}: quantifier failed")
         g.push_var("__f", TY_NASH_UNIT, .Native)
         g.push_var("__l", src_ty, list_repr)
+        let el_slot = g.env.len()
         g.push_var(var_name, elem_ty, elem_repr)
         g.push_var("__tl", src_ty, list_repr)
+        let (el_inits, el_ne, el_nh) = g.push_elem_cse_bindings(var_name, el_slot, predicate, NO_NODE)?
+        let s = el_ne.to_u32()
         let (pt, pr) = g.emit_expr(predicate)?
         let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
-        let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(4u32), g.ast.add_var(4u32)), g.ast.add_var(1u32))
-        let cons_body = if kind == .All {
+        let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_var(4u32 + s), g.ast.add_var(4u32 + s)), g.ast.add_var(1u32 + s))
+        let raw_cons = if kind == .All {
             g.emit_case_bool(pb, fail_q, rec)
         } else {
             g.emit_case_bool(pb, rec, fail_q)
         }
+        let cons_body = g.pop_and_wrap_hoisted(raw_cons, el_inits.view_of(), el_ne, el_nh)
         g.pop_vars(2u64)
         let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
         let loop_body = g.emit_case_list(g.ast.add_var(1u32), cons_lam, g.emit_unit())
         g.pop_vars(2u64)
         let loop_fn = g.ast.add_lam(g.ast.add_lam(loop_body))
         let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
-        return (g.ast.add_apply(g.ast.add_apply(fix, loop_fn), src_list), .Native)
-    }
-
-    // 5. `sum expr for x in xs [where P]` and `count x in xs [where P]`
-    if kind == .Sum || kind == .Count {
+        (g.ast.add_apply(g.ast.add_apply(fix, loop_fn), src_list), .Native)
+    } else if kind == .Sum || kind == .Count {
+        // 5. `sum expr for x in xs [where P]` and `count x in xs [where P]`
         g.push_var("__f", TY_NASH_UNIT, .Native)
         g.push_var("__l", src_ty, list_repr)
         g.push_var("__acc", TY_NASH_INT, .Native)
         let nil_br = g.ast.add_var(1u32)
+        let el_slot = g.env.len()
         g.push_var(var_name, elem_ty, elem_repr)
         g.push_var("__tl", src_ty, list_repr)
+        let (el_inits, el_ne, el_nh) = g.push_elem_cse_bindings(var_name, el_slot, predicate, body_expr)?
+        let s = el_ne.to_u32()
         let delta = if kind == .Count {
             g.emit_int(1i64)
         } else {
@@ -7009,7 +8030,7 @@ priv fn Codegen.emit_query(
             let (bn, _) = g.ensure_native(bt, TY_NASH_INT, br)
             bn
         }
-        let acc_v = g.ast.add_var(3u32)
+        let acc_v = g.ast.add_var(3u32 + s)
         let added = g.emit_app2(uplc.BI_ADD_INTEGER, acc_v, delta)
         let next_acc = if predicate == NO_NODE {
             added
@@ -7018,42 +8039,92 @@ priv fn Codegen.emit_query(
             let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
             g.emit_case_bool(pb, acc_v, added)
         }
-        let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_var(5u32), g.ast.add_var(5u32)), g.ast.add_var(1u32)), next_acc)
+        let raw_rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_var(5u32 + s), g.ast.add_var(5u32 + s)), g.ast.add_var(1u32 + s)), next_acc)
+        let rec = g.pop_and_wrap_hoisted(raw_rec, el_inits.view_of(), el_ne, el_nh)
         g.pop_vars(2u64)
         let cons_lam = g.ast.add_lam(g.ast.add_lam(rec))
         let loop_body = g.emit_case_list(g.ast.add_var(2u32), cons_lam, nil_br)
         g.pop_vars(3u64)
         let loop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(loop_body)))
         let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
-        return (g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(fix, loop_fn), src_list), g.emit_int(0i64)), .Native)
+        (g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(fix, loop_fn), src_list), g.emit_int(0i64)), .Native)
+    } else {
+        // 6. `fold init with acc, x in xs [where P]: step`
+        let (init_t, init_r) = g.emit_expr(init_expr)?
+        let (init_n, _) = g.ensure_native(init_t, res_ty, init_r)
+        g.push_var("__f", TY_NASH_UNIT, .Native)
+        g.push_var("__l", src_ty, list_repr)
+        g.push_var(acc_name, res_ty, .Native)
+        let nil_br = g.ast.add_var(1u32)
+        let el_slot = g.env.len()
+        g.push_var(var_name, elem_ty, elem_repr)
+        g.push_var("__tl", src_ty, list_repr)
+        let (el_inits, el_ne, el_nh) = g.push_elem_cse_bindings(var_name, el_slot, predicate, body_expr)?
+        let s = el_ne.to_u32()
+        let (st, sr) = g.emit_expr(body_expr)?
+        let (sn, _) = g.ensure_native(st, res_ty, sr)
+        let next_acc = if predicate == NO_NODE {
+            sn
+        } else {
+            let (pt, pr) = g.emit_expr(predicate)?
+            let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
+            g.emit_case_bool(pb, g.ast.add_var(3u32 + s), sn)
+        }
+        let raw_rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_var(5u32 + s), g.ast.add_var(5u32 + s)), g.ast.add_var(1u32 + s)), next_acc)
+        let rec = g.pop_and_wrap_hoisted(raw_rec, el_inits.view_of(), el_ne, el_nh)
+        g.pop_vars(2u64)
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(rec))
+        let loop_body = g.emit_case_list(g.ast.add_var(2u32), cons_lam, nil_br)
+        g.pop_vars(3u64)
+        let loop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(loop_body)))
+        let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
+        (g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(fix, loop_fn), src_list), init_n), .Native)
     }
 
-    // 6. `fold init with acc, x in xs [where P]: step`
-    let (init_t, init_r) = g.emit_expr(init_expr)?
-    let (init_n, _) = g.ensure_native(init_t, res_ty, init_r)
-    g.push_var("__f", TY_NASH_UNIT, .Native)
-    g.push_var("__l", src_ty, list_repr)
-    g.push_var(acc_name, res_ty, .Native)
-    let nil_br = g.ast.add_var(1u32)
-    g.push_var(var_name, elem_ty, elem_repr)
-    g.push_var("__tl", src_ty, list_repr)
-    let (st, sr) = g.emit_expr(body_expr)?
-    let (sn, _) = g.ensure_native(st, res_ty, sr)
-    let next_acc = if predicate == NO_NODE {
-        sn
-    } else {
-        let (pt, pr) = g.emit_expr(predicate)?
-        let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
-        g.emit_case_bool(pb, g.ast.add_var(3u32), sn)
+    (g.pop_and_wrap_hoisted(loop_res, licm_inits.view_of(), licm_n_env, licm_n_hoist), out_repr)
+}
+
+/// Hoist repeated unconditional per-element field projections inside an unfused query loop's `cons` branch.
+priv fn Codegen.push_elem_cse_bindings(
+    mut g: Codegen,
+    el_var: str,
+    el_slot: u64,
+    predicate: u32,
+    body_expr: u32,
+) -> (Vec<u32>, u64, u64) fails { CompileError } {
+    let inits = Vec.new<u32>()
+    let n_env: u64 = 0u64
+    let n_hoist: u64 = 0u64
+    if !g.opts.enable_egraph {
+        return (inits, 0u64, 0u64)
     }
-    let rec = g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(g.ast.add_var(5u32), g.ast.add_var(5u32)), g.ast.add_var(1u32)), next_acc)
-    g.pop_vars(2u64)
-    let cons_lam = g.ast.add_lam(g.ast.add_lam(rec))
-    let loop_body = g.emit_case_list(g.ast.add_var(2u32), cons_lam, nil_br)
-    g.pop_vars(3u64)
-    let loop_fn = g.ast.add_lam(g.ast.add_lam(g.ast.add_lam(loop_body)))
-    let fix = g.ast.add_lam(g.ast.add_apply(g.ast.add_var(1u32), g.ast.add_var(1u32)))
-    (g.ast.add_apply(g.ast.add_apply(g.ast.add_apply(fix, loop_fn), src_list), init_n), .Native)
+    let m = g.mod_idx
+    let cands = Vec.new<ElemFieldCand>()
+    g.collect_elem_field_cands(predicate, el_var, "", true, mut cands)
+    g.collect_elem_field_cands(body_expr, el_var, "", predicate == NO_NODE, mut cands)
+    for fi in 0..cands.len() {
+        if cands[fi].count >= 2u32 && cands[fi].uncond && cands[fi].el1_expr != NO_NODE {
+            let e1 = cands[fi].el1_expr
+            let fty = g.prog.modules[m].expr_meta[e1.to_u64()].ty
+            let (ft, fr) = g.emit_expr(e1)?
+            let hid = g.hoisted_seq
+            g.hoisted_seq += 1u32
+            let bname = "__elf_${std.text.show(hid)}"
+            g.push_var(bname, fty, fr)
+            g.hoisted_exprs.push(HoistedExprEntry {
+                mod_idx: m,
+                src_expr: e1,
+                root_var: el_var.clone(),
+                root_env_slot: el_slot,
+                bound_var: bname,
+                bound_repr: fr,
+            })
+            inits.push(ft)
+            n_env += 1u64
+            n_hoist += 1u64
+        }
+    }
+    (inits, n_env, n_hoist)
 }
 
 // ---------------------------------------------------------------------------
@@ -8862,30 +9933,56 @@ priv fn Codegen.emit_cps(
                             g.ast.add_apply(g.ast.add_lam(bounds_chk), i_nat)
                         }
                         .None => {
-                            let (t_raw, t_r) = g.emit_expr(target)?
-                            let (ln, lr) = g.ensure_native(t_raw, tty, t_r)
-                            let er = if lr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
-                            let dropped = g.emit_app2(uplc.BI_DROP_LIST, i_nat, ln)
-                            let fail_oob = g.emit_cps_fail(eff_fail)
-                            // Check i < 0 -> fail_oob, else case (dropList i list) [λhd tl. ok, fail_oob]
-                            g.push_var("__idx_hd", elem_ty, er)
-                            g.push_var("__idx_tl", tty, lr)
-                            let (hd_n, _) = g.ensure_native(g.ast.add_var(2u32), elem_ty, er)
-                            let ok_t = g.emit_cps_ok(eff_ok, hd_n)
-                            let cons_body = if guard != NO_NODE {
-                                let (gt, gr) = g.emit_expr(guard)?
-                                let (gb, _) = g.ensure_native(gt, TY_NASH_BOOL, gr)
-                                let gfail = g.emit_cps_fail(eff_fail)
-                                g.emit_case_bool(gb, gfail, ok_t)
+                            if g.is_nonneg_int_const(i_nat) {
+                                let (t_raw, t_r) = g.emit_expr(target)?
+                                let (ln, lr) = g.ensure_native(t_raw, tty, t_r)
+                                let er = if lr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+                                let dropped = g.emit_app2(uplc.BI_DROP_LIST, i_nat, ln)
+                                let fail_oob = g.emit_cps_fail(eff_fail)
+                                g.push_var("__idx_hd", elem_ty, er)
+                                g.push_var("__idx_tl", tty, lr)
+                                let (hd_n, _) = g.ensure_native(g.ast.add_var(2u32), elem_ty, er)
+                                let ok_t = g.emit_cps_ok(eff_ok, hd_n)
+                                let cons_body = if guard != NO_NODE {
+                                    let (gt, gr) = g.emit_expr(guard)?
+                                    let (gb, _) = g.ensure_native(gt, TY_NASH_BOOL, gr)
+                                    let gfail = g.emit_cps_fail(eff_fail)
+                                    g.emit_case_bool(gb, gfail, ok_t)
+                                } else {
+                                    ok_t
+                                }
+                                g.pop_vars(2u64)
+                                let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+                                g.emit_case_list(dropped, cons_lam, fail_oob)
                             } else {
-                                ok_t
+                                let idx_vname = "__cps_idx_${std.text.show(g.env.len())}"
+                                g.push_var(idx_vname, TY_NASH_INT, .Native)
+                                let (t_raw, t_r) = g.emit_expr(target)?
+                                let (ln, lr) = g.ensure_native(t_raw, tty, t_r)
+                                let er = if lr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+                                let dropped = g.emit_app2(uplc.BI_DROP_LIST, g.env_var(idx_vname), ln)
+                                let fail_oob = g.emit_cps_fail(eff_fail)
+                                g.push_var("__idx_hd", elem_ty, er)
+                                g.push_var("__idx_tl", tty, lr)
+                                let (hd_n, _) = g.ensure_native(g.ast.add_var(2u32), elem_ty, er)
+                                let ok_t = g.emit_cps_ok(eff_ok, hd_n)
+                                let cons_body = if guard != NO_NODE {
+                                    let (gt, gr) = g.emit_expr(guard)?
+                                    let (gb, _) = g.ensure_native(gt, TY_NASH_BOOL, gr)
+                                    let gfail = g.emit_cps_fail(eff_fail)
+                                    g.emit_case_bool(gb, gfail, ok_t)
+                                } else {
+                                    ok_t
+                                }
+                                g.pop_vars(2u64)
+                                let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
+                                let list_lookup = g.emit_case_list(dropped, cons_lam, fail_oob)
+                                let neg_chk = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, g.env_var(idx_vname), g.emit_int(0i64))
+                                let fail_neg = g.emit_cps_fail(eff_fail)
+                                let guarded = g.emit_case_bool(neg_chk, list_lookup, fail_neg)
+                                g.pop_vars(1u64)
+                                g.ast.add_apply(g.ast.add_lam(guarded), i_nat)
                             }
-                            g.pop_vars(2u64)
-                            let cons_lam = g.ast.add_lam(g.ast.add_lam(cons_body))
-                            let list_lookup = g.emit_case_list(dropped, cons_lam, fail_oob)
-                            let neg_chk = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, i_nat, g.emit_int(0i64))
-                            let fail_neg = g.emit_cps_fail(eff_fail)
-                            g.emit_case_bool(neg_chk, list_lookup, fail_neg)
                         }
                     }
                 }
@@ -9643,17 +10740,6 @@ priv fn Codegen.emit_match_cps(
 ) -> u32 fails { CompileError } {
     let m = g.mod_idx
     let su = g.prog.types.underlying(scrut_ty)
-    let all_flat = for ai in 0..pats.len() {
-        if !g.pat_is_simple_flat(pats[ai]) {
-            break false
-        }
-    } else {
-        true
-    }
-    if !all_flat {
-        let (t, _) = g.emit_match_general(scrut, scrut_ty, scrut_repr, pats, bodies, res_ty, k_ok, k_fail, true, span)?
-        return t
-    }
     let maybe_num_variants: Option<u64> = match g.prog.types.tys[su.to_u64()] {
         .Option(_) => .Some(2u64)
         .Named(did, _) => match g.prog.types.defs[did.to_u64()].kind {
@@ -9665,87 +10751,24 @@ priv fn Codegen.emit_match_cps(
 
     match maybe_num_variants {
         .Some(nv) => {
-            let brs = Vec.with_capacity<u32>(nv)
-            for vi in 0..nv {
-                let matched_arm: u64 = pats.len()
-                let is_fallback = false
-                for ai in 0..pats.len() {
-                    match g.prog.modules[m].parsed.pats[pats[ai].to_u64()] {
-                        .Ctor { path, args: _, span: _ } => {
-                            let pcopy = Vec.with_capacity<str>(path.len())
-                            for k in 0..path.len() { pcopy.push(path[k].clone()) }
-                            let (tag, _, _) = g.resolve_ctor_layout(pcopy, scrut_ty)
-                            if tag == vi {
-                                matched_arm = ai
-                                break
-                            }
-                        }
-                        .Wildcard { span: _ } | .Bind { name: _, ty: _, span: _ } => {
-                            matched_arm = ai
-                            is_fallback = true
-                            break
-                        }
-                        _ => {}
-                    }
-                }
-                if matched_arm >= pats.len() {
-                    if scrut_repr == .RawData {
-                        g.push_var("_", TY_NASH_DATA, .DataElemList)
-                        let err = g.emit_cps_fail(k_fail)
-                        g.pop_vars(1u64)
-                        brs.push(g.ast.add_lam(err))
-                    } else {
-                        brs.push(g.emit_cps_fail(k_fail))
-                    }
-                } else if is_fallback {
-                    if scrut_repr == .RawData {
-                        g.push_var("_", TY_NASH_DATA, .DataElemList)
-                        let bt = g.emit_cps(bodies[matched_arm], k_ok, k_fail, res_ty)?
-                        g.pop_vars(1u64)
-                        brs.push(g.ast.add_lam(bt))
-                    } else {
-                        let bt = g.emit_cps(bodies[matched_arm], k_ok, k_fail, res_ty)?
-                        brs.push(bt)
-                    }
-                } else {
-                    let (acopy, ftys) = match g.prog.modules[m].parsed.pats[pats[matched_arm].to_u64()] {
-                        .Ctor { path, args, span: _ } => {
-                            let pc = Vec.with_capacity<str>(path.len())
-                            for k in 0..path.len() { pc.push(path[k].clone()) }
-                            let ac = Vec.with_capacity<u32>(args.len())
-                            for k in 0..args.len() { ac.push(args[k]) }
-                            let (_, _, ft) = g.resolve_ctor_layout(pc, scrut_ty)
-                            (ac, ft)
-                        }
-                        _ => (Vec.new<u32>(), Vec.new<u32>())
-                    }
-                    if scrut_repr == .RawData {
-                        g.push_var("__mfields", TY_NASH_DATA, .DataElemList)
-                        let fv = g.ast.add_var(1u32)
-                        let bt = g.emit_match_arm_data_fields_cps(acopy, ftys, fv, 0u64, bodies[matched_arm], res_ty, k_ok, k_fail)?
-                        g.pop_vars(1u64)
-                        brs.push(g.ast.add_lam(bt))
-                    } else {
-                        let nf = acopy.len()
-                        for k in 0..nf {
-                            let bname = match g.prog.modules[m].parsed.pats[acopy[k].to_u64()] {
-                                .Bind { name, ty: _, span: _ } => name.clone()
-                                _ => "_"
-                            }
-                            let fty = if k < ftys.len() { ftys[k] } else { TY_NASH_DATA }
-                            g.push_var(bname, fty, .Native)
-                        }
-                        let bt = g.emit_cps(bodies[matched_arm], k_ok, k_fail, res_ty)?
-                        g.pop_vars(nf)
-                        let lam = bt
-                        for _ in 0..nf { lam = g.ast.add_lam(lam) }
-                        brs.push(lam)
-                    }
-                }
+            match g.emit_match_enum_switch(scrut, scrut_ty, scrut_repr, nv, pats, bodies, res_ty, k_ok, k_fail, true, span)? {
+                .Some(t) => return t
+                .None => {}
             }
-            return g.ast.add_case(scrut, brs)
         }
         .None => {}
+    }
+
+    let all_flat = for ai in 0..pats.len() {
+        if !g.pat_is_simple_flat(pats[ai]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if !all_flat {
+        let (t, _) = g.emit_match_general(scrut, scrut_ty, scrut_repr, pats, bodies, res_ty, k_ok, k_fail, true, span)?
+        return t
     }
 
     let (sn, _) = g.ensure_native(scrut, scrut_ty, scrut_repr)
@@ -9870,13 +10893,33 @@ priv fn Codegen.emit_query_cps(
             }
             .None => {}
         }
+        let (it, ir) = g.emit_expr(by_index)?
+        let (idx_nat, _) = g.ensure_native(it, TY_NASH_INT, ir)
+        if g.is_nonneg_int_const(idx_nat) {
+            let (src_raw, src_r) = g.emit_expr(source)?
+            let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
+            let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+            let fail_oob = g.emit_cps_fail(k_fail)
+            let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+            g.push_var(var_name, elem_ty, elem_repr)
+            g.push_var("__tl", src_ty, list_repr)
+            let (pt, pr) = g.emit_expr(predicate)?
+            let (pb, _) = g.ensure_native(pt, TY_NASH_BOOL, pr)
+            let (elem_n, _) = g.ensure_native(g.ast.add_var(2u32), elem_ty, elem_repr)
+            let ok_t = g.emit_cps_ok(k_ok, elem_n)
+            let fail_pred = g.emit_cps_fail(k_fail)
+            let body = g.emit_case_bool(pb, fail_pred, ok_t)
+            g.pop_vars(2u64)
+            let cons_lam = g.ast.add_lam(g.ast.add_lam(body))
+            return g.emit_case_list(dropped, cons_lam, fail_oob)
+        }
+        let idx_vname = "__cps_by_idx_${std.text.show(g.env.len())}"
+        g.push_var(idx_vname, TY_NASH_INT, .Native)
         let (src_raw, src_r) = g.emit_expr(source)?
         let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
         let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
-        let (it, ir) = g.emit_expr(by_index)?
-        let (idx_nat, _) = g.ensure_native(it, TY_NASH_INT, ir)
         let fail_oob = g.emit_cps_fail(k_fail)
-        let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+        let dropped = g.emit_app2(uplc.BI_DROP_LIST, g.env_var(idx_vname), src_list)
         g.push_var(var_name, elem_ty, elem_repr)
         g.push_var("__tl", src_ty, list_repr)
         let (pt, pr) = g.emit_expr(predicate)?
@@ -9887,7 +10930,12 @@ priv fn Codegen.emit_query_cps(
         let body = g.emit_case_bool(pb, fail_pred, ok_t)
         g.pop_vars(2u64)
         let cons_lam = g.ast.add_lam(g.ast.add_lam(body))
-        return g.emit_case_list(dropped, cons_lam, fail_oob)
+        let lookup = g.emit_case_list(dropped, cons_lam, fail_oob)
+        let is_neg = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, g.env_var(idx_vname), g.emit_int(0i64))
+        let fail_neg = g.emit_cps_fail(k_fail)
+        let guarded = g.emit_case_bool(is_neg, lookup, fail_neg)
+        g.pop_vars(1u64)
+        return g.ast.add_apply(g.ast.add_lam(guarded), idx_nat)
     }
 
     let (src_raw, src_r) = g.emit_expr(source)?
@@ -10121,6 +11169,8 @@ priv fn Codegen.emit_fn_specialized_in(
     }
     let saved_hoisted = move g.hoisted_arrays
     g.hoisted_arrays = Vec.new<HoistedArrayEntry>()
+    let saved_hoisted_exprs = move g.hoisted_exprs
+    g.hoisted_exprs = Vec.new<HoistedExprEntry>()
     let spec_key = (target_mod << 32u64) | fn_idx.to_u64()
     g.fn_spec_stack.push(spec_key)
     let bound_vids = Vec.new<u32>()
@@ -10146,6 +11196,7 @@ priv fn Codegen.emit_fn_specialized_in(
         g.fn_spec_stack.truncate(g.fn_spec_stack.len() - 1u64)
     }
     g.hoisted_arrays = move saved_hoisted
+    g.hoisted_exprs = move saved_hoisted_exprs
     while !saved_env.is_empty() {
         let ent = saved_env.pop() catch { NotFound => break }
         g.env.push(ent)
@@ -10256,6 +11307,7 @@ priv fn Codegen.compile_dep_script_bytes(mut g: Codegen, target_mod: u64, script
     let saved_hoisted_cnt = g.hoisted_array_count
     let saved_hoisted_seq = g.hoisted_seq
     let saved_hoisted_arrs = move g.hoisted_arrays
+    let saved_hoisted_exprs = move g.hoisted_exprs
     let saved_opts = g.opts
 
     let dep_opts = saved_opts
@@ -10271,6 +11323,7 @@ priv fn Codegen.compile_dep_script_bytes(mut g: Codegen, target_mod: u64, script
     g.hoisted_array_count = 0u32
     g.hoisted_seq = 0u32
     g.hoisted_arrays = Vec.new<HoistedArrayEntry>()
+    g.hoisted_exprs = Vec.new<HoistedExprEntry>()
 
     let dep_root = g.emit_script_lambda_in(target_mod, script_idx) catch {
         e => {
@@ -10284,6 +11337,7 @@ priv fn Codegen.compile_dep_script_bytes(mut g: Codegen, target_mod: u64, script
             g.hoisted_array_count = saved_hoisted_cnt
             g.hoisted_seq = saved_hoisted_seq
             g.hoisted_arrays = move saved_hoisted_arrs
+            g.hoisted_exprs = move saved_hoisted_exprs
             fail e
         }
     }
@@ -10304,6 +11358,7 @@ priv fn Codegen.compile_dep_script_bytes(mut g: Codegen, target_mod: u64, script
     g.hoisted_array_count = saved_hoisted_cnt
     g.hoisted_seq = saved_hoisted_seq
     g.hoisted_arrays = move saved_hoisted_arrs
+    g.hoisted_exprs = move saved_hoisted_exprs
 
     let dep_art = finalize_artifact(sname, move dep_ast, move dep_arena, dep_opts, dep_fused, dep_hoisted)?
     let out = dep_art.flat_bytes.clone()
@@ -10420,6 +11475,7 @@ priv fn Codegen.new_state(move prog: CheckedProgram, mod_idx: u64, opts: Codegen
         hoisted_array_count: 0u32,
         hoisted_seq: 0u32,
         hoisted_arrays: Vec.new<HoistedArrayEntry>(),
+        hoisted_exprs: Vec.new<HoistedExprEntry>(),
         cost_model: uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA),
         script_stack: Vec.with_capacity<str>(8),
         script_bytes_cache: Map.new<str, Vec<u8>>(),
@@ -10456,6 +11512,7 @@ pub fn compile_all_scripts(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<
             g.hoisted_array_count = 0u32
             g.hoisted_seq = 0u32
             g.hoisted_arrays.clear()
+            g.hoisted_exprs.clear()
             let root = g.emit_script_lambda(si.to_u32())?
             if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
             g.ast.root = root
@@ -10497,6 +11554,7 @@ pub fn compile_all_scripts_cached(
             g.hoisted_array_count = 0u32
             g.hoisted_seq = 0u32
             g.hoisted_arrays.clear()
+            g.hoisted_exprs.clear()
             let root = g.emit_script_lambda(si.to_u32())?
             if !g.script_stack.is_empty() { g.script_stack.truncate(g.script_stack.len() - 1u64) }
             g.ast.root = root
@@ -10538,6 +11596,7 @@ pub fn compile_all_tests(move prog: CheckedProgram, opts: CodegenOpts) -> Vec<Co
             g.hoisted_array_count = 0u32
             g.hoisted_seq = 0u32
             g.hoisted_arrays.clear()
+            g.hoisted_exprs.clear()
             g.pending_prof_end = ""
             g.pending_prof_end_cps = ""
             g.pending_prof_restore_kfail = ""
@@ -10581,6 +11640,7 @@ pub fn compile_all_tests_cached(
             g.hoisted_array_count = 0u32
             g.hoisted_seq = 0u32
             g.hoisted_arrays.clear()
+            g.hoisted_exprs.clear()
             g.pending_prof_end = ""
             g.pending_prof_end_cps = ""
             g.pending_prof_restore_kfail = ""
@@ -10640,6 +11700,7 @@ pub fn compile_all_fuzzes(
             g.hoisted_array_count = 0u32
             g.hoisted_seq = 0u32
             g.hoisted_arrays.clear()
+            g.hoisted_exprs.clear()
             g.fuzz_mode = true
             for pi in 0..np {
                 g.push_var(pnames[pi].clone(), ptys[pi], .RawData)

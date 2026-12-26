@@ -3132,27 +3132,29 @@ script uses_ext(seller: Address, ctx: ScriptContext):
 }
 
 test "milestone4: cost-driven listToArray hoisting lowers multi-lookup scripts, preserves DataElemList & CPS bounds, and saves ExBudget" {
-    // 1. Verify Plutus V4 CostModel decisions directly
+    // 1. Verify recalibrated Plutus V4 CostModel decisions directly (post-bare-unListData-hoist comparison)
     let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
     // k == 1 never hoists
-    assert(!should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 1u32, list_len_est: 8i64, is_field_proj: true, is_cps: false }))
-    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 1u32, list_len_est: 8i64, is_field_proj: false, is_cps: false }))
-    // k >= 2 field projection (`tx.outputs`) hoists under Budget, Balanced, and Size (and CPS!)
-    assert(should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: true, is_cps: false }))
-    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: true, is_cps: false }))
-    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: true, is_cps: false }))
-    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: true, is_cps: true }))
-    // Bare local var: hoists at k == 2 under Budget/Balanced, requires k >= 3 under Size
-    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: false, is_cps: false }))
-    assert(!should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 2u32, list_len_est: 8i64, is_field_proj: false, is_cps: false }))
-    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 3u32, list_len_est: 8i64, is_field_proj: false, is_cps: false }))
-    // Verify real Plutus V4 cost model predicts strictly lower CPU & Mem for 3 lookups on 16-element field projection!
+    assert(!should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 1u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
+    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 1u32, list_len_est: 12i64, is_field_proj: false, is_cps: false }))
+    // k == 2: bare unListData + guarded dropList wins under Budget & Balanced; Size hoists listToArray to avoid duplicating `< 0` + dropList
+    assert(!should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
+    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
+    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
+    // k == 3 direct: listToArray beats guarded dropList under Balanced & Size (saving ~1,300 Mem & fee-weighted ExUnits!)
+    assert(should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 3u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
+    assert(should_hoist_list_to_array(cm, .Size, HoistCostQuery { lookup_count: 3u32, list_len_est: 12i64, is_field_proj: false, is_cps: false }))
+    // Higher k (e.g. k == 5): listToArray decisively beats guarded dropList even under Budget!
+    assert(should_hoist_list_to_array(cm, .Budget, HoistCostQuery { lookup_count: 5u32, list_len_est: 12i64, is_field_proj: true, is_cps: false }))
+    // CPS: bare unListData + guarded dropList beats listToArray + lengthOfArray + 2-sided bounds checks
+    assert(!should_hoist_list_to_array(cm, .Balanced, HoistCostQuery { lookup_count: 2u32, list_len_est: 12i64, is_field_proj: true, is_cps: true }))
+    // Verify real Plutus V4 cost model predicts strictly lower Mem and fee-weighted score for k == 3 on 16-element list!
     let (h_cpu, h_mem, d_cpu, d_mem) = estimate_hoist_vs_droplist(
         cm,
         HoistCostQuery { lookup_count: 3u32, list_len_est: 16i64, is_field_proj: true, is_cps: false },
     )
-    assert(h_cpu < d_cpu)
     assert(h_mem < d_mem)
+    assert(h_cpu + h_mem * 800i64 < d_cpu + d_mem * 800i64)
 
     // 2. Single lookup (k == 1) MUST NOT hoist
     let single_src = "import (
@@ -3187,15 +3189,17 @@ script three_outputs(i: Int, j: Int, k: Int, ctx: ScriptContext):
     assert a.address == b.address
     assert a.value[#\"\", #\"\"] + b.value[#\"\", #\"\"] + c.value[#\"\", #\"\"] >= 3_000_000
 
-script two_some_by(i: Int, j: Int, ctx: ScriptContext):
+script three_some_by(i: Int, j: Int, k: Int, ctx: ScriptContext):
     let tx = ctx.tx
     assert some o1 in tx.outputs by i where o1.value[#\"\", #\"\"] >= 1_000_000
     assert some o2 in tx.outputs by j where o2.value[#\"\", #\"\"] >= 1_000_000
+    assert some o3 in tx.outputs by k where o3.value[#\"\", #\"\"] >= 1_000_000
 
-script list_int_multi(xs: List<Int>, i: Int, j: Int):
+script list_int_multi(xs: List<Int>, i: Int, j: Int, k: Int):
     let a = xs[i]
     let b = xs[j]
-    assert a + b == 50
+    let c = xs[k]
+    assert a + b + c == 90
 
 test \"hoisted DataElemList, List<Int>, some..by, and CPS out-of-bounds safety\":
     let addr = address.from_pub_key(PubKeyHash(#aa01))
@@ -3220,20 +3224,21 @@ test \"hoisted DataElemList, List<Int>, some..by, and CPS out-of-bounds safety\"
     }
     let ctx = mock.spend_ctx(tx16, data.int(0), data.int(0))
     assert holds(three_outputs(4, 9, 14, ctx))
-    assert holds(two_some_by(5, 13, ctx))
+    assert holds(three_some_by(5, 10, 13, ctx))
     -- CPS bounds safety: out-of-bounds positive and negative indices cleanly fail into `holds(...) == false`!
     assert not holds(three_outputs(1, 2, 99, ctx))
     assert not holds(three_outputs(-1, 2, 3, ctx))
-    assert not holds(two_some_by(2, 99, ctx))
-    assert not holds(two_some_by(-1, 2, ctx))
+    assert not holds(three_some_by(2, 5, 99, ctx))
+    assert not holds(three_some_by(-1, 2, 5, ctx))
     -- Local List<Int> hoisting
-    assert holds(list_int_multi([10, 20, 30, 40], 1, 2))
-    assert not holds(list_int_multi([10, 20, 30, 40], 1, 99))
+    assert holds(list_int_multi([10, 20, 30, 40], 1, 2, 3))
+    assert not holds(list_int_multi([10, 20, 30, 40], 1, 2, 99))
+    assert not holds(list_int_multi([10, 20, 30, 40], -1, 2, 3))
 "
     let arts_opt = compile_source_scripts(multi_src, CodegenOpts.release_balanced())?
     let arts_unopt = compile_source_scripts(multi_src, CodegenOpts.release_unoptimized())?
     assert(arts_opt.len() == 3u64)
-    // All 3 multi-lookup scripts hoisted `listToArray`!
+    // All 3 k == 3 multi-lookup scripts hoisted `listToArray`!
     assert(arts_opt[0].hoisted_arrays >= 1u32)
     assert(arts_opt[0].opt_stats.hoisted_arrays >= 1u32)
     assert(arts_opt[1].hoisted_arrays >= 1u32)
@@ -3291,3 +3296,279 @@ test \"bench 3 dynamic lookups on 16-output tx\":
     assert(res_hoisted[0].cpu < res_unhoisted[0].cpu)
     assert(res_hoisted[0].mem < res_unhoisted[0].mem)
 }
+
+priv fn eval_direct_script_passes(flat: [u8], args: [u32], mut arena: uplc.VmArena) -> bool fails { uplc.FlatError, uplc.EvalError } {
+    let ast = uplc.flat_decode(flat, mut arena, true)?
+    let root = ast.root
+    for i in 0..args.len() {
+        let c = ast.add_const(uplc.Val.from_data(args[i]))
+        root = ast.add_apply(root, c)
+    }
+    ast.root = root
+    let cm = uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA)
+    let budget = uplc.ExBudget { cpu: 10_000_000_000i64, mem: 14_000_000i64 }
+    provide { uplc.PureCrypto } {
+        let ev = uplc.run_ir_with_model(uplc.compile_ir(ast, false), mut arena, budget, cm) catch {
+            uplc.EvalError.ErrorTerm
+            | uplc.EvalError.EmptyList
+            | uplc.EvalError.InvalidDataVariant
+            | uplc.EvalError.InvalidConstrTag
+            | uplc.EvalError.CaseBranchOutOfBounds(_)
+            | uplc.EvalError.NonFunctionalApplication
+            | uplc.EvalError.OutOfBudget => return false
+            _ => ?
+        }
+        ev.value.tag() == uplc.VAL_UNIT
+    }
+}
+
+test "p0 regression: 2-constructor 0-arity enum let? decode under balanced/budget/size (Rule 4d soundness)" {
+    let src = "import (
+    cardano/address.{PubKeyHash},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/mock,
+    data,
+)
+
+pub type VestingAction:
+    Claim
+    Reclaim
+
+script vesting_enum(owner: PubKeyHash, beneficiary: PubKeyHash, ctx: ScriptContext):
+    let? ScriptInfo::Spending(_, _) = ctx.info
+    let? action: VestingAction = ctx.redeemer
+    match action:
+        VestingAction::Claim ->
+            assert beneficiary in ctx.tx.signatories
+        VestingAction::Reclaim ->
+            assert owner in ctx.tx.signatories
+
+test \"vesting 2-ctor 0-arity enum positive and negative\":
+    let owner = PubKeyHash(#aa01)
+    let ben = PubKeyHash(#bb02)
+    let tx_ben = mock.tx() { signatories: [ben] }
+    let tx_own = mock.tx() { signatories: [owner] }
+    let tx_none = mock.tx() { signatories: [] }
+    -- Positive cases
+    assert holds(vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(0, []))))
+    assert holds(vesting_enum(owner, ben, mock.spend_ctx(tx_own, data.int(0), data.constr(1, []))))
+    -- Negative cases: wrong signer, invalid tag, non-empty fields, non-constr Data
+    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_none, data.int(0), data.constr(0, []))))
+    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_none, data.int(0), data.constr(1, []))))
+    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(2, []))))
+    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.constr(0, [data.int(1)]))))
+    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_own, data.int(0), data.constr(1, [data.int(1)]))))
+    assert not holds(vesting_enum(owner, ben, mock.spend_ctx(tx_ben, data.int(0), data.int(0))))
+"
+    // Must pass under ALL 3 optimization profiles (balanced, budget, size) — previously crashed with CaseOnNonConstr!
+    let profiles = [
+        CodegenOpts { release: true, profile: .Balanced, enable_egraph: true },
+        CodegenOpts { release: true, profile: .Budget, enable_egraph: true },
+        CodegenOpts { release: true, profile: .Size, enable_egraph: true },
+    ]
+    for pi in 0..profiles.len() {
+        let res = run_source_tests(src, profiles[pi])?
+        assert(res.len() == 1u64 && res[0].passed)
+
+        // Also run the compiled direct-mode script directly on Claim, Reclaim, and invalid tag/arity!
+        let arts = compile_source_scripts(src, profiles[pi])?
+        assert(arts.len() == 1u64)
+        let arena = uplc.VmArena.new()
+        let own_d = arena.mk_data_bytes([0xAAu8, 0x01u8])
+        let ben_d = arena.mk_data_bytes([0xBBu8, 0x02u8])
+        let sigs_ben = arena.mk_data_list([ben_d])
+        let sigs_own = arena.mk_data_list([own_d])
+        let empty_list = arena.mk_data_list(Vec.new<u32>())
+        let empty_map = arena.mk_data_map(Vec.new<u32>())
+        let none_d = arena.mk_data_constr(1u64, Vec.new<u32>())
+        let tx_ben = arena.mk_data_constr(0u64, [
+            empty_list, empty_list, empty_list, arena.mk_data_i64(200_000i64),
+            empty_map, empty_list, empty_map, empty_list, sigs_ben,
+            empty_map, empty_map, arena.mk_data_bytes([0x01u8]), empty_map, empty_list, none_d, none_d,
+        ])
+        let tx_own = arena.mk_data_constr(0u64, [
+            empty_list, empty_list, empty_list, arena.mk_data_i64(200_000i64),
+            empty_map, empty_list, empty_map, empty_list, sigs_own,
+            empty_map, empty_map, arena.mk_data_bytes([0x01u8]), empty_map, empty_list, none_d, none_d,
+        ])
+        let oref_d = arena.mk_data_constr(0u64, [arena.mk_data_bytes([0x01u8]), arena.mk_data_i64(0i64)])
+        let info_d = arena.mk_data_constr(1u64, [oref_d, none_d])
+        let ctx_claim_ok = arena.mk_data_constr(0u64, [tx_ben, arena.mk_data_constr(0u64, Vec.new<u32>()), info_d])
+        let ctx_reclaim_ok = arena.mk_data_constr(0u64, [tx_own, arena.mk_data_constr(1u64, Vec.new<u32>()), info_d])
+        let ctx_bad_arity = arena.mk_data_constr(0u64, [tx_ben, arena.mk_data_constr(0u64, [arena.mk_data_i64(7i64)]), info_d])
+        let ctx_bad_tag = arena.mk_data_constr(0u64, [tx_ben, arena.mk_data_constr(2u64, Vec.new<u32>()), info_d])
+
+        let flat = arts[0].flat_bytes.view_of()
+        assert(eval_direct_script_passes(flat, [own_d, ben_d, ctx_claim_ok], mut arena)?)
+        assert(eval_direct_script_passes(flat, [own_d, ben_d, ctx_reclaim_ok], mut arena)?)
+        assert(!eval_direct_script_passes(flat, [own_d, ben_d, ctx_bad_arity], mut arena)?)
+        assert(!eval_direct_script_passes(flat, [own_d, ben_d, ctx_bad_tag], mut arena)?)
+    }
+}
+
+test "p0 security: negative index never aliases index 0 in direct or CPS mode when outputs[0] satisfies predicate" {
+    let src = "import (
+    cardano/address,
+    cardano/address.{PubKeyHash},
+    cardano/assets,
+    cardano/context.{ScriptContext},
+    cardano/mock,
+    data,
+)
+
+script claim_by_idx(idx: Int, ctx: ScriptContext):
+    assert some out in ctx.tx.outputs by idx where out.value[#\"\", #\"\"] >= 5_000_000
+
+script direct_index(xs: List<Int>, idx: Int):
+    let x = xs[idx]
+    assert x == 100
+
+test \"negative index rejected even when element 0 satisfies predicate\":
+    let addr = address.from_pub_key(PubKeyHash(#aa01))
+    let good_out = mock.output(addr, assets.lovelace(5_000_000))
+    let bad_out = mock.output(addr, assets.lovelace(1_000_000))
+    -- outputs[0] WOULD satisfy the predicate!
+    let tx = mock.tx() { outputs: [good_out, bad_out] }
+    let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
+    assert holds(claim_by_idx(0, ctx))
+    assert not holds(claim_by_idx(-1, ctx))
+    assert not holds(claim_by_idx(-99, ctx))
+    assert holds(direct_index([100, 200], 0))
+    assert not holds(direct_index([100, 200], -1))
+    assert not holds(direct_index([100, 200], -5))
+"
+    let t_res = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(t_res.len() == 1u64 && t_res[0].passed)
+
+    // Also invoke the compiled direct-mode scripts directly (non-CPS!) with idx = 0 (pass) and idx = -1 (MUST fail!)
+    let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
+    assert(arts.len() == 2u64)
+
+    let arena = uplc.VmArena.new()
+    let xs_d = arena.mk_data_list([arena.mk_data_i64(100i64), arena.mk_data_i64(200i64)])
+    let idx0_d = arena.mk_data_i64(0i64)
+    let idxn1_d = arena.mk_data_i64(-1i64)
+    assert(eval_direct_script_passes(arts[1].flat_bytes.view_of(), [xs_d, idx0_d], mut arena)?)
+    assert(!eval_direct_script_passes(arts[1].flat_bytes.view_of(), [xs_d, idxn1_d], mut arena)?)
+
+    let empty_bs = arena.mk_data_bytes(Vec.new<u8>())
+    let inner_val = arena.mk_data_map([empty_bs, arena.mk_data_i64(5_000_000i64)])
+    let val_d = arena.mk_data_map([empty_bs, inner_val])
+    let none_d = arena.mk_data_constr(1u64, Vec.new<u32>())
+    let addr_d = arena.mk_data_constr(0u64, [arena.mk_data_constr(0u64, [arena.mk_data_bytes([0xAAu8])]), none_d])
+    let good_out_d = arena.mk_data_constr(0u64, [addr_d, val_d, arena.mk_data_constr(0u64, Vec.new<u32>()), none_d])
+    let empty_list = arena.mk_data_list(Vec.new<u32>())
+    let empty_map = arena.mk_data_map(Vec.new<u32>())
+    let tx_d = arena.mk_data_constr(0u64, [
+        empty_list, empty_list, arena.mk_data_list([good_out_d]), arena.mk_data_i64(200_000i64),
+        empty_map, empty_list, empty_map, empty_list, empty_list,
+        empty_map, empty_map, arena.mk_data_bytes([0x01u8]), empty_map, empty_list, none_d, none_d,
+    ])
+    let ctx_d = arena.mk_data_constr(0u64, [tx_d, arena.mk_data_i64(0i64), arena.mk_data_constr(0u64, [empty_bs])])
+    assert(eval_direct_script_passes(arts[0].flat_bytes.view_of(), [idx0_d, ctx_d], mut arena)?)
+    assert(!eval_direct_script_passes(arts[0].flat_bytes.view_of(), [idxn1_d, ctx_d], mut arena)?)
+}
+
+test "p1+p2 optimizer wins: unBData/unIData eq, query LICM + per-element CSE, -O size <= -O balanced, single-switch nested match" {
+    // 1. Native unBData+equalsByteString / unIData+equalsInteger in `in`, `==`, `map.get`, `map.has`
+    let eq_src = "import (
+    cardano/address.{PubKeyHash},
+    map,
+)
+
+script fast_eq_script(k: PubKeyHash, ks: List<PubKeyHash>, m_bs: Map<PubKeyHash, Int>, m_i: Map<Int, Int>, ki: Int):
+    assert k in ks
+    assert map.has(k, m_bs)
+    let? v1 = map.get(k, m_bs)
+    let? v2 = map.get(ki, m_i)
+    assert v1 == v2
+"
+    let eq_arts = compile_source_scripts(eq_src, CodegenOpts.release_balanced())?
+    assert(eq_arts.len() == 1u64)
+    let has_eq_data = false
+    let has_eq_bs = false
+    let has_eq_int = false
+    for ti in 0..eq_arts[0].ast.terms.len() {
+        let node = eq_arts[0].ast.terms[ti]
+        if node.tag == uplc.TERM_BUILTIN {
+            let b = node.a.to_u8()
+            if b == uplc.BI_EQUALS_DATA { has_eq_data = true }
+            if b == uplc.BI_EQUALS_BYTESTRING { has_eq_bs = true }
+            if b == uplc.BI_EQUALS_INTEGER { has_eq_int = true }
+        }
+    }
+    // Zero `equalsData` emitted for Int / Bytes / PubKeyHash!
+    assert(!has_eq_data)
+    assert(has_eq_bs)
+    assert(has_eq_int)
+
+    // 2. Single-switch nested pattern matching (1 outer `case`, 0 `delay` on trivial `fail()` fallback, AND non-trivial fallback!)
+    let match_src = "import (
+    cardano/address.{Credential, PubKeyHash},
+    cardano/certificate.{Certificate, DRep, DRepCredential, Delegatee},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/mock,
+    data,
+)
+
+pub type Inner:
+    A(x: Int)
+    B(y: Int)
+
+pub type Outer:
+    Wrap(inner: Inner)
+    Plain(v: Int)
+    Empty
+
+fn classify(o: Outer) -> Int:
+    match o:
+        Outer::Wrap(Inner::A(x)) -> x + 10
+        Outer::Wrap(Inner::B(y)) -> y + 20
+        Outer::Plain(v) -> v
+        _ -> 999
+
+script cert_switch(ctx: ScriptContext):
+    let? ScriptInfo::Certifying(_, cert) = ctx.info
+    match cert:
+        Certificate::DelegStaking(_, Delegatee::Vote(DRep::Registered(_))) -> ()
+        Certificate::RegDRep(_, deposit) ->
+            assert deposit > 0
+        _ -> fail()
+
+test \"single-switch nested match direct, multi-arm, and fallback\":
+    assert classify(Outer::Wrap(Inner::A(5))) == 15
+    assert classify(Outer::Wrap(Inner::B(5))) == 25
+    assert classify(Outer::Plain(7)) == 7
+    assert classify(Outer::Empty) == 999
+    let cred = Credential::PubKey(PubKeyHash(#aa01))
+    let drep_cred = DRepCredential(cred)
+    let tx = mock.tx()
+    let ok_deleg = Certificate::DelegStaking(cred, Delegatee::Vote(DRep::Registered(drep_cred)))
+    let bad_deleg = Certificate::DelegStaking(cred, Delegatee::Vote(DRep::AlwaysAbstain))
+    let ok_reg = Certificate::RegDRep(drep_cred, 500)
+    let bad_reg = Certificate::RegDRep(drep_cred, 0)
+    assert holds(cert_switch(mock.cert_ctx(tx, 0, ok_deleg, data.int(0))))
+    assert not holds(cert_switch(mock.cert_ctx(tx, 0, bad_deleg, data.int(0))))
+    assert holds(cert_switch(mock.cert_ctx(tx, 0, ok_reg, data.int(0))))
+    assert not holds(cert_switch(mock.cert_ctx(tx, 0, bad_reg, data.int(0))))
+"
+    let m_res = run_source_tests(match_src, CodegenOpts.release_balanced())?
+    assert(m_res.len() == 1u64 && m_res[0].passed)
+    let m_arts = compile_source_scripts(match_src, CodegenOpts.release_balanced())?
+    assert(m_arts.len() == 1u64)
+    // Verify `cert_switch` emits ZERO `delay` nodes (no sequential fallback chain!) and only ONE 11-branch `case`!
+    let delay_cnt: u32 = 0u32
+    let case11_cnt: u32 = 0u32
+    for ti in 0..m_arts[0].ast.terms.len() {
+        let node = m_arts[0].ast.terms[ti]
+        if node.tag == uplc.TERM_DELAY { delay_cnt += 1u32 }
+        if node.tag == uplc.TERM_CASE && node.aux16 == 11u16 { case11_cnt += 1u32 }
+    }
+    assert(delay_cnt == 0u32)
+    assert(case11_cnt == 1u32)
+
+    // 3. `-O size` Flat bytes MUST be <= `-O balanced` Flat bytes!
+    let size_art = compile_source_scripts(match_src, CodegenOpts { release: true, profile: .Size, enable_egraph: true })?
+    assert(size_art[0].flat_bytes.len() <= m_arts[0].flat_bytes.len())
+}
+

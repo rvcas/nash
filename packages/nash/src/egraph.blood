@@ -1300,6 +1300,118 @@ priv fn count_closed_uses(
     }
 }
 
+/// Count actual post-hoist uses of every e-class in `hoist_set` starting at `cid`,
+/// stopping recursion at any hoisted boundary so inner defs are counted only once per def!
+priv fn count_hoist_uses_in(
+    eg: SlottedEGraph,
+    choices: [ExtractChoice],
+    cid: u32,
+    hoist_set: Set<u32>,
+    mut counts: Vec<u32>,
+    depth: u32,
+) {
+    if depth > 256u32 {
+        return
+    }
+    let root = eg.find_id(cid)
+    let r = root.to_u64()
+    if hoist_set.contains(root) {
+        counts[r] += 1u32
+        return
+    }
+    count_hoist_uses_children(eg, choices, root, hoist_set, mut counts, depth)
+}
+
+priv fn count_hoist_uses_children(
+    eg: SlottedEGraph,
+    choices: [ExtractChoice],
+    root: u32,
+    hoist_set: Set<u32>,
+    mut counts: Vec<u32>,
+    depth: u32,
+) {
+    let r = root.to_u64()
+    let ni = choices[r].best_node_idx
+    if ni == EG_NONE {
+        return
+    }
+    match eg.classes[r].nodes[ni.to_u64()] {
+        .Var(_) | .Const(_) | .Builtin(_) | .Error => {}
+        .Delay(a) | .Force(a) | .Lam(_, a) => {
+            count_hoist_uses_in(eg, choices, a.id, hoist_set, mut counts, depth + 1u32)
+        }
+        .Apply(f, x) => {
+            count_hoist_uses_in(eg, choices, f.id, hoist_set, mut counts, depth + 1u32)
+            count_hoist_uses_in(eg, choices, x.id, hoist_set, mut counts, depth + 1u32)
+        }
+        .Constr(_, fs) => {
+            for i in 0..fs.len() {
+                count_hoist_uses_in(eg, choices, fs[i].id, hoist_set, mut counts, depth + 1u32)
+            }
+        }
+        .Case(sc, brs) => {
+            count_hoist_uses_in(eg, choices, sc.id, hoist_set, mut counts, depth + 1u32)
+            for i in 0..brs.len() {
+                count_hoist_uses_in(eg, choices, brs[i].id, hoist_set, mut counts, depth + 1u32)
+            }
+        }
+    }
+}
+
+/// Compute effective Flat bits of `root` given that any OTHER e-class in `hoist_set`
+/// will be referenced as a 12-bit `Var`.
+priv fn eff_hoist_bits(
+    eg: SlottedEGraph,
+    arena: uplc.VmArena,
+    cm: uplc.CostModel,
+    profile: OptimizeProfile,
+    choices: [ExtractChoice],
+    cid: u32,
+    self_root: u32,
+    hoist_set: Set<u32>,
+    depth: u32,
+) -> u64 {
+    if depth > 64u32 {
+        return 12u64
+    }
+    let root = eg.find_id(cid)
+    if root != self_root && hoist_set.contains(root) {
+        return 12u64
+    }
+    let r = root.to_u64()
+    let ni = choices[r].best_node_idx
+    if ni == EG_NONE {
+        return 4u64
+    }
+    let node = eg.classes[r].nodes[ni.to_u64()]
+    let (_, self_b) = enode_step_cost(eg, arena, cm, profile, node)
+    match node {
+        .Var(_) | .Const(_) | .Builtin(_) | .Error => self_b
+        .Delay(a) | .Force(a) | .Lam(_, a) => {
+            self_b + eff_hoist_bits(eg, arena, cm, profile, choices, a.id, self_root, hoist_set, depth + 1u32)
+        }
+        .Apply(f, x) => {
+            self_b
+                + eff_hoist_bits(eg, arena, cm, profile, choices, f.id, self_root, hoist_set, depth + 1u32)
+                + eff_hoist_bits(eg, arena, cm, profile, choices, x.id, self_root, hoist_set, depth + 1u32)
+        }
+        .Constr(_, fs) => {
+            let sum = self_b
+            for i in 0..fs.len() {
+                sum += eff_hoist_bits(eg, arena, cm, profile, choices, fs[i].id, self_root, hoist_set, depth + 1u32)
+            }
+            sum
+        }
+        .Case(sc, brs) => {
+            let sum = self_b + eff_hoist_bits(eg, arena, cm, profile, choices, sc.id, self_root, hoist_set, depth + 1u32)
+            for i in 0..brs.len() {
+                sum += eff_hoist_bits(eg, arena, cm, profile, choices, brs[i].id, self_root, hoist_set, depth + 1u32)
+            }
+            sum
+        }
+    }
+}
+
 /// Extract the optimal UPLC 1.2 `ProgramAst` from the saturated Slotted E-Graph using `CostModel`
 /// + automatic closed-eclass CSE hoisting when profitable under `profile`!
 /// Returns `(optimized_ast, hoisted_cse_count)`.
@@ -1318,12 +1430,14 @@ pub fn SlottedEGraph.extract_to_uplc(
     count_closed_uses(eg, choices, root_f.id, mut counts, 0u32)
 
     // Pick closed (0-slot), CBV-pure e-classes referenced >= 2 times whose Flat bit savings beat hoisting overhead!
+    // Never hoist tiny terms like `(lam v0 [v0 v0])` (32 bits) whose lam+app+var overhead exceeds inline cost.
     let min_bits: u64 = match profile {
-        .Size => 32u64
+        .Size => 44u64
         .Balanced => 56u64
         .Budget => 128u64
     }
-    let hoisted_ids = Vec.new<u32>()
+    let cand_ids = Vec.new<u32>()
+    let hoist_set = Set.new<u32>()
     for cid in 0..nc {
         if eg.uf[cid].parent == cid.to_u32()
             && cid.to_u32() != root_f.id
@@ -1332,8 +1446,65 @@ pub fn SlottedEGraph.extract_to_uplc(
             && counts[cid] >= 2u32
             && choices[cid].flat_bits >= min_bits
         {
-            hoisted_ids.push(cid.to_u32())
+            cand_ids.push(cid.to_u32())
+            hoist_set.insert(cid.to_u32())
         }
+    }
+
+    // Iteratively prune any hoisted candidate whose ACTUAL post-hoist reference count drops < 2
+    // or whose effective Flat-bit saving (after sharing earlier hoisted defs) is non-positive!
+    let prune_iter: u32 = 0u32
+    while prune_iter < 8u32 && !hoist_set.is_empty() {
+        prune_iter += 1u32
+        for i in 0..nc { counts[i] = 0u32 }
+        count_hoist_uses_in(eg, choices, root_f.id, hoist_set, mut counts, 0u32)
+        for i in 0..cand_ids.len() {
+            let h = cand_ids[i]
+            if hoist_set.contains(h) {
+                count_hoist_uses_children(eg, choices, h, hoist_set, mut counts, 0u32)
+            }
+        }
+        let pruned = false
+        for i in 0..cand_ids.len() {
+            let h = cand_ids[i]
+            if !hoist_set.contains(h) {
+                continue
+            }
+            let k = counts[h.to_u64()]
+            let eff_b = eff_hoist_bits(eg, arena, cm, profile, choices, h, h, hoist_set, 0u32)
+            let saves_bits = k >= 2u32
+                && eff_b >= min_bits
+                && (k.to_u64() - 1u64) * eff_b > k.to_u64() * 14u64 + 18u64
+            if !saves_bits {
+                hoist_set.remove(h)
+                pruned = true
+            }
+        }
+        if !pruned {
+            break
+        }
+    }
+
+    let hoisted_ids = Vec.new<u32>()
+    for i in 0..cand_ids.len() {
+        if hoist_set.contains(cand_ids[i]) {
+            hoisted_ids.push(cand_ids[i])
+        }
+    }
+    // Sort surviving hoisted e-classes by ascending `flat_bits` (topological order: any strict subterm
+    // appears before its enclosing superterm so later hoisted definitions reuse earlier hoisted bindings!).
+    let si: u64 = 1u64
+    while si < hoisted_ids.len() {
+        let sj = si
+        while sj > 0u64
+            && choices[hoisted_ids[sj - 1u64].to_u64()].flat_bits > choices[hoisted_ids[sj].to_u64()].flat_bits
+        {
+            let tmp = hoisted_ids[sj - 1u64]
+            hoisted_ids[sj - 1u64] = hoisted_ids[sj]
+            hoisted_ids[sj] = tmp
+            sj -= 1u64
+        }
+        si += 1u64
     }
 
     let ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
@@ -1341,14 +1512,12 @@ pub fn SlottedEGraph.extract_to_uplc(
     let hoisted_terms = Vec.with_capacity<u32>(hoisted_ids.len())
     let slot_env = Vec.with_capacity<u32>(32)
 
-    // Emit each hoisted pure value in outer scope (0 free slots!), bind a synthetic slot for it
+    // Emit each hoisted pure value incrementally so later defs reuse earlier hoisted bindings!
     let synth_base: u32 = 1_000_000u32
     for i in 0..hoisted_ids.len() {
         let hcid = hoisted_ids[i]
-        let empty_hoist = Map.new<u32, u32>()
-        let empty_env = Vec.new<u32>()
         let h_applied = AppliedId { id: hcid, map: SlotMap.empty() }
-        let h_term = emit_extracted(eg, choices, h_applied, empty_hoist, mut empty_env, mut ast)
+        let h_term = emit_extracted(eg, choices, h_applied, hoisted_slot_map, mut slot_env, mut ast)
         hoisted_terms.push(h_term)
         let s = synth_base + i.to_u32()
         hoisted_slot_map.insert(hcid, s)
@@ -1357,13 +1526,12 @@ pub fn SlottedEGraph.extract_to_uplc(
 
     let body_tid = emit_extracted(eg, choices, root_f, hoisted_slot_map, mut slot_env, mut ast)
 
-    // Wrap `(λh0 ... λhk. body) t0 ... tk`
+    // Wrap as nested lets `(λh0. (λh1. ... (λhk. body) tk ...) t1) t0` so each t_i sees h_0..h_{i-1}!
     let wrapped = body_tid
-    for _ in 0..hoisted_terms.len() {
-        wrapped = ast.add_lam(wrapped)
-    }
-    for i in 0..hoisted_terms.len() {
-        wrapped = ast.add_apply(wrapped, hoisted_terms[i])
+    let wi = hoisted_terms.len()
+    while wi > 0u64 {
+        wi -= 1u64
+        wrapped = ast.add_apply(ast.add_lam(wrapped), hoisted_terms[wi])
     }
     ast.root = wrapped
     (ast, hoisted_terms.len().to_u32())
