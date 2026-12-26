@@ -3572,3 +3572,109 @@ test \"single-switch nested match direct, multi-arm, and fallback\":
     assert(size_art[0].flat_bytes.len() <= m_arts[0].flat_bytes.len())
 }
 
+test "let? record field reuse and short-circuit assert some by idx" {
+    let src = "import (
+    cardano/address,
+    cardano/address.{Address, PubKeyHash},
+    cardano/assets,
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/mock,
+    data,
+)
+
+type SmallRec:
+    a: Int
+    b: Int
+    c: Int
+    d: Int
+
+type BigRec:
+    f0: Int
+    f1: Int
+    f2: Int
+    f3: Int
+    f4: Int
+    f5: Int
+    f6: Int
+    f7: Int
+
+script check_small(raw: Data):
+    let? r: SmallRec = raw
+    assert r.a + r.b + r.c + r.d == 10
+    assert r == r
+
+script check_big(raw: Data):
+    let? b: BigRec = raw
+    assert b.f0 == 1 and b.f7 == 8
+
+script check_short_circuit(target: Address, min_amt: Int, idx: Int, ctx: ScriptContext):
+    let out = 999
+    assert some out in ctx.tx.outputs by idx where
+        out.address == target and
+        out.value[#\"\", #\"\"] >= min_amt
+    assert out == 999
+
+test \"peeled let? record fields, large record reuse, and short-circuit assert some by idx\":
+    let good_small = data.to_data(SmallRec { a: 1, b: 2, c: 3, d: 4 })
+    let short_small = data.constr(0, [data.int(1), data.int(2), data.int(3)])
+    let long_small = data.constr(0, [data.int(1), data.int(2), data.int(3), data.int(4), data.int(5)])
+    let wrong_tag = data.constr(1, [data.int(1), data.int(2), data.int(3), data.int(4)])
+    assert holds(check_small(good_small))
+    assert not holds(check_small(short_small))
+    assert not holds(check_small(long_small))
+    assert not holds(check_small(wrong_tag))
+
+    let good_big = data.to_data(BigRec { f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8 })
+    let bad_big = data.constr(0, [data.int(1), data.int(2), data.int(3), data.int(4), data.int(5), data.int(6), data.int(7)])
+    assert holds(check_big(good_big))
+    assert not holds(check_big(bad_big))
+
+    let addr = address.from_pub_key(PubKeyHash(#aa01))
+    let other = address.from_pub_key(PubKeyHash(#bb02))
+    let o0 = mock.output(addr, assets.lovelace(5_000_000))
+    let o1 = mock.output(other, assets.lovelace(5_000_000))
+    let tx = mock.tx() { outputs: [o0, o1] }
+    let ctx = mock.spend_ctx(tx, data.int(0), data.int(0))
+    assert holds(check_short_circuit(addr, 5_000_000, 0, ctx))
+    assert not holds(check_short_circuit(addr, 6_000_000, 0, ctx))
+    assert not holds(check_short_circuit(addr, 5_000_000, 1, ctx))
+    assert not holds(check_short_circuit(addr, 5_000_000, -1, ctx))
+"
+    let t_res = run_source_tests(src, CodegenOpts.release_balanced())?
+    assert(t_res.len() == 1u64 && t_res[0].passed)
+
+    let arts = compile_source_scripts(src, CodegenOpts.release_balanced())?
+    assert(arts.len() == 3u64)
+
+    // `check_small`: 4-field `let?` peels directly with ZERO `dropList` and only 1 `case Data`!
+    let drop_cnt: u32 = 0u32
+    let case1_cnt: u32 = 0u32
+    for ti in 0..arts[0].ast.terms.len() {
+        let node = arts[0].ast.terms[ti]
+        if node.tag == uplc.TERM_BUILTIN && node.a.to_u8() == uplc.BI_DROP_LIST { drop_cnt += 1u32 }
+        if node.tag == uplc.TERM_CASE && node.aux16 == 1u16 { case1_cnt += 1u32 }
+    }
+    assert(drop_cnt == 0u32)
+    assert(case1_cnt == 1u32)
+
+    // `check_big`: 8-field `let?` reuses `__cf` and `__chd` -> still only 1 `case Data`!
+    let big_case1: u32 = 0u32
+    for ti in 0..arts[1].ast.terms.len() {
+        let node = arts[1].ast.terms[ti]
+        if node.tag == uplc.TERM_CASE && node.aux16 == 1u16 { big_case1 += 1u32 }
+    }
+    assert(big_case1 == 1u32)
+
+    // `check_short_circuit`: `assert some ... by idx where A and B` emits ZERO `(con bool False)`!
+    let false_cnt: u32 = 0u32
+    let false_v = uplc.Val.from_bool(false)
+    for ti in 0..arts[2].ast.terms.len() {
+        let node = arts[2].ast.terms[ti]
+        if node.tag == uplc.TERM_CONST && arts[2].ast.consts[node.a.to_u64()] == false_v {
+            false_cnt += 1u32
+        }
+    }
+    assert(false_cnt == 0u32)
+}
+
+

@@ -83,6 +83,18 @@ priv struct HoistedExprEntry {
     pub bound_repr: ValRepr,
 }
 
+/// Active validated `RawData` record fields from `let? datum: T = raw`, allowing subsequent
+/// `datum.field` accesses to reuse the unpacked fields (zero `case datum`, zero `dropList`).
+priv struct ValidatedRecordEntry {
+    pub mod_idx: u64,
+    pub var_name: str,
+    pub env_slot: u64,
+    pub fields_var: str,
+    pub peeled_vars: Vec<str>,
+    pub last_field_var: str,
+    pub nf: u64,
+}
+
 /// Lowering & UPLC 1.2 code generator backed directly by `uplc.ProgramAst` + `uplc.VmArena`.
 priv struct Codegen {
     pub prog: CheckedProgram,
@@ -96,6 +108,7 @@ priv struct Codegen {
     pub hoisted_seq: u32,
     pub hoisted_arrays: Vec<HoistedArrayEntry>,
     pub hoisted_exprs: Vec<HoistedExprEntry>,
+    pub validated_records: Vec<ValidatedRecordEntry>,
     pub cost_model: uplc.CostModel,
     /// Active stack of `module::script` keys currently compiling (static cycle detection for `script_bytes`).
     pub script_stack: Vec<str>,
@@ -2101,9 +2114,86 @@ priv fn Codegen.emit_bind_tail(
     }
 }
 
+/// Look up an active `ValidatedRecordEntry` for `var_name` matching both current module and exact `g.env` slot.
+priv fn Codegen.lookup_validated_record(g: Codegen, name: str) -> Option<u64> {
+    let slot = match g.env_slot_of(name) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let i = g.validated_records.len()
+    while i > 0u64 {
+        i -= 1u64
+        if g.validated_records[i].mod_idx == g.mod_idx
+            && g.validated_records[i].var_name == name
+            && g.validated_records[i].env_slot == slot
+        {
+            match g.env_slot_of(g.validated_records[i].fields_var) {
+                .Some(_) => return .Some(i)
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+/// Recursively peel `nf` (1..=6) fields from `fields_var` using 1-step UPLC 1.2 `case_list`
+/// (verifying exact arity with zero `dropList`), registering all peeled field vars in `validated_records`
+/// for the duration of `tail`.
+priv fn Codegen.emit_peel_record_fields(
+    mut g: Codegen,
+    bname: str,
+    bname_slot: u64,
+    fields_var: str,
+    lvl: str,
+    idx: u64,
+    nf: u64,
+    tail: BindTail,
+    err_msg: str,
+) -> (u32, ValRepr) fails { CompileError } {
+    if idx == nf {
+        let last_tl = "__rt_${lvl}_${std.text.show(nf - 1u64)}"
+        let peeled = Vec.with_capacity<str>(nf)
+        for j in 0..nf {
+            peeled.push("__rf_${lvl}_${std.text.show(j)}")
+        }
+        let saved_len = g.validated_records.len()
+        g.validated_records.push(ValidatedRecordEntry {
+            mod_idx: g.mod_idx,
+            var_name: bname.clone(),
+            env_slot: bname_slot,
+            fields_var: fields_var.clone(),
+            peeled_vars: peeled,
+            last_field_var: "",
+            nf,
+        })
+        let (ok_body, r) = g.emit_bind_tail(tail, "", err_msg)?
+        if g.validated_records.len() > saved_len {
+            g.validated_records.truncate(saved_len)
+        }
+        let extra_lam = g.ast.add_lam(g.ast.add_lam(g.emit_fail(err_msg)))
+        return (g.emit_case_list(g.env_var(last_tl), extra_lam, ok_body), r)
+    }
+    let cur_list_name = if idx == 0u64 {
+        fields_var.clone()
+    } else {
+        "__rt_${lvl}_${std.text.show(idx - 1u64)}"
+    }
+    let cur_list = g.env_var(cur_list_name)
+    let nil_fail = g.emit_fail(err_msg)
+    let f_name = "__rf_${lvl}_${std.text.show(idx)}"
+    let t_name = "__rt_${lvl}_${std.text.show(idx)}"
+    g.push_var(f_name, TY_NASH_DATA, .RawData)
+    g.push_var(t_name, TY_NASH_DATA, .DataElemList)
+    let (inner, r) = g.emit_peel_record_fields(bname, bname_slot, fields_var, lvl, idx + 1u64, nf, tail, err_msg)?
+    g.pop_vars(2u64)
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(inner))
+    (g.emit_case_list(cur_list, cons_lam, nil_fail), r)
+}
+
 /// Tight direct-mode single-constructor Record check:
-/// 1-step UPLC 1.2 `case d [λfields. ...]` verifying exact arity `nf` via `dropList (nf-1)` + `case`,
-/// jumping straight to `tail` with `bname` kept as zero-copy `RawData`.
+/// 1-step UPLC 1.2 `case d [λfields. ...]` verifying exact arity `nf` (via direct `case_list`
+/// peeling for `1..=6` fields, or `dropList (nf-1)` for larger records), registering the validated
+/// field bindings in `g.validated_records` so subsequent `datum.field` accesses skip `case datum`.
 priv fn Codegen.emit_direct_record_check_and_tail(
     mut g: Codegen,
     bname: str,
@@ -2111,25 +2201,42 @@ priv fn Codegen.emit_direct_record_check_and_tail(
     tail: BindTail,
     err_msg: str,
 ) -> (u32, ValRepr) fails { CompileError } {
+    let bname_slot = match g.env_slot_of(bname) {
+        .Some(s) => s
+        .None => 0u64
+    }
     let d_var = g.env_var(bname)
     let lvl = std.text.show(g.env.len())
-    g.push_var("__cf_${lvl}", TY_NASH_DATA, .DataElemList)
+    let cf_name = "__cf_${lvl}"
+    g.push_var(cf_name, TY_NASH_DATA, .DataElemList)
     let fields_v = g.ast.add_var(1u32)
     let (checked, brepr) = if nf == 0u64 {
         let (ok_body, r) = g.emit_bind_tail(tail, "", err_msg)?
         let extra_lam = g.ast.add_lam(g.ast.add_lam(g.emit_fail(err_msg)))
         (g.emit_case_list(fields_v, extra_lam, ok_body), r)
+    } else if nf <= 6u64 {
+        g.emit_peel_record_fields(bname, bname_slot, cf_name, lvl, 0u64, nf, tail, err_msg)?
     } else {
-        let tail_last = if nf == 1u64 {
-            fields_v
-        } else {
-            let k = g.emit_int((nf - 1u64).to_i64())
-            g.emit_app2(uplc.BI_DROP_LIST, k, fields_v)
-        }
+        let k = g.emit_int((nf - 1u64).to_i64())
+        let tail_last = g.emit_app2(uplc.BI_DROP_LIST, k, fields_v)
         let nil_fail = g.emit_fail(err_msg)
-        g.push_var("__chd_${lvl}", TY_NASH_DATA, .RawData)
+        let chd_name = "__chd_${lvl}"
+        g.push_var(chd_name, TY_NASH_DATA, .RawData)
         g.push_var("__ctl_${lvl}", TY_NASH_DATA, .DataElemList)
+        let saved_len = g.validated_records.len()
+        g.validated_records.push(ValidatedRecordEntry {
+            mod_idx: g.mod_idx,
+            var_name: bname.clone(),
+            env_slot: bname_slot,
+            fields_var: cf_name,
+            peeled_vars: Vec.new<str>(),
+            last_field_var: chd_name,
+            nf,
+        })
         let (ok_body, r) = g.emit_bind_tail(tail, "", err_msg)?
+        if g.validated_records.len() > saved_len {
+            g.validated_records.truncate(saved_len)
+        }
         let extra_lam = g.ast.add_lam(g.ast.add_lam(g.emit_fail(err_msg)))
         let c_tl = g.emit_case_list(g.ast.add_var(1u32), extra_lam, ok_body)
         g.pop_vars(2u64)
@@ -3775,21 +3882,23 @@ priv fn Codegen.push_licm_bindings(
                         let cty = g.prog.modules[m].expr_meta[cid.to_u64()].ty
                         let (ct, cr) = g.emit_expr(cid)?
                         let (cn, nr) = g.ensure_native(ct, cty, cr)
-                        let hid = g.hoisted_seq
-                        g.hoisted_seq += 1u32
-                        let bname = "__licm_${std.text.show(hid)}"
-                        g.push_var(bname, cty, nr)
-                        g.hoisted_exprs.push(HoistedExprEntry {
-                            mod_idx: m,
-                            src_expr: cid,
-                            root_var,
-                            root_env_slot: slot,
-                            bound_var: bname,
-                            bound_repr: nr,
-                        })
-                        init_terms.push(cn)
-                        n_env += 1u64
-                        n_hoist += 1u64
+                        if !g.is_var_term(cn) {
+                            let hid = g.hoisted_seq
+                            g.hoisted_seq += 1u32
+                            let bname = "__licm_${std.text.show(hid)}"
+                            g.push_var(bname, cty, nr)
+                            g.hoisted_exprs.push(HoistedExprEntry {
+                                mod_idx: m,
+                                src_expr: cid,
+                                root_var,
+                                root_env_slot: slot,
+                                bound_var: bname,
+                                bound_repr: nr,
+                            })
+                            init_terms.push(cn)
+                            n_env += 1u64
+                            n_hoist += 1u64
+                        }
                     }
                     .None => {}
                 }
@@ -4605,6 +4714,177 @@ priv fn Codegen.emit_cps_prof_kok_wrap(mut g: Codegen, k_ok: str, e_msg: str) ->
 // Statement Chain & Expression Codegen
 // ---------------------------------------------------------------------------
 
+/// Direct short-circuiting boolean assertion:
+/// - `assert A and B` -> `case A [err, case B [err, rest]]` (zero `(con False)`, zero nested case)
+/// - `assert not X`   -> `case X [rest, err]`
+/// - otherwise        -> `case cond [err, rest]`
+priv fn Codegen.emit_assert_bool_direct(
+    mut g: Codegen,
+    cond: u32,
+    err_text: str,
+    rest: u32,
+) -> u32 fails { CompileError } {
+    let m = g.mod_idx
+    match g.prog.modules[m].parsed.exprs[cond.to_u64()] {
+        .Binary { op, lhs, rhs, span: _ } => {
+            if op == .And {
+                let rhs_t = g.emit_assert_bool_direct(rhs, err_text, rest)?
+                return g.emit_assert_bool_direct(lhs, err_text, rhs_t)?
+            }
+        }
+        .Unary { op, operand, span: _ } => {
+            if op == .Not {
+                let (ot, or_r) = g.emit_expr(operand)?
+                let (ob, _) = g.ensure_native(ot, TY_NASH_BOOL, or_r)
+                let fail_t = g.emit_fail(err_text)
+                return g.emit_case_bool(ob, rest, fail_t)
+            }
+        }
+        _ => {}
+    }
+    let (ct, cr) = g.emit_expr(cond)?
+    let (cb, _) = g.ensure_native(ct, TY_NASH_BOOL, cr)
+    let fail_t = g.emit_fail(err_text)
+    g.emit_case_bool(cb, fail_t, rest)
+}
+
+/// Emit `assert some x in xs by idx where P` directly into `rest` without returning `x` through a
+/// dead `(lam _ rest)` wrapper and with short-circuiting `P` (`A and B` -> direct nested `case`).
+priv fn Codegen.emit_assert_some_by_idx(
+    mut g: Codegen,
+    var_name: str,
+    source: u32,
+    by_index: u32,
+    predicate: u32,
+    qspan: Span,
+    stmts: [u32],
+    next_idx: u64,
+    is_last: bool,
+    err_text: str,
+) -> (u32, ValRepr) fails { CompileError } {
+    let m = g.mod_idx
+    let src_ty = g.prog.modules[m].expr_meta[source.to_u64()].ty
+    let src_u = g.prog.types.underlying(src_ty)
+    let elem_ty = match g.prog.types.tys[src_u.to_u64()] {
+        .List(e) => e
+        .Array(e) => e
+        _ => TY_NASH_DATA
+    }
+    let pred_err = if err_text != "" {
+        err_text.clone()
+    } else {
+        "line ${std.text.show(qspan.line)}: `some ... by idx` predicate failed"
+    }
+
+    // Hoisted array fast path: `indexArray(h_arr, idx)` -> short-circuit `predicate` -> `rest`
+    match g.lookup_hoisted_array(source) {
+        .Some(hi) => {
+            let h_arr = g.hoisted_arrays[hi].arr_var.clone()
+            let h_repr = g.hoisted_arrays[hi].elem_repr
+            let (it, ir) = g.emit_expr(by_index)?
+            let (idx_nat, _) = g.ensure_native(it, TY_NASH_INT, ir)
+            let picked = g.emit_app2(uplc.BI_INDEX_ARRAY, g.env_var(h_arr), idx_nat)
+            let elem_slot = g.env.len()
+            g.push_var("__aq_el", elem_ty, h_repr)
+            let (rest_t, rest_r) = if is_last {
+                (g.emit_unit(), ValRepr.Native)
+            } else {
+                g.emit_stmt_chain(stmts, next_idx)?
+            }
+            g.env[elem_slot].name = var_name.clone()
+            let body = if predicate != NO_NODE {
+                g.emit_assert_bool_direct(predicate, pred_err, rest_t)?
+            } else {
+                rest_t
+            }
+            g.pop_vars(1u64)
+            return (g.ast.add_apply(g.ast.add_lam(body), picked), rest_r)
+        }
+        .None => {}
+    }
+
+    let (it, ir) = g.emit_expr(by_index)?
+    let (idx_nat, _) = g.ensure_native(it, TY_NASH_INT, ir)
+    let fail_oob = g.emit_fail("line ${std.text.show(qspan.line)}: `some ... by idx` out of bounds")
+    if g.is_nonneg_int_const(idx_nat) {
+        let (src_raw, src_r) = g.emit_expr(source)?
+        let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
+        let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+        let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+        let elem_slot = g.env.len()
+        g.push_var("__aq_el", elem_ty, elem_repr)
+        g.push_var("__aq_tl", src_ty, list_repr)
+        let (rest_t, rest_r) = if is_last {
+            (g.emit_unit(), ValRepr.Native)
+        } else {
+            g.emit_stmt_chain(stmts, next_idx)?
+        }
+        g.env[elem_slot].name = var_name.clone()
+        let body = if predicate != NO_NODE {
+            g.emit_assert_bool_direct(predicate, pred_err, rest_t)?
+        } else {
+            rest_t
+        }
+        g.pop_vars(2u64)
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(body))
+        return (g.emit_case_list(dropped, cons_lam, fail_oob), rest_r)
+    }
+    if g.is_var_term(idx_nat) {
+        let (src_raw, src_r) = g.emit_expr(source)?
+        let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
+        let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+        let dropped = g.emit_app2(uplc.BI_DROP_LIST, idx_nat, src_list)
+        let elem_slot = g.env.len()
+        g.push_var("__aq_el", elem_ty, elem_repr)
+        g.push_var("__aq_tl", src_ty, list_repr)
+        let (rest_t, rest_r) = if is_last {
+            (g.emit_unit(), ValRepr.Native)
+        } else {
+            g.emit_stmt_chain(stmts, next_idx)?
+        }
+        g.env[elem_slot].name = var_name.clone()
+        let body = if predicate != NO_NODE {
+            g.emit_assert_bool_direct(predicate, pred_err, rest_t)?
+        } else {
+            rest_t
+        }
+        g.pop_vars(2u64)
+        let cons_lam = g.ast.add_lam(g.ast.add_lam(body))
+        let lookup = g.emit_case_list(dropped, cons_lam, fail_oob)
+        let is_neg = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, idx_nat, g.emit_int(0i64))
+        let fail_neg = g.emit_fail("line ${std.text.show(qspan.line)}: `some ... by idx` negative index")
+        return (g.emit_case_bool(is_neg, lookup, fail_neg), rest_r)
+    }
+    let idx_vname = "__aq_idx_${std.text.show(g.env.len())}"
+    g.push_var(idx_vname, TY_NASH_INT, .Native)
+    let (src_raw, src_r) = g.emit_expr(source)?
+    let (src_list, list_repr) = g.ensure_native(src_raw, src_ty, src_r)
+    let elem_repr = if list_repr == .DataElemList { ValRepr.RawData } else { ValRepr.Native }
+    let dropped = g.emit_app2(uplc.BI_DROP_LIST, g.env_var(idx_vname), src_list)
+    let elem_slot = g.env.len()
+    g.push_var("__aq_el", elem_ty, elem_repr)
+    g.push_var("__aq_tl", src_ty, list_repr)
+    let (rest_t, rest_r) = if is_last {
+        (g.emit_unit(), ValRepr.Native)
+    } else {
+        g.emit_stmt_chain(stmts, next_idx)?
+    }
+    g.env[elem_slot].name = var_name.clone()
+    let body = if predicate != NO_NODE {
+        g.emit_assert_bool_direct(predicate, pred_err, rest_t)?
+    } else {
+        rest_t
+    }
+    g.pop_vars(2u64)
+    let cons_lam = g.ast.add_lam(g.ast.add_lam(body))
+    let lookup = g.emit_case_list(dropped, cons_lam, fail_oob)
+    let is_neg = g.emit_app2(uplc.BI_LESS_THAN_INTEGER, g.env_var(idx_vname), g.emit_int(0i64))
+    let fail_neg = g.emit_fail("line ${std.text.show(qspan.line)}: `some ... by idx` negative index")
+    let guarded = g.emit_case_bool(is_neg, lookup, fail_neg)
+    g.pop_vars(1u64)
+    (g.ast.add_apply(g.ast.add_lam(guarded), idx_nat), rest_r)
+}
+
 priv fn Codegen.emit_stmt_chain(mut g: Codegen, stmts: [u32], idx: u64) -> (u32, ValRepr) fails { CompileError } {
     if g.pending_prof_end != "" {
         let end_m = g.pending_prof_end.clone()
@@ -4701,24 +4981,32 @@ priv fn Codegen.emit_stmt_chain(mut g: Codegen, stmts: [u32], idx: u64) -> (u32,
                 g.pop_vars(1u64)
                 return (g.ast.add_apply(g.ast.add_lam(rest), wrapped), rrepr)
             }
-            let (ct, cr) = g.emit_expr(cond)?
-            let (rest, rrepr) = if is_last {
-                (g.emit_unit(), ValRepr.Native)
-            } else {
-                g.emit_stmt_chain(stmts, idx + 1u64)?
-            }
             match g.prog.types.tys[cu.to_u64()] {
                 .Bool => {
-                    let (cb, _) = g.ensure_native(ct, TY_NASH_BOOL, cr)
-                    let fail_t = g.emit_fail(err_text)
-                    (g.emit_case_bool(cb, fail_t, rest), rrepr)
+                    let (rest, rrepr) = if is_last {
+                        (g.emit_unit(), ValRepr.Native)
+                    } else {
+                        g.emit_stmt_chain(stmts, idx + 1u64)?
+                    }
+                    let checked = g.emit_assert_bool_direct(cond, err_text, rest)?
+                    (checked, rrepr)
                 }
                 _ => {
+                    // Direct short-circuit for `assert some x in xs by idx where P`!
+                    match g.prog.modules[m].parsed.exprs[cond.to_u64()] {
+                        .Query { kind, var_name, acc_name: _, init_expr: _, source, by_index, predicate, body_expr: _, span: qspan } => {
+                            if kind == .Some && by_index != NO_NODE {
+                                let vname = var_name.clone()
+                                return g.emit_assert_some_by_idx(vname, source, by_index, predicate, qspan, stmts, idx + 1u64, is_last, err_text)?
+                            }
+                        }
+                        _ => {}
+                    }
+                    let (ct, cr) = g.emit_expr(cond)?
+                    if is_last && cu == TY_NASH_UNIT {
+                        return (ct, .Native)
+                    }
                     // `assert some x in xs ...` or `assert all x in xs: ...` — already fails on violation!
-                    // Sequence `(λ_. rest) ct`
-                    let seq = g.ast.add_apply(g.ast.add_lam(g.shift_term_dummy(rest)), ct)
-                    let _ = seq
-                    // Proper lexical scoping: bind `_` around rest!
                     g.push_var("_", cty, cr)
                     let (rest2, rrepr2) = if is_last {
                         (g.emit_unit(), ValRepr.Native)
@@ -6421,6 +6709,26 @@ priv fn Codegen.emit_expr(mut g: Codegen, expr_id: u32) -> (u32, ValRepr) fails 
                         _ => ""
                     }
                     return (g.emit_map_field_lookup(t_term, fname, "missing map field"), .RawData)
+                }
+                // Reuse already-unpacked fields from `let? datum: T = raw` (zero `case datum` / `dropList`)!
+                match g.prog.modules[m].parsed.exprs[target.to_u64()] {
+                    .Var { name, span: _ } => match g.lookup_validated_record(name) {
+                        .Some(vi) => {
+                            let fi = fidx.to_u64()
+                            if fi < g.validated_records[vi].peeled_vars.len() {
+                                let pvar = g.validated_records[vi].peeled_vars[fi].clone()
+                                return (g.env_var(pvar), .RawData)
+                            }
+                            if g.validated_records[vi].last_field_var != "" && fi + 1u64 == g.validated_records[vi].nf {
+                                let lvar = g.validated_records[vi].last_field_var.clone()
+                                return (g.env_var(lvar), .RawData)
+                            }
+                            let fvar_name = g.validated_records[vi].fields_var.clone()
+                            return (g.emit_list_nth(g.env_var(fvar_name), fi, "missing record field"), .RawData)
+                        }
+                        .None => {}
+                    }
+                    _ => {}
                 }
                 // Default CBOR Constr(0, [f0, f1, ...]):
                 // UPLC 1.2 1-STEP `case Data [λfields. dropList fidx fields |> head]`!!
@@ -11476,6 +11784,7 @@ priv fn Codegen.new_state(move prog: CheckedProgram, mod_idx: u64, opts: Codegen
         hoisted_seq: 0u32,
         hoisted_arrays: Vec.new<HoistedArrayEntry>(),
         hoisted_exprs: Vec.new<HoistedExprEntry>(),
+        validated_records: Vec.new<ValidatedRecordEntry>(),
         cost_model: uplc.CostModel.default_for(.V4, uplc.PROTO_DIJKSTRA),
         script_stack: Vec.with_capacity<str>(8),
         script_bytes_cache: Map.new<str, Vec<u8>>(),
