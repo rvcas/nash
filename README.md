@@ -46,6 +46,8 @@ blood bench                                          # UPLC VM microbenchmarks (
 Nash CLI (`packages/nash/src/main.blood`):
 
 ```sh
+nash new   <path|@author/pkg> [--name @author/pkg] [--lib]
+nash init  [path] [--name @author/pkg] [--lib]
 nash check <path> [--release] [--semantic-hash] [-O balanced|budget|size] [--no-opt]
 nash build <path> [--release] [-O balanced|budget|size] [--no-opt] [--no-cache]
 nash test  <path> [--release] [-O balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]

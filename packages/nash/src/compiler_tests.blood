@@ -4168,6 +4168,140 @@ test "vendor-first pkg add supports git monorepo --subdir and exact commit SHA c
     }
 }
 
+test "project scaffolding: nash new and nash init (validator, --lib, .gitignore, existing src, and diagnostics)" {
+    provide { std.sys.Host } {
+    let td = std.test.TempDir.new_in("/tmp", "nash_init_")?
+    defer { td.close_quiet() }
+    let root = td.path()
 
+    // 1. Package segment sanitization
+    assert(sanitize_pkg_segment("My-Vault") == "my-vault")
+    assert(sanitize_pkg_segment("123app") == "p_123app")
+    assert(sanitize_pkg_segment("My Cool.App") == "my_cool_app")
+    assert(sanitize_pkg_segment("!!!") == "app")
 
+    // 2. `new_project` validator scaffold: fmt idempotency, 0 lints, compiles, test + @budget + fuzz pass
+    let vault_dir = std.path.join(root, "My-Vault")
+    let sum_new = new_project(vault_dir, .None, false)?
+    assert(sum_new.action == "new")
+    assert(sum_new.name == "@local/my-vault")
+    assert(!sum_new.is_lib)
+    assert(sum_new.created_files.len() == 3u64)
 
+    let mod_src = std.sys.Fs.read_text(std.path.join(vault_dir, "src/mod.nash"))?
+    assert(format_source(mod_src)? == mod_src)
+    let gi_new = std.sys.Fs.read_text(std.path.join(vault_dir, ".gitignore"))?
+    assert(gi_new == ".nash/\n")
+
+    let (cfg_v, units_v) = load_project_dir(vault_dir)?
+    assert(cfg_v.name == "@local/my-vault")
+    assert(lint_sources(units_v)?.is_empty())
+    let arts_v = compile_sources_scripts(units_v, CodegenOpts.release_balanced())?
+    assert(arts_v.len() == 1u64)
+    assert(arts_v[0].name == "vault")
+    let tres_v = run_sources_tests(units_v, CodegenOpts.release_balanced())?
+    assert(tres_v.len() == 1u64 && tres_v[0].passed)
+    let fcfg = FuzzConfig { runs: 40u32, seed: 7u64, max_discards: 200u32 }
+    let fres_v = run_sources_fuzzes(units_v, CodegenOpts.release_balanced(), fcfg)?
+    assert(fres_v.len() == 1u64 && fres_v[0].passed && fres_v[0].runs_completed == 40u32)
+
+    // 3. `new_project` library scaffold with explicit `--name @acme/math_lib`
+    let lib_dir = std.path.join(root, "math_lib")
+    let sum_lib = new_project(lib_dir, .Some("@acme/math_lib"), true)?
+    assert(sum_lib.action == "new")
+    assert(sum_lib.name == "@acme/math_lib")
+    assert(sum_lib.is_lib)
+    let lib_src = std.sys.Fs.read_text(std.path.join(lib_dir, "src/mod.nash"))?
+    assert(format_source(lib_src)? == lib_src)
+    let (cfg_l, units_l) = load_project_dir(lib_dir)?
+    assert(cfg_l.name == "@acme/math_lib")
+    assert(lint_sources(units_l)?.is_empty())
+    assert(compile_sources_scripts(units_l, CodegenOpts.release_balanced())?.is_empty())
+    let tres_l = run_sources_tests(units_l, CodegenOpts.release_balanced())?
+    assert(tres_l.len() == 1u64 && tres_l[0].passed)
+
+    // 4. `init_project` in an existing dir preserves existing `.gitignore` entries & `src/*.nash`
+    let exist_dir = std.path.join(root, "existing_dir")
+    std.sys.Fs.make_dir_all(std.path.join(exist_dir, "src"))?
+    std.sys.Fs.write(std.path.join(exist_dir, ".gitignore"), std.bytes.of_str("target/"))?
+    std.sys.Fs.write(
+        std.path.join(exist_dir, "src/custom.nash"),
+        std.bytes.of_str("test \"custom preserved\":\n    assert 2 + 2 == 4\n"),
+    )?
+    let sum_init = init_project(.Some(exist_dir.clone()), .None, false)?
+    assert(sum_init.action == "init")
+    assert(sum_init.name == "@local/existing_dir")
+    assert(sum_init.created_files.len() == 2u64)
+    assert(std.sys.Fs.read_text(std.path.join(exist_dir, ".gitignore"))? == "target/\n.nash/\n")
+    assert(!std.sys.Fs.exists(std.path.join(exist_dir, "src/mod.nash"))?)
+    let (_, units_e) = load_project_dir(exist_dir)?
+    let tres_e = run_sources_tests(units_e, CodegenOpts.release_balanced())?
+    assert(tres_e.len() == 1u64 && tres_e[0].passed)
+
+    // 5. `init_project` with existing `.gitignore` that already ignores `.nash/` does not duplicate it
+    let gi_done_dir = std.path.join(root, "gi_done")
+    std.sys.Fs.make_dir_all(gi_done_dir)?
+    std.sys.Fs.write(std.path.join(gi_done_dir, ".gitignore"), std.bytes.of_str(".nash/\n"))?
+    let sum_gi = init_project(.Some(gi_done_dir.clone()), .Some("@acme/gi_done"), true)?
+    assert(sum_gi.created_files.len() == 2u64)
+    assert(std.sys.Fs.read_text(std.path.join(gi_done_dir, ".gitignore"))? == ".nash/\n")
+
+    // 6. Error diagnostics: already_exists, already_initialized, invalid_name, invalid_path
+    let err_exists = ""
+    let _ = new_project(vault_dir, .None, false) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { err_exists = c }, .None => {} }
+            ProjectInitSummary { action: "", name: "", dir: "", is_lib: false, created_files: Vec.new<str>() }
+        }
+    }
+    assert(err_exists == "nash::init::already_exists")
+
+    let nonempty_dir = std.path.join(root, "nonempty")
+    std.sys.Fs.make_dir_all(nonempty_dir)?
+    std.sys.Fs.write(std.path.join(nonempty_dir, "README.md"), std.bytes.of_str("hi\n"))?
+    let err_nonempty = ""
+    let _ = new_project(nonempty_dir, .None, false) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { err_nonempty = c }, .None => {} }
+            ProjectInitSummary { action: "", name: "", dir: "", is_lib: false, created_files: Vec.new<str>() }
+        }
+    }
+    assert(err_nonempty == "nash::init::already_exists")
+
+    let err_inited = ""
+    let _ = init_project(.Some(vault_dir.clone()), .None, false) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { err_inited = c }, .None => {} }
+            ProjectInitSummary { action: "", name: "", dir: "", is_lib: false, created_files: Vec.new<str>() }
+        }
+    }
+    assert(err_inited == "nash::init::already_initialized")
+
+    let err_name = ""
+    let _ = new_project(std.path.join(root, "bad_name"), .Some("not_a_pkg"), false) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { err_name = c }, .None => {} }
+            ProjectInitSummary { action: "", name: "", dir: "", is_lib: false, created_files: Vec.new<str>() }
+        }
+    }
+    assert(err_name == "nash::init::invalid_name")
+
+    let err_at = ""
+    let _ = new_project("@bad", .None, false) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { err_at = c }, .None => {} }
+            ProjectInitSummary { action: "", name: "", dir: "", is_lib: false, created_files: Vec.new<str>() }
+        }
+    }
+    assert(err_at == "nash::init::invalid_name")
+
+    let err_empty = ""
+    let _ = new_project("", .None, false) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { err_empty = c }, .None => {} }
+            ProjectInitSummary { action: "", name: "", dir: "", is_lib: false, created_files: Vec.new<str>() }
+        }
+    }
+    assert(err_empty == "nash::init::invalid_path")
+    }
+}

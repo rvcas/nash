@@ -78,6 +78,26 @@ pub enum NashCmd {
         /// Check formatting without modifying files (exit 1 if unformatted).
         check: bool,
     },
+    /// Create a new Nash project directory with `nash.json`, `.gitignore`, and starter `src/mod.nash`.
+    New {
+        /// Project directory path or `@author/package` specifier.
+        @cli.Command(positional: true)
+        path: str,
+        /// Explicit `@author/package` name (defaults to `@local/<dir>`).
+        name: Option<str>,
+        /// Scaffold a reusable library package instead of a validator script.
+        lib: bool,
+    },
+    /// Initialize a Nash project inside an existing directory (default: `.`).
+    Init {
+        /// Target directory to initialize (default: `.`).
+        @cli.Command(positional: true)
+        path: Option<str>,
+        /// Explicit `@author/package` name (defaults to `@local/<dir>`).
+        name: Option<str>,
+        /// Scaffold a reusable library package instead of a validator script.
+        lib: bool,
+    },
     /// Manage vendored external `@author/package` dependencies and `nash.lock`.
     Pkg {
         /// Package management subcommand.
@@ -480,6 +500,18 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Pro
             }
             Status.fmt_summary(files.len(), changed_count, check)
             if check && changed_count > 0u64 { 1u8 } else { 0u8 }
+        }
+
+        .New { path, name, lib } => {
+            let summary = new_project(path, name, lib) catch { CompileError.Error(d) => return report_err(d) }
+            Status.project_init(summary)
+            0u8
+        }
+
+        .Init { path, name, lib } => {
+            let summary = init_project(path, name, lib) catch { CompileError.Error(d) => return report_err(d) }
+            Status.project_init(summary)
+            0u8
         }
 
         .Pkg { cmd: pkg_cmd } => run_pkg_cmd(pkg_cmd)

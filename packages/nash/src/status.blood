@@ -18,6 +18,7 @@ pub service Status {
     fn pkg_op(summary: PkgOpSummary);
     fn pkg_prune(summary: PkgPruneSummary);
     fn pkg_verify(summary: PkgVerifySummary);
+    fn project_init(summary: ProjectInitSummary);
     fn warn(msg: str);
 }
 
@@ -519,6 +520,20 @@ pub layer Status.Styled(color: bool, verbose: bool): Status needs { std.sys.Stdi
         status_write_out("  ${p.ok.apply("◆")} ${p.bold.apply("verify")}  ${std.text.show(n)} ${noun} verified${dot_sep(p)}${p.dim.apply("nash.lock ok")}")
     }
 
+    fn project_init(summary: ProjectInitSummary) {
+        let p = make_palette(color)
+        let kind_s = if summary.is_lib { "library" } else { "validator" }
+        status_write_out("  ${p.ok.apply("✓")} ${p.bold.apply(status_pad_right(summary.action, 7u64))} ${summary.name} ${p.dim.apply("(${kind_s})")}${dot_sep(p)}${summary.dir}")
+        for i in 0..summary.created_files.len() {
+            status_write_out("      ${p.dim.apply("+")} ${summary.created_files[i]}")
+        }
+        if summary.action == "new" {
+            status_write_out("  ${p.accent.apply("◆")} next    cd ${summary.dir} && nash test .")
+        } else {
+            status_write_out("  ${p.accent.apply("◆")} next    nash test ${summary.dir}")
+        }
+    }
+
     fn warn(msg: str) {
         biopsy.emit(biopsy.Report.warning(msg))
     }
@@ -596,6 +611,10 @@ pub layer Status.Quiet(color: bool): Status needs { std.sys.Stdio, biopsy.Sink }
             let pkg = summary.stale_lock_entries[i]
             biopsy.emit(biopsy.Report.warning("stale unreferenced lock entry `${pkg}` in `nash.lock` — run `nash pkg prune`"))
         }
+    }
+
+    fn project_init(summary: ProjectInitSummary) {
+        let _ = summary
     }
 
     fn warn(msg: str) {
@@ -701,6 +720,13 @@ pub layer Status.Json: Status needs { std.sys.Stdio, biopsy.Sink } {
     fn pkg_verify(summary: PkgVerifySummary) {
         status_write_out(
             "{\"event\":\"pkg_verify\",\"status\":\"ok\",\"verified\":${std.text.show(summary.verified_packages.len())},\"stale_dirs\":${json_str_array(summary.stale_dirs.view_of())},\"stale_lock_entries\":${json_str_array(summary.stale_lock_entries.view_of())}}",
+        )
+    }
+
+    fn project_init(summary: ProjectInitSummary) {
+        let lib_s = if summary.is_lib { "true" } else { "false" }
+        status_write_out(
+            "{\"event\":\"project_init\",\"action\":${json_escape(summary.action)},\"name\":${json_escape(summary.name)},\"dir\":${json_escape(summary.dir)},\"lib\":${lib_s},\"created_files\":${json_str_array(summary.created_files.view_of())}}",
         )
     }
 

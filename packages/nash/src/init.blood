@@ -1,0 +1,322 @@
+namespace nash
+
+/// Summary returned by `new_project` / `init_project` for CLI reporting and tests.
+pub struct ProjectInitSummary {
+    pub action: str,
+    pub name: str,
+    pub dir: str,
+    pub is_lib: bool,
+    pub created_files: Vec<str>,
+}
+
+priv fn init_err(code: str, msg: str, help: str) -> CompileError {
+    CompileError.Error(
+        Diag.new(Span.empty(), msg)
+            .with_code(code)
+            .with_help(help),
+    )
+}
+
+/// Sanitize a directory basename into a valid lowercase Nash package segment (`[a-z][a-z0-9_-]*`).
+pub fn sanitize_pkg_segment(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out = Vec.with_capacity<u8>(bs.len())
+    for i in 0..bs.len() {
+        let ch = bs[i]
+        if ch >= 65u8 && ch <= 90u8 {
+            // 'A'..'Z' -> 'a'..'z'
+            out.push(ch + 32u8)
+        } else if (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8 || ch == 45u8 {
+            out.push(ch)
+        } else if ch == 32u8 || ch == 46u8 {
+            out.push(95u8)
+        }
+    }
+    if out.is_empty() {
+        return "app"
+    }
+    let s = std.text.from_utf8(out) catch { Malformed => "app" }
+    let first = std.bytes.of_str(s)[0]
+    if first < 97u8 || first > 122u8 {
+        return "p_${s}"
+    }
+    s
+}
+
+/// Extract the final non-empty path segment from a normalized filesystem path.
+priv fn path_basename(path: str) -> str {
+    let norm = normalize_disk_path(path)
+    if norm == "" || norm == "." || norm == ".." || norm == "/" {
+        return ""
+    }
+    let parts = norm.split("/")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if parts[i] != "" && parts[i] != "." && parts[i] != ".." {
+            return parts[i].clone()
+        }
+    }
+    ""
+}
+
+/// Extract `<pkg>` from a validated `@author/<pkg>` name.
+priv fn pkg_name_leaf(pkg_name: str) -> str {
+    let sub = pkg_subpath(pkg_name)
+    let parts = sub.split("/")
+    if parts.len() >= 2u64 {
+        return parts[1].clone()
+    }
+    "app"
+}
+
+/// Resolve and validate the `@author/package` name for `new` / `init`.
+priv fn resolve_project_name(dir: str, name_opt: Option<str>) -> str needs { std.sys.Fs } fails { CompileError } {
+    match name_opt {
+        .Some(explicit) => {
+            if !is_valid_pkg_name(explicit) {
+                fail init_err(
+                    "nash::init::invalid_name",
+                    "invalid package name `${explicit}`: expected `@author/package`",
+                    "use lowercase `@author/package`, e.g. `--name @acme/vault`",
+                )
+            }
+            explicit.clone()
+        }
+        .None => {
+            let base = path_basename(dir)
+            if base == "" {
+                let resolved = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => "app" }
+                base = path_basename(resolved)
+            }
+            let seg = if base == "" { "app" } else { sanitize_pkg_segment(base) }
+            "@local/${seg}"
+        }
+    }
+}
+
+priv fn starter_validator_source() -> str {
+    "import (
+    cardano/address.{PubKeyHash},
+    cardano/context.{ScriptContext, ScriptInfo},
+    cardano/mock,
+    data,
+)
+
+pub type VaultDatum:
+    owner: PubKeyHash
+
+script vault(ctx: ScriptContext):
+    let? ScriptInfo::Spending(_, Option::Some(raw_datum)) = ctx.info
+    let? datum: VaultDatum = raw_datum
+    assert datum.owner in ctx.tx.signatories
+
+@budget(cpu: 100_000_000, mem: 300_000)
+test \"vault spend requires owner signature\":
+    let owner = PubKeyHash(#aa01)
+    let other = PubKeyHash(#bb02)
+    let raw_datum = data.to_data(VaultDatum { owner: owner })
+
+    let ok_tx = mock.tx() { signatories: [owner] }
+    assert holds(vault(mock.spend_ctx(ok_tx, raw_datum, data.int(0))))
+
+    let bad_tx = mock.tx() { signatories: [other] }
+    assert not holds(vault(mock.spend_ctx(bad_tx, raw_datum, data.int(0))))
+
+fuzz \"vault rejects non-owner signatures\"(owner_bs: Bytes, other_bs: Bytes):
+    assume owner_bs != other_bs
+    let datum = VaultDatum { owner: PubKeyHash(owner_bs) }
+    let tx = mock.tx() { signatories: [PubKeyHash(other_bs)] }
+    assert not holds(vault(mock.spend_ctx(tx, data.to_data(datum), data.int(0))))
+"
+}
+
+priv fn starter_lib_source() -> str {
+    "pub fn add(a: Int, b: Int) -> Int:
+    a + b
+
+test \"add is commutative\":
+    assert add(2, 3) == 5
+    assert add(3, 2) == 5
+"
+}
+
+priv fn dir_has_nash_files(dir: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return false
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if entries[i].kind == .Dir {
+            if dir_has_nash_files(std.path.join(dir, name)) {
+                return true
+            }
+        } else if entries[i].kind == .File && name.ends_with(".nash") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_init_file(path: str, content: str) needs { std.sys.Fs } fails { CompileError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content)) catch {
+        std.sys.IoError { .. } => fail init_err(
+            "nash::init::io_error",
+            "failed to write `${path}`",
+            "verify directory permissions and path validity",
+        )
+    }
+}
+
+priv fn scaffold_into_dir(
+    action: str,
+    dir: str,
+    pkg_name: str,
+    is_lib: bool,
+) -> ProjectInitSummary needs { std.sys.Fs } fails { CompileError } {
+    let norm_dir = normalize_disk_path(dir)
+    let src_dir = std.path.join(norm_dir, "src")
+    std.sys.Fs.make_dir_all(src_dir) catch {
+        std.sys.IoError { .. } => fail init_err(
+            "nash::init::io_error",
+            "failed to create directory `${src_dir}`",
+            "verify directory permissions and parent path",
+        )
+    }
+
+    let created = Vec.new<str>()
+
+    // 1. Write `nash.json`
+    let cfg = NashConfig {
+        name: pkg_name.clone(),
+        version: "0.1.0",
+        src: "src",
+        optimize: .Balanced,
+        dependencies: Map.new<str, str>(),
+        dep_entries: Vec.new<DepEntry>(),
+    }
+    let manifest_path = std.path.join(norm_dir, "nash.json")
+    write_init_file(manifest_path, cfg.to_json())?
+    created.push("nash.json")
+
+    // 2. Write or update `.gitignore` so local `.nash/` cache stays untracked while `packages/` & `nash.lock` stay committed
+    let gi_path = std.path.join(norm_dir, ".gitignore")
+    let gi_exists = std.sys.Fs.exists(gi_path) catch { std.sys.IoError { .. } => false }
+    if !gi_exists {
+        write_init_file(gi_path, ".nash/\n")?
+        created.push(".gitignore")
+    } else {
+        let cur = std.sys.Fs.read_text(gi_path) catch {
+            std.sys.IoError { .. } => fail init_err(
+                "nash::init::io_error",
+                "failed to read existing `${gi_path}`",
+                "verify file permissions on `.gitignore`",
+            )
+            std.Malformed => fail init_err(
+                "nash::init::io_error",
+                "failed to read existing `${gi_path}` as UTF-8",
+                "ensure `.gitignore` contains valid UTF-8 text",
+            )
+        }
+        if !cur.contains(".nash/") && !cur.contains(".nash\n") && !cur.ends_with(".nash") {
+            let sep = if cur.is_empty() || cur.ends_with("\n") { "" } else { "\n" }
+            write_init_file(gi_path, "${cur}${sep}.nash/\n")?
+            created.push(".gitignore")
+        }
+    }
+
+    // 3. Write starter `src/mod.nash` only if `src/` does not already contain `.nash` source files
+    if !dir_has_nash_files(src_dir) {
+        let mod_path = std.path.join(src_dir, "mod.nash")
+        let starter = if is_lib { starter_lib_source() } else { starter_validator_source() }
+        write_init_file(mod_path, starter)?
+        created.push("src/mod.nash")
+    }
+
+    ProjectInitSummary {
+        action: action.clone(),
+        name: pkg_name.clone(),
+        dir: norm_dir,
+        is_lib,
+        created_files: created,
+    }
+}
+
+/// Create a brand-new Nash project in `target` (or `./<pkg>` when `target` is `@author/pkg`).
+pub fn new_project(
+    target: str,
+    name_opt: Option<str>,
+    is_lib: bool,
+) -> ProjectInitSummary needs { std.sys.Fs } fails { CompileError } {
+    if target == "" {
+        fail init_err(
+            "nash::init::invalid_path",
+            "project path cannot be empty",
+            "pass a directory path or `@author/package`, e.g. `nash new my_vault` or `nash new @acme/vault`",
+        )
+    }
+    let (dir, eff_name_opt) = if target.starts_with("@") {
+        if !is_valid_pkg_name(target) {
+            fail init_err(
+                "nash::init::invalid_name",
+                "invalid package name `${target}`: expected `@author/package`",
+                "use lowercase `@author/package`, e.g. `nash new @acme/vault`",
+            )
+        }
+        let leaf = pkg_name_leaf(target)
+        let nopt: Option<str> = match name_opt {
+            .Some(n) => .Some(n.clone())
+            .None => .Some(target.clone())
+        }
+        (leaf, nopt)
+    } else {
+        (target.clone(), name_opt.clone())
+    }
+
+    let pkg_name = resolve_project_name(dir, eff_name_opt)?
+    let norm_dir = normalize_disk_path(dir)
+    let dir_exists = std.sys.Fs.exists(norm_dir) catch { std.sys.IoError { .. } => false }
+    if dir_exists {
+        if dir_has_manifest(norm_dir) {
+            fail init_err(
+                "nash::init::already_exists",
+                "directory `${norm_dir}` already contains a `nash.json`",
+                "choose a different directory name or work inside the existing project",
+            )
+        }
+        let entries = std.sys.Fs.list(norm_dir) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        if !entries.is_empty() {
+            fail init_err(
+                "nash::init::already_exists",
+                "directory `${norm_dir}` already exists and is not empty",
+                "use `nash init ${norm_dir}` to initialize inside an existing directory, or choose a new path",
+            )
+        }
+    }
+
+    scaffold_into_dir("new", norm_dir, pkg_name, is_lib)?
+}
+
+/// Initialize a Nash project inside an existing (or newly created) directory (default `.`).
+pub fn init_project(
+    dir_opt: Option<str>,
+    name_opt: Option<str>,
+    is_lib: bool,
+) -> ProjectInitSummary needs { std.sys.Fs } fails { CompileError } {
+    let dir = match dir_opt {
+        .Some(d) => if d == "" { "." } else { d.clone() }
+        .None => "."
+    }
+    let norm_dir = normalize_disk_path(dir)
+    if dir_has_manifest(norm_dir) {
+        fail init_err(
+            "nash::init::already_initialized",
+            "project already initialized: `${std.path.join(norm_dir, "nash.json")}` already exists",
+            "edit `nash.json` directly or run `nash init` in a different directory",
+        )
+    }
+    let pkg_name = resolve_project_name(norm_dir, name_opt)?
+    scaffold_into_dir("init", norm_dir, pkg_name, is_lib)?
+}
