@@ -21,8 +21,8 @@ Nash is written in **Blood** and embeds [`packages/uplc`](packages/uplc/src/lib.
 
 ## 2. Project Layout, `nash.json`, & Module System
 
-### 2.1 Project Configuration (`nash.json`)
-A project has a root `nash.json` and a single `"src"` directory. There is **no** Aiken-style `lib/` vs `validators/` split.
+### 2.1 Project Configuration (`nash.json`), Vendoring (`packages/`), & `nash.lock`
+A project has a root `nash.json`, a single `"src"` directory, committed vendored dependencies under `packages/<author>/<pkg>/`, and a provenance + hash-pinned `nash.lock`. There is **no** Aiken-style `lib/` vs `validators/` split.
 
 ```json
 {
@@ -31,15 +31,18 @@ A project has a root `nash.json` and a single `"src"` directory. There is **no**
   "src": "src",
   "optimize": "balanced",
   "dependencies": {
-    "@acme/math": "../math"
+    "@acme/math": "v0.2.0",
+    "@acme/local": "../local-lib"
   }
 }
 ```
 
 - `"src"` (default `"src"`) is the root of `~/`.
 - `"optimize"` is `"balanced"` (default), `"budget"` (minimize CPU/Mem), or `"size"` (minimize Flat bytes).
-- `"dependencies"` maps `@author/package` names to local paths (or `{ "path": "...", "hash": "..." }` objects), with fallback search in `.nash/packages/` and `packages/`. Bundled stdlib modules (including `cardano/*`) need no dependency entry.
-- `nash.lock` pins external `@author/package` dependencies by deterministic BLAKE2b-256 content hash across sorted source files.
+- `"dependencies"` maps `@author/package` names to a Git ref/version shorthand (`"v0.2.0"`, `"main"`, or commit SHA — defaulting to `https://github.com/<author>/<pkg>.git`), a local path shorthand (`"../local-lib"`), or an object `{ "path", "git", "rev", "subdir", "version", "hash" }`. Bundled stdlib modules (including `cardano/*`) need no dependency entry.
+- **Vendor-First & Strictly Offline Compilation**: `nash check`, `nash build`, `nash test`, and `nash fmt` **never** touch the network (enforced statically by Blood's effect system). They load dependencies strictly from disk (explicit `path`, `nash.lock` `path`, committed `packages/<author>/<pkg>/`, then `.nash/packages/<author>/<pkg>/`) and verify deterministic BLAKE2b-256 content hashes against `nash.lock`.
+- **Audit-Clean Vendoring**: Only `nash pkg add` and `nash pkg update` fetch upstream Git/path sources. Vendoring strips everything except `nash.json`, top-level license/notice files (`LICENSE*`, `NOTICE`), and `<src>/**/*.nash` into `packages/<author>/<pkg>/` (no `.git/`, `examples/`, or junk) so dependency updates produce clean, line-by-line reviewable `git diff`s.
+- **`nash.lock`**: Records both upstream provenance (`source`, `ref`, resolved 40-char Git commit `rev`, `subdir`, `version`, `path`) AND the deterministic BLAKE2b-256 hash across sorted `<src>/**/*.nash` files so CI and `nash pkg verify` catch any unintended or malicious hand-edit inside `packages/`.
 - Every `script` declaration in the root package under `"src"` is implicitly public and compiled by `nash build`.
 
 ### 2.2 Files, Modules, & Visibility
@@ -388,7 +391,8 @@ Whole-program dataflow over monomorphic Core IR classifies every `Data`-originat
 2. **E-Graph Deduplication**: Hash-consed e-classes automatically share alpha-equivalent subterms across modules.
 3. **Compile-Time `script_bytes`**: Scripts form a compile-time DAG; dependencies compile first and fold directly into literal constants via `packages/uplc`.
 4. **Storage Layout**:
-   - `nash.lock` (committed JSON): pins `@author/pkg` dependency content hashes for clean Git diffs and reproducible builds.
+   - `packages/<author>/<pkg>/` (committed, audit-clean vendored tree): contains ONLY `nash.json`, license/notice files, and `<src>/**/*.nash` so every upgrade is reviewable line-by-line in `git diff` and builds stay 100% offline.
+   - `nash.lock` (committed canonical JSON): pins `@author/pkg` upstream provenance (`source`, `ref`, 40-char `rev`, `subdir`, `path`) AND deterministic BLAKE2b-256 source hashes for tamper detection and reproducible builds.
    - `.nash/store.db` (gitignored local/CI store, built on Blood's pure-Blood `bsqlite` package): atomic, crash-safe storage for `(core_hash, profile, release_flag)` artifacts, LRU eviction, and historical `nash test` CPU/Mem/size deltas — zero C dependencies and WASM-compatible.
 
 ### 8.4 Dev vs Release Traces
@@ -420,10 +424,15 @@ fuzz "escrow rejects unsigned spends" (datum: Escrow, action: Action, tx: Tx):
 ### CLI Surface
 Global flags: `-q`/`--quiet`, `-v`/`--verbose`, `--format <auto|graphical|rgb|plain|ascii|narratable|json|compact>`.
 
-- `nash check <path> [--release] [--semantic-hash] [-O|--optimize balanced|budget|size] [--no-opt]`
-- `nash build <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache]`
-- `nash test <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]`
-- `nash fmt <path> [--check]`
+- `nash check <path> [--release] [--semantic-hash] [-O|--optimize balanced|budget|size] [--no-opt]` *(offline)*
+- `nash build <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache]` *(offline)*
+- `nash test <path> [--release] [-O|--optimize balanced|budget|size] [--no-opt] [--no-cache] [--fuzz-runs N] [--seed S] [--profile]` *(offline)*
+- `nash fmt <path> [--check]` *(offline)*
+- `nash pkg add <@author/pkg[@ref]> [-C|--project DIR] [--git URL] [--rev REF] [--path DIR] [--subdir DIR]`
+- `nash pkg update [@author/pkg] [-C|--project DIR] [--rev REF]`
+- `nash pkg prune [-C|--project DIR]` *(offline)*
+- `nash pkg verify [-C|--project DIR]` *(offline)*
+- `nash pkg lock [-C|--project DIR]` *(offline)*
 
 *Planned CLI extension*: `nash build --blueprint` (CIP-57 Plutus blueprint JSON).
 
@@ -435,5 +444,5 @@ Global flags: `-q`/`--quiet`, `-v`/`--verbose`, `--format <auto|graphical|rgb|pl
 - **Milestone 2 — Query & Representation Engine (Shipped)**: First-class queries (`some`, `only`, `all`, `none`, `sum`, `count`, `fold`, `by idx`, `xs[i] where P`), vertical + horizontal fusion, cost-driven `listToArray` + `indexArray` hoisting, demand-driven `RawData` / `Projected` / `Native` inference with boundary specialization, provenance-driven `let` / `let!` / `let?` / `let*` + `data.is_valid`, and `@list` / `@map` / `@transparent` codecs.
 - **Milestone 3 — Slotted E-Graph & Content Addressing (Shipped)**: Slotted E-Graph optimizer with `CostModel`-weighted extraction (`balanced | budget | size`), semantic BLAKE2b-256 IR hashing, pure-Blood `bsqlite` `.nash/store.db` caching & delta tracking, `script_bytes` compile-time DAG, `nash fmt [--check]`.
 - **Milestone 4 — DX, Fuzzing, & Ecosystem (Mostly Shipped)**:
-  - **Shipped**: `@budget(cpu, mem, size)`, per-constraint `nash test --profile` ExBudget attribution (with zero-hot-path-overhead `VmArena.profile_traces`), smart-contract query lints (`nash::lint::some_continuing_output`, `nash::lint::linear_scan_indexable`), type-driven `fuzz` with deterministic `--seed` and automatic shrinking (including generic user types), bundled `cardano/*` Conway/Plutus V4 ledger types (verified 100% wire-compatible with `aiken-lang/stdlib v4.0.0`), 5 runnable example projects (`examples/escrow`, `multisig`, `vesting`, `dex`, `governance`), and head-to-head ExBudget & Flat-size benchmarks against Aiken `v1.1.24` (see [`README.md`](README.md)).
+  - **Shipped**: Vendor-first smart-contract package manager (`packages/<author>/<pkg>/` + provenance/hash-pinned `nash.lock` + `nash pkg {add, update, prune, verify, lock}` with 100% offline compilation), `@budget(cpu, mem, size)`, per-constraint `nash test --profile` ExBudget attribution (with zero-hot-path-overhead `VmArena.profile_traces`), smart-contract query lints (`nash::lint::some_continuing_output`, `nash::lint::linear_scan_indexable`), type-driven `fuzz` with deterministic `--seed` and automatic shrinking (including generic user types), bundled `cardano/*` Conway/Plutus V4 ledger types (verified 100% wire-compatible with `aiken-lang/stdlib v4.0.0`), 5 runnable example projects (`examples/escrow`, `multisig`, `vesting`, `dex`, `governance`), and head-to-head ExBudget & Flat-size benchmarks against Aiken `v1.1.24` (see [`README.md`](README.md)).
   - **Planned**: CIP-57 `--blueprint` output (`plutus.json`) and optional Plinth comparison benchmarks.

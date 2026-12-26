@@ -11,22 +11,33 @@ pub enum OptimizeProfile {
 /// External `@author/package` dependency entry declared in `nash.json`.
 pub struct DepEntry {
     pub name: str,
-    pub path: str,
-    pub version: str,
-    pub hash: str,
+    pub path: str = "",
+    pub git: str = "",
+    pub rev: str = "",
+    pub subdir: str = "",
+    pub version: str = "",
+    pub hash: str = "",
 }
 
 /// Pinned external package entry in `nash.lock`.
 pub struct LockPackage {
     pub name: str,
-    pub version: str,
-    pub hash: str,
-    pub path: str,
+    pub version: str = "",
+    pub hash: str = "",
+    pub source: str = "",
+    pub rev: str = "",
+    pub ref_name: str = "",
+    pub subdir: str = "",
+    pub path: str = "",
 }
 
 /// Parsed `nash.lock` dependency lockfile.
 pub struct NashLock {
     pub packages: Map<str, LockPackage>,
+}
+
+pub fn NashLock.empty() -> NashLock {
+    NashLock { packages: Map.new<str, LockPackage>() }
 }
 
 /// Parsed root `nash.json` project configuration.
@@ -48,6 +59,115 @@ pub fn NashConfig.default() -> NashConfig {
         dependencies: Map.new<str, str>(),
         dep_entries: Vec.new<DepEntry>(),
     }
+}
+
+/// Lexicographic byte-order comparison for deterministic sorting.
+pub fn cmp_str_asc(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+    }
+    if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
+}
+
+/// Deterministically sort a `Vec<str>` in ascending lexicographic order.
+pub fn sort_str_vec(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && cmp_str_asc(xs[j - 1u64], key) > 0i32 {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn cfg_hex_nibble(n: u8) -> str {
+    match n {
+        0u8 => "0"
+        1u8 => "1"
+        2u8 => "2"
+        3u8 => "3"
+        4u8 => "4"
+        5u8 => "5"
+        6u8 => "6"
+        7u8 => "7"
+        8u8 => "8"
+        9u8 => "9"
+        10u8 => "a"
+        11u8 => "b"
+        12u8 => "c"
+        13u8 => "d"
+        14u8 => "e"
+        _ => "f"
+    }
+}
+
+/// Escape and double-quote a UTF-8 string as a canonical JSON string literal.
+pub fn json_quote(s: str) -> str {
+    let out: str = "\""
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        let esc = if b == 34u8 {
+            "\\\""
+        } else if b == 92u8 {
+            "\\\\"
+        } else if b == 10u8 {
+            "\\n"
+        } else if b == 13u8 {
+            "\\r"
+        } else if b == 9u8 {
+            "\\t"
+        } else if b < 32u8 {
+            let hi = cfg_hex_nibble((b >> 4u8) & 15u8)
+            let lo = cfg_hex_nibble(b & 15u8)
+            "\\u00${hi}${lo}"
+        } else {
+            ""
+        }
+        if esc != "" {
+            if i > seg_start {
+                out.push(s[seg_start..i])
+            }
+            out.push(esc)
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        out.push(s[seg_start..n])
+    }
+    out.push("\"")
+    out
+}
+
+/// Return true if a dependency string shorthand looks like a filesystem path
+/// (starts with `.`, `/`, or `~`, or contains `/` or `\`).
+pub fn is_path_like_dep_spec(spec: str) -> bool {
+    let bs = std.bytes.of_str(spec)
+    if bs.is_empty() {
+        return false
+    }
+    if bs[0] == 46u8 || bs[0] == 47u8 || bs[0] == 126u8 {
+        return true
+    }
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 || bs[i] == 92u8 {
+            return true
+        }
+    }
+    false
 }
 
 /// Validate canonical `@author/package` dependency name format.
@@ -137,7 +257,7 @@ pub fn NashConfig.from_json(json_text: str) -> NashConfig fails { CompileError }
             }
             if dkind != .Object {
                 fail .Error(
-                    Diag.new(Span.empty(), "`dependencies` in `nash.json` must be a JSON object mapping `@author/package` to a path or object")
+                    Diag.new(Span.empty(), "`dependencies` in `nash.json` must be a JSON object mapping `@author/package` to a ref/path string or object")
                         .with_code("nash::config::invalid_dependency"),
                 )
             }
@@ -167,33 +287,64 @@ pub fn NashConfig.from_json(json_text: str) -> NashConfig fails { CompileError }
                                 std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid dependency string for `${pkg_name}`").with_code("nash::config::invalid_dependency"))
                             }
                             dependencies.insert(pkg_name.clone(), spec.clone())
-                            dep_entries.push(DepEntry {
-                                name: pkg_name,
-                                path: spec,
-                                version: "",
-                                hash: "",
-                            })
+                            if is_path_like_dep_spec(spec) {
+                                dep_entries.push(DepEntry {
+                                    name: pkg_name,
+                                    path: spec,
+                                    git: "",
+                                    rev: "",
+                                    subdir: "",
+                                    version: "",
+                                    hash: "",
+                                })
+                            } else {
+                                dep_entries.push(DepEntry {
+                                    name: pkg_name,
+                                    path: "",
+                                    git: "",
+                                    rev: spec.clone(),
+                                    subdir: "",
+                                    version: spec,
+                                    hash: "",
+                                })
+                            }
                         } else if vkind == .Object {
                             let dpath = match read_opt_json_str(vcur, "path") { .Some(v) => v, .None => "" }
+                            let dgit = match read_opt_json_str(vcur, "git") { .Some(v) => v, .None => "" }
+                            let drev = match read_opt_json_str(vcur, "rev") { .Some(v) => v, .None => "" }
+                            let dsubdir = match read_opt_json_str(vcur, "subdir") { .Some(v) => v, .None => "" }
                             let dver = match read_opt_json_str(vcur, "version") { .Some(v) => v, .None => "" }
                             let dhash = match read_opt_json_str(vcur, "hash") { .Some(v) => v, .None => "" }
-                            if dpath == "" && dver == "" && dhash == "" {
+                            if dpath == "" && dgit == "" && drev == "" && dver == "" && dhash == "" {
                                 fail .Error(
-                                    Diag.new(Span.empty(), "dependency `${pkg_name}` object must specify `path`, `version`, or `hash`")
+                                    Diag.new(Span.empty(), "dependency `${pkg_name}` object must specify `path`, `git`, `rev`, `version`, or `hash`")
                                         .with_code("nash::config::invalid_dependency"),
                                 )
                             }
-                            let summary = if dpath != "" { dpath.clone() } else if dver != "" { dver.clone() } else { dhash.clone() }
+                            let summary = if dpath != "" {
+                                dpath.clone()
+                            } else if drev != "" {
+                                drev.clone()
+                            } else if dgit != "" {
+                                dgit.clone()
+                            } else if dver != "" {
+                                dver.clone()
+                            } else {
+                                dhash.clone()
+                            }
                             dependencies.insert(pkg_name.clone(), summary)
                             dep_entries.push(DepEntry {
                                 name: pkg_name,
                                 path: dpath,
+                                git: dgit,
+                                rev: drev,
+                                subdir: dsubdir,
                                 version: dver,
                                 hash: dhash,
                             })
                         } else {
                             fail .Error(
-                                Diag.new(Span.empty(), "dependency `${pkg_name}` in `nash.json` must be a path string or `{ \"path\": ..., \"hash\": ... }` object")
+                                Diag.new(Span.empty(), "dependency `${pkg_name}` in `nash.json` must be a ref/path string or dependency object")
                                     .with_code("nash::config::invalid_dependency"),
                             )
                         }
@@ -214,7 +365,88 @@ pub fn NashConfig.from_json(json_text: str) -> NashConfig fails { CompileError }
     cfg
 }
 
-/// Parse a `nash.lock` JSON file pinning external `@author/package` content hashes.
+priv fn push_json_field(mut fields: Vec<(str, str)>, key: str, val: str) {
+    if val != "" {
+        fields.push((key.clone(), val.clone()))
+    }
+}
+
+/// Serialize a `NashConfig` to canonical, deterministic 2-space-indented `nash.json`
+/// with lexicographically sorted `dependencies` and trailing newline.
+pub fn NashConfig.to_json(cfg: NashConfig) -> str {
+    let out: str = "{\n"
+    out.push("  \"name\": ${json_quote(cfg.name)},\n")
+    out.push("  \"version\": ${json_quote(cfg.version)},\n")
+    out.push("  \"src\": ${json_quote(cfg.src)},\n")
+    out.push("  \"optimize\": ${json_quote(profile_name(cfg.optimize))}")
+
+    if !cfg.dep_entries.is_empty() {
+        out.push(",\n  \"dependencies\": {\n")
+        let n = cfg.dep_entries.len()
+        let order = Vec.with_capacity<u64>(n)
+        for i in 0..n { order.push(i) }
+        let si: u64 = 1u64
+        while si < n {
+            let key = order[si]
+            let j = si
+            while j > 0u64 && cmp_str_asc(cfg.dep_entries[order[j - 1u64]].name, cfg.dep_entries[key].name) > 0i32 {
+                order[j] = order[j - 1u64]
+                j -= 1u64
+            }
+            order[j] = key
+            si += 1u64
+        }
+        for oi in 0..n {
+            let dep = cfg.dep_entries[order[oi]]
+            out.push("    ${json_quote(dep.name)}: ")
+            let is_path_shorthand = dep.path != ""
+                && dep.git == ""
+                && dep.rev == ""
+                && dep.subdir == ""
+                && dep.version == ""
+                && dep.hash == ""
+                && is_path_like_dep_spec(dep.path)
+            let is_rev_shorthand = dep.path == ""
+                && dep.git == ""
+                && dep.subdir == ""
+                && dep.hash == ""
+                && dep.rev != ""
+                && (dep.version == "" || dep.version == dep.rev)
+                && !is_path_like_dep_spec(dep.rev)
+            if is_path_shorthand {
+                out.push(json_quote(dep.path))
+            } else if is_rev_shorthand {
+                out.push(json_quote(dep.rev))
+            } else {
+                let fields = Vec.new<(str, str)>()
+                push_json_field(mut fields, "path", dep.path)
+                push_json_field(mut fields, "git", dep.git)
+                push_json_field(mut fields, "rev", dep.rev)
+                push_json_field(mut fields, "subdir", dep.subdir)
+                push_json_field(mut fields, "version", dep.version)
+                push_json_field(mut fields, "hash", dep.hash)
+                out.push("{ ")
+                for fi in 0..fields.len() {
+                    if fi > 0u64 { out.push(", ") }
+                    out.push("${json_quote(fields[fi].0)}: ${json_quote(fields[fi].1)}")
+                }
+                out.push(" }")
+            }
+            if oi + 1u64 < n {
+                out.push(",\n")
+            } else {
+                out.push("\n")
+            }
+        }
+        out.push("  }\n")
+    } else {
+        out.push("\n")
+    }
+    out.push("}\n")
+    out
+}
+
+/// Parse a `nash.lock` JSON file pinning external `@author/package` provenance and content hashes.
 pub fn NashLock.from_json(json_text: str) -> NashLock fails { CompileError } {
     let raw = std.bytes.of_str(json_text)
     let cur = std.json.Cursor.new(raw)
@@ -249,12 +481,40 @@ pub fn NashLock.from_json(json_text: str) -> NashLock fails { CompileError } {
                             let h = vcur.as_str() catch {
                                 std.json.Bad { .. } => fail .Error(Diag.new(Span.empty(), "invalid lock hash for `${pkg_name}`").with_code("nash::config::invalid_lockfile"))
                             }
-                            packages.insert(pkg_name.clone(), LockPackage { name: pkg_name, version: "", hash: h, path: "" })
+                            packages.insert(
+                                pkg_name.clone(),
+                                LockPackage {
+                                    name: pkg_name,
+                                    version: "",
+                                    hash: h,
+                                    source: "",
+                                    rev: "",
+                                    ref_name: "",
+                                    subdir: "",
+                                    path: "",
+                                },
+                            )
                         } else if vkind == .Object {
                             let ver = match read_opt_json_str(vcur, "version") { .Some(v) => v, .None => "" }
                             let h = match read_opt_json_str(vcur, "hash") { .Some(v) => v, .None => "" }
+                            let src = match read_opt_json_str(vcur, "source") { .Some(v) => v, .None => "" }
+                            let rev = match read_opt_json_str(vcur, "rev") { .Some(v) => v, .None => "" }
+                            let ref_n = match read_opt_json_str(vcur, "ref") { .Some(v) => v, .None => "" }
+                            let sub = match read_opt_json_str(vcur, "subdir") { .Some(v) => v, .None => "" }
                             let p = match read_opt_json_str(vcur, "path") { .Some(v) => v, .None => "" }
-                            packages.insert(pkg_name.clone(), LockPackage { name: pkg_name, version: ver, hash: h, path: p })
+                            packages.insert(
+                                pkg_name.clone(),
+                                LockPackage {
+                                    name: pkg_name,
+                                    version: ver,
+                                    hash: h,
+                                    source: src,
+                                    rev,
+                                    ref_name: ref_n,
+                                    subdir: sub,
+                                    path: p,
+                                },
+                            )
                         } else {
                             fail .Error(Diag.new(Span.empty(), "invalid lock entry for `${pkg_name}` in `nash.lock`").with_code("nash::config::invalid_lockfile"))
                         }
@@ -265,4 +525,44 @@ pub fn NashLock.from_json(json_text: str) -> NashLock fails { CompileError } {
         .None => {}
     }
     NashLock { packages }
+}
+
+/// Serialize a `NashLock` to canonical, deterministic 2-space-indented `nash.lock`
+/// with lexicographically sorted package keys, omitting empty optional fields, and trailing newline.
+pub fn NashLock.to_json(lock: NashLock) -> str {
+    let keys = lock.packages.keys()
+    sort_str_vec(mut keys)
+    if keys.is_empty() {
+        return "{\n  \"packages\": {}\n}\n"
+    }
+    let out: str = "{\n  \"packages\": {\n"
+    for ki in 0..keys.len() {
+        let k = keys[ki]
+        let lp = lock.packages.get(k) catch { NotFound => LockPackage { name: k.clone() } }
+        out.push("    ${json_quote(k)}: {\n")
+        let fields = Vec.new<(str, str)>()
+        push_json_field(mut fields, "version", lp.version)
+        push_json_field(mut fields, "source", lp.source)
+        push_json_field(mut fields, "ref", lp.ref_name)
+        push_json_field(mut fields, "rev", lp.rev)
+        push_json_field(mut fields, "subdir", lp.subdir)
+        push_json_field(mut fields, "path", lp.path)
+        push_json_field(mut fields, "hash", lp.hash)
+        for fi in 0..fields.len() {
+            out.push("      ${json_quote(fields[fi].0)}: ${json_quote(fields[fi].1)}")
+            if fi + 1u64 < fields.len() {
+                out.push(",\n")
+            } else {
+                out.push("\n")
+            }
+        }
+        out.push("    }")
+        if ki + 1u64 < keys.len() {
+            out.push(",\n")
+        } else {
+            out.push("\n")
+        }
+    }
+    out.push("  }\n}\n")
+    out
 }

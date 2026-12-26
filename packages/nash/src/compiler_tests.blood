@@ -3677,4 +3677,497 @@ test \"peeled let? record fields, large record reuse, and short-circuit assert s
     assert(false_cnt == 0u32)
 }
 
+priv fn test_git_ok(repo_dir: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo_dir.clone()
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    let ok = match out.status {
+        .Code { code: 0u8 } => true
+        _ => false
+    }
+    assert(ok)
+}
+
+priv fn test_git_init_and_commit(repo_dir: str, msg: str, tag_name: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let a_init = Vec.new<str>()
+    a_init.push("init")
+    a_init.push("--quiet")
+    a_init.push("-b")
+    a_init.push("main")
+    test_git_ok(repo_dir, a_init.view_of())?
+
+    let a_add = Vec.new<str>()
+    a_add.push("add")
+    a_add.push("-A")
+    test_git_ok(repo_dir, a_add.view_of())?
+
+    let a_commit = Vec.new<str>()
+    a_commit.push("-c")
+    a_commit.push("user.name=NashTest")
+    a_commit.push("-c")
+    a_commit.push("user.email=test@nash.local")
+    a_commit.push("commit")
+    a_commit.push("--quiet")
+    a_commit.push("-m")
+    a_commit.push(msg.clone())
+    test_git_ok(repo_dir, a_commit.view_of())?
+
+    if tag_name != "" {
+        let a_tag = Vec.new<str>()
+        a_tag.push("tag")
+        a_tag.push(tag_name.clone())
+        test_git_ok(repo_dir, a_tag.view_of())?
+    }
+}
+
+priv fn test_git_commit_and_tag(repo_dir: str, msg: str, tag_name: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let a_add = Vec.new<str>()
+    a_add.push("add")
+    a_add.push("-A")
+    test_git_ok(repo_dir, a_add.view_of())?
+
+    let a_commit = Vec.new<str>()
+    a_commit.push("-c")
+    a_commit.push("user.name=NashTest")
+    a_commit.push("-c")
+    a_commit.push("user.email=test@nash.local")
+    a_commit.push("commit")
+    a_commit.push("--quiet")
+    a_commit.push("-m")
+    a_commit.push(msg.clone())
+    test_git_ok(repo_dir, a_commit.view_of())?
+
+    if tag_name != "" {
+        let a_tag = Vec.new<str>()
+        a_tag.push("tag")
+        a_tag.push(tag_name.clone())
+        test_git_ok(repo_dir, a_tag.view_of())?
+    }
+}
+
+test "nash.json and nash.lock provenance parsing, shorthand classification, and canonical JSON roundtrip" {
+    let (n1, r1) = parse_pkg_spec("@acme/math")?
+    assert(n1 == "@acme/math" && r1 == "")
+    let (n2, r2) = parse_pkg_spec("@acme/math@v0.2.0")?
+    assert(n2 == "@acme/math" && r2 == "v0.2.0")
+
+    let bad_spec_code = ""
+    let _ = parse_pkg_spec("@acme/math@") catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { bad_spec_code = c }, .None => {} }
+            ("", "")
+        }
+    }
+    assert(bad_spec_code == "nash::pkg::invalid_spec")
+
+    let cfg_json = "{\n  \"name\": \"@demo/app\",\n  \"version\": \"0.2.0\",\n  \"src\": \"src\",\n  \"optimize\": \"budget\",\n  \"dependencies\": {\n    \"@zeta/lib\": \"v1.0.0\",\n    \"@acme/local\": \"../acme-local\",\n    \"@beta/mono\": { \"git\": \"https://example.com/mono.git\", \"rev\": \"main\", \"subdir\": \"pkgs/beta\" }\n  }\n}\n"
+    let cfg = NashConfig.from_json(cfg_json)?
+    assert(cfg.name == "@demo/app")
+    assert(cfg.optimize == .Budget)
+    assert(cfg.dep_entries.len() == 3u64)
+
+    // Verify shorthand classification: ref string vs path string
+    let saw_zeta = false
+    let saw_local = false
+    let saw_mono = false
+    for i in 0..cfg.dep_entries.len() {
+        let d = cfg.dep_entries[i]
+        if d.name == "@zeta/lib" {
+            assert(d.path == "" && d.rev == "v1.0.0" && d.version == "v1.0.0")
+            saw_zeta = true
+        } else if d.name == "@acme/local" {
+            assert(d.path == "../acme-local" && d.rev == "")
+            saw_local = true
+        } else if d.name == "@beta/mono" {
+            assert(d.git == "https://example.com/mono.git" && d.rev == "main" && d.subdir == "pkgs/beta")
+            saw_mono = true
+        }
+    }
+    assert(saw_zeta && saw_local && saw_mono)
+
+    // Canonical serialization sorts keys lexicographically and round-trips identically
+    let ser1 = NashConfig.to_json(cfg)
+    let cfg2 = NashConfig.from_json(ser1)?
+    let ser2 = NashConfig.to_json(cfg2)
+    assert(ser1 == ser2)
+    assert(ser1.contains("\"@acme/local\": \"../acme-local\""))
+    assert(ser1.contains("\"@zeta/lib\": \"v1.0.0\""))
+
+    // NashLock canonical serialization omits empty optional fields and sorts keys
+    let lk = NashLock.empty()
+    lk.packages.insert(
+        "@zeta/lib",
+        LockPackage {
+            name: "@zeta/lib",
+            version: "1.0.0",
+            hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            source: "https://github.com/zeta/lib.git",
+            rev: "0123456789abcdef0123456789abcdef01234567",
+            ref_name: "v1.0.0",
+            path: "packages/zeta/lib",
+        },
+    )
+    lk.packages.insert(
+        "@acme/core",
+        LockPackage {
+            name: "@acme/core",
+            version: "0.1.0",
+            hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            path: "packages/acme/core",
+        },
+    )
+    let lk_json = NashLock.to_json(lk)
+    let lk2 = NashLock.from_json(lk_json)?
+    assert(NashLock.to_json(lk2) == lk_json)
+    // Sorted order: @acme/core appears before @zeta/lib
+    let lk_core = lk2.packages.get("@acme/core") catch { NotFound => LockPackage { name: "" } }
+    let lk_zeta = lk2.packages.get("@zeta/lib") catch { NotFound => LockPackage { name: "" } }
+    assert(lk_core.version == "0.1.0" && lk_core.source == "" && lk_core.rev == "")
+    assert(lk_zeta.ref_name == "v1.0.0" && lk_zeta.rev == "0123456789abcdef0123456789abcdef01234567")
+}
+
+test "vendor-first pkg add/verify/lock/update/prune with local git repos, transitive vendoring, and junk stripping" {
+    provide { std.sys.Host } {
+    let td = std.test.TempDir.new_in("/tmp", "nash_vendor_e2e_")?
+    defer { td.close_quiet() }
+    let root = td.path()
+
+    // 1. Build real local git repo `@acme/core` (v0.1.0)
+    let core_repo = std.path.join(root, "repos/acme-core")
+    std.sys.Fs.make_dir_all(std.path.join(core_repo, "src"))?
+    std.sys.Fs.write(
+        std.path.join(core_repo, "nash.json"),
+        std.bytes.of_str("{\n  \"name\": \"@acme/core\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\"\n}\n"),
+    )?
+    std.sys.Fs.write(std.path.join(core_repo, "LICENSE"), std.bytes.of_str("MIT License\n"))?
+    std.sys.Fs.write(std.path.join(core_repo, "README.md"), std.bytes.of_str("# Core junk readme\n"))?
+    std.sys.Fs.write(
+        std.path.join(core_repo, "src/mod.nash"),
+        std.bytes.of_str("pub const BASE: Int = 2\n\npub fn mul_base(x: Int) -> Int:\n    x * BASE\n"),
+    )?
+    test_git_init_and_commit(core_repo, "core v0.1.0", "v0.1.0")?
+
+    // 2. Build real local git repo `@acme/math` (v0.1.0) depending on `@acme/core` + lots of junk files
+    let math_repo = std.path.join(root, "repos/acme-math")
+    std.sys.Fs.make_dir_all(std.path.join(math_repo, "src/empty_junk"))?
+    std.sys.Fs.make_dir_all(std.path.join(math_repo, "examples"))?
+    let math_manifest_v1 = "{\n  \"name\": \"@acme/math\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\",\n  \"dependencies\": {\n    \"@acme/core\": { \"git\": \"file://${core_repo}\", \"rev\": \"v0.1.0\" }\n  }\n}\n"
+    std.sys.Fs.write(std.path.join(math_repo, "nash.json"), std.bytes.of_str(math_manifest_v1))?
+    std.sys.Fs.write(std.path.join(math_repo, "LICENSE"), std.bytes.of_str("Apache-2.0\n"))?
+    std.sys.Fs.write(std.path.join(math_repo, "README.md"), std.bytes.of_str("# Junk README\n"))?
+    std.sys.Fs.write(std.path.join(math_repo, "examples/junk.nash"), std.bytes.of_str("pub const JUNK: Int = 999\n"))?
+    std.sys.Fs.write(std.path.join(math_repo, "src/notes.txt"), std.bytes.of_str("not nash source\n"))?
+    std.sys.Fs.write(std.path.join(math_repo, "src/empty_junk/doc.md"), std.bytes.of_str("strip me\n"))?
+    std.sys.Fs.write(
+        std.path.join(math_repo, "src/old_helper.nash"),
+        std.bytes.of_str("pub fn legacy(x: Int) -> Int:\n    x + 1\n"),
+    )?
+    std.sys.Fs.write(
+        std.path.join(math_repo, "src/mod.nash"),
+        std.bytes.of_str("import @acme/core.{mul_base}\n\npub fn double(x: Int) -> Int:\n    mul_base(x)\n"),
+    )?
+    test_git_init_and_commit(math_repo, "math v0.1.0", "v0.1.0")?
+
+    // 3. Create consumer app project and run `pkg_add`
+    let app_dir = std.path.join(root, "app")
+    std.sys.Fs.make_dir_all(std.path.join(app_dir, "src"))?
+    std.sys.Fs.write(
+        std.path.join(app_dir, "nash.json"),
+        std.bytes.of_str("{\n  \"name\": \"@demo/app\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\"\n}\n"),
+    )?
+    let app_src_v1 = "import @acme/math\n\ntest \"vendored math v0.1.0 works offline\":\n    assert math.double(21) == 42\n"
+    std.sys.Fs.write(std.path.join(app_dir, "src/main.nash"), std.bytes.of_str(app_src_v1))?
+
+    let math_url = "file://${math_repo}"
+    let add_sum = pkg_add(app_dir, "@acme/math@v0.1.0", .Some(math_url.clone()), .None, .None, .None)?
+    assert(add_sum.action == "add")
+    assert(add_sum.packages.len() == 2u64)
+
+    // Verify clean stripped vendoring for `@acme/math` and transitive `@acme/core`
+    let vend_math = std.path.join(app_dir, "packages/acme/math")
+    let vend_core = std.path.join(app_dir, "packages/acme/core")
+    assert(std.sys.Fs.exists(std.path.join(vend_math, "nash.json"))?)
+    assert(std.sys.Fs.exists(std.path.join(vend_math, "LICENSE"))?)
+    assert(std.sys.Fs.exists(std.path.join(vend_math, "src/mod.nash"))?)
+    assert(std.sys.Fs.exists(std.path.join(vend_math, "src/old_helper.nash"))?)
+    assert(!std.sys.Fs.exists(std.path.join(vend_math, ".git"))?)
+    assert(!std.sys.Fs.exists(std.path.join(vend_math, "README.md"))?)
+    assert(!std.sys.Fs.exists(std.path.join(vend_math, "examples"))?)
+    assert(!std.sys.Fs.exists(std.path.join(vend_math, "src/notes.txt"))?)
+    assert(!std.sys.Fs.exists(std.path.join(vend_math, "src/empty_junk"))?)
+
+    assert(std.sys.Fs.exists(std.path.join(vend_core, "nash.json"))?)
+    assert(std.sys.Fs.exists(std.path.join(vend_core, "LICENSE"))?)
+    assert(std.sys.Fs.exists(std.path.join(vend_core, "src/mod.nash"))?)
+    assert(!std.sys.Fs.exists(std.path.join(vend_core, ".git"))?)
+    assert(!std.sys.Fs.exists(std.path.join(vend_core, "README.md"))?)
+
+    // Verify `nash.lock` provenance & hashes
+    let lock_text_v1 = std.sys.Fs.read_text(std.path.join(app_dir, "nash.lock"))?
+    let lock_v1 = NashLock.from_json(lock_text_v1)?
+    let lk_math_v1 = lock_v1.packages.get("@acme/math") catch { NotFound => LockPackage { name: "" } }
+    let lk_core_v1 = lock_v1.packages.get("@acme/core") catch { NotFound => LockPackage { name: "" } }
+    assert(lk_math_v1.rev.len() == 40u64)
+    assert(lk_math_v1.hash.len() == 64u64)
+    assert(lk_math_v1.ref_name == "v0.1.0")
+    assert(lk_math_v1.source == math_url)
+    assert(lk_math_v1.path == "packages/acme/math")
+    assert(lk_core_v1.rev.len() == 40u64)
+    assert(lk_core_v1.hash.len() == 64u64)
+    assert(lk_core_v1.path == "packages/acme/core")
+
+    // Offline compile & test succeeds!
+    let (_, units_v1) = load_project_dir(app_dir)?
+    let res_v1 = run_sources_tests(units_v1, CodegenOpts.release_balanced())?
+    assert(res_v1.len() == 1u64 && res_v1[0].passed)
+
+    // 4. `pkg_verify` passes on clean vendored tree
+    let ver_ok = pkg_verify(app_dir)?
+    assert(ver_ok.verified_packages.len() == 2u64)
+    assert(ver_ok.stale_dirs.is_empty())
+    assert(ver_ok.stale_lock_entries.is_empty())
+
+    // 5. Tamper detection: edit 1 character in vendored `packages/acme/math/src/mod.nash`
+    let vend_mod_path = std.path.join(vend_math, "src/mod.nash")
+    let orig_mod_src = std.sys.Fs.read_text(vend_mod_path)?
+    std.sys.Fs.write(vend_mod_path, std.bytes.of_str("${orig_mod_src}-- tampered\n"))?
+
+    let verify_err = ""
+    let _ = pkg_verify(app_dir) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { verify_err = c }, .None => {} }
+            PkgVerifySummary { verified_packages: Vec.new<PkgEntryResult>(), stale_dirs: Vec.new<str>(), stale_lock_entries: Vec.new<str>() }
+        }
+    }
+    assert(verify_err == "nash::pkg::lock_hash_mismatch")
+
+    let load_err = ""
+    let _ = load_project_dir(app_dir) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { load_err = c }, .None => {} }
+            (NashConfig.default(), Vec.new<SourceUnit>())
+        }
+    }
+    assert(load_err == "nash::pkg::lock_hash_mismatch")
+
+    // `pkg_lock` re-locks the intentional local edit while preserving git provenance!
+    let relock_sum = pkg_lock(app_dir)?
+    assert(relock_sum.packages.len() == 2u64)
+    let ver_after_lock = pkg_verify(app_dir)?
+    assert(ver_after_lock.verified_packages.len() == 2u64)
+    let lock_after_relock = NashLock.from_json(std.sys.Fs.read_text(std.path.join(app_dir, "nash.lock"))?)?
+    let lk_relocked_math = lock_after_relock.packages.get("@acme/math") catch { NotFound => LockPackage { name: "" } }
+    assert(lk_relocked_math.source == math_url)
+    assert(lk_relocked_math.rev == lk_math_v1.rev)
+    assert(lk_relocked_math.hash != lk_math_v1.hash)
+
+    // 6. Commit `v0.2.0` in `@acme/math` removing `src/old_helper.nash` and adding `triple`
+    std.sys.Fs.remove(std.path.join(math_repo, "src/old_helper.nash"))?
+    std.sys.Fs.write(
+        std.path.join(math_repo, "nash.json"),
+        std.bytes.of_str("{\n  \"name\": \"@acme/math\",\n  \"version\": \"0.2.0\",\n  \"src\": \"src\",\n  \"dependencies\": {\n    \"@acme/core\": { \"git\": \"file://${core_repo}\", \"rev\": \"v0.1.0\" }\n  }\n}\n"),
+    )?
+    std.sys.Fs.write(
+        std.path.join(math_repo, "src/mod.nash"),
+        std.bytes.of_str("import @acme/core.{mul_base}\n\npub fn double(x: Int) -> Int:\n    mul_base(x)\n\npub fn triple(x: Int) -> Int:\n    x * 3\n"),
+    )?
+    test_git_commit_and_tag(math_repo, "math v0.2.0", "v0.2.0")?
+
+    let upd_sum = pkg_update(app_dir, .Some("@acme/math"), .Some("v0.2.0"))?
+    assert(upd_sum.action == "update")
+    assert(!std.sys.Fs.exists(std.path.join(vend_math, "src/old_helper.nash"))?)
+    assert(std.sys.Fs.exists(std.path.join(vend_math, "src/mod.nash"))?)
+
+    let lock_v2 = NashLock.from_json(std.sys.Fs.read_text(std.path.join(app_dir, "nash.lock"))?)?
+    let lk_math_v2 = lock_v2.packages.get("@acme/math") catch { NotFound => LockPackage { name: "" } }
+    assert(lk_math_v2.version == "0.2.0")
+    assert(lk_math_v2.ref_name == "v0.2.0")
+    assert(lk_math_v2.rev.len() == 40u64 && lk_math_v2.rev != lk_math_v1.rev)
+    assert(lk_math_v2.hash != lk_math_v1.hash)
+
+    let app_src_v2 = "import @acme/math\n\ntest \"vendored math v0.2.0 triple works offline\":\n    assert math.double(5) == 10\n    assert math.triple(7) == 21\n"
+    std.sys.Fs.write(std.path.join(app_dir, "src/main.nash"), std.bytes.of_str(app_src_v2))?
+    let (_, units_v2) = load_project_dir(app_dir)?
+    let res_v2 = run_sources_tests(units_v2, CodegenOpts.release_balanced())?
+    assert(res_v2.len() == 1u64 && res_v2[0].passed)
+
+    // 7. `pkg_prune`: drop `@acme/math` from `nash.json`, check stale detection, then prune cleanly
+    std.sys.Fs.write(
+        std.path.join(app_dir, "nash.json"),
+        std.bytes.of_str("{\n  \"name\": \"@demo/app\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\"\n}\n"),
+    )?
+    let ver_stale = pkg_verify(app_dir)?
+    assert(ver_stale.verified_packages.is_empty())
+    assert(ver_stale.stale_dirs.len() == 2u64)
+    assert(ver_stale.stale_lock_entries.len() == 2u64)
+
+    let prune_sum = pkg_prune(app_dir)?
+    assert(prune_sum.removed_dirs.len() == 2u64)
+    assert(prune_sum.removed_lock_entries.len() == 2u64)
+    assert(prune_sum.kept_count == 0u64)
+    assert(!std.sys.Fs.exists(std.path.join(app_dir, "packages"))?)
+    let lock_pruned = NashLock.from_json(std.sys.Fs.read_text(std.path.join(app_dir, "nash.lock"))?)?
+    assert(lock_pruned.packages.len() == 0u64)
+
+    // 8. Verify missing lockfile and unlocked dependency error codes
+    let lock_file = std.path.join(app_dir, "nash.lock")
+    std.sys.Fs.remove(lock_file)?
+    let local_util = std.path.join(root, "local-util")
+    std.sys.Fs.make_dir_all(std.path.join(local_util, "src"))?
+    std.sys.Fs.write(
+        std.path.join(local_util, "nash.json"),
+        std.bytes.of_str("{\n  \"name\": \"@local/util\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\"\n}\n"),
+    )?
+    std.sys.Fs.write(std.path.join(local_util, "LICENSE"), std.bytes.of_str("MIT\n"))?
+    std.sys.Fs.write(std.path.join(local_util, "README.md"), std.bytes.of_str("junk\n"))?
+    std.sys.Fs.write(
+        std.path.join(local_util, "src/mod.nash"),
+        std.bytes.of_str("pub fn bonus() -> Int:\n    10\n"),
+    )?
+
+    // Local `--path` vendoring into `packages/local/util/`
+    let path_add = pkg_add(app_dir, "@local/util", .None, .None, .Some("../local-util"), .None)?
+    assert(path_add.packages.len() == 1u64)
+    assert(std.sys.Fs.exists(std.path.join(app_dir, "packages/local/util/nash.json"))?)
+    assert(std.sys.Fs.exists(std.path.join(app_dir, "packages/local/util/LICENSE"))?)
+    assert(std.sys.Fs.exists(std.path.join(app_dir, "packages/local/util/src/mod.nash"))?)
+    assert(!std.sys.Fs.exists(std.path.join(app_dir, "packages/local/util/README.md"))?)
+
+    let lock_path_obj = NashLock.from_json(std.sys.Fs.read_text(lock_file)?)?
+    let lk_util = lock_path_obj.packages.get("@local/util") catch { NotFound => LockPackage { name: "" } }
+    assert(lk_util.source == "path:../local-util")
+    assert(lk_util.path == "packages/local/util")
+    assert(lk_util.rev == "")
+
+    // Edit upstream `local-util` to return 25; offline compiler MUST still see vendored 10!
+    std.sys.Fs.write(
+        std.path.join(local_util, "src/mod.nash"),
+        std.bytes.of_str("pub fn bonus() -> Int:\n    25\n"),
+    )?
+    std.sys.Fs.write(
+        std.path.join(app_dir, "src/main.nash"),
+        std.bytes.of_str("import @local/util\n\ntest \"vendored snapshot\":\n    assert util.bonus() == 10\n"),
+    )?
+    let (_, u_snap) = load_project_dir(app_dir)?
+    let r_snap = run_sources_tests(u_snap, CodegenOpts.release_balanced())?
+    assert(r_snap.len() == 1u64 && r_snap[0].passed)
+
+    // `pkg_update` refreshes from `../local-util` -> now vendored copy returns 25!
+    let path_upd = pkg_update(app_dir, .None, .None)?
+    assert(path_upd.packages.len() == 1u64)
+    let _ = pkg_verify(app_dir)?
+    std.sys.Fs.write(
+        std.path.join(app_dir, "src/main.nash"),
+        std.bytes.of_str("import @local/util\n\ntest \"updated local path vendor\":\n    assert util.bonus() == 25\n"),
+    )?
+    let (_, u_upd) = load_project_dir(app_dir)?
+    let r_upd = run_sources_tests(u_upd, CodegenOpts.release_balanced())?
+    assert(r_upd.len() == 1u64 && r_upd[0].passed)
+
+    // Missing lockfile check & unlocked dependency check
+    std.sys.Fs.remove(lock_file)?
+    let miss_lk_code = ""
+    let _ = pkg_verify(app_dir) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { miss_lk_code = c }, .None => {} }
+            PkgVerifySummary { verified_packages: Vec.new<PkgEntryResult>(), stale_dirs: Vec.new<str>(), stale_lock_entries: Vec.new<str>() }
+        }
+    }
+    assert(miss_lk_code == "nash::pkg::missing_lockfile")
+
+    std.sys.Fs.write(lock_file, std.bytes.of_str("{\n  \"packages\": {}\n}\n"))?
+    let unlk_code = ""
+    let _ = pkg_verify(app_dir) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { unlk_code = c }, .None => {} }
+            PkgVerifySummary { verified_packages: Vec.new<PkgEntryResult>(), stale_dirs: Vec.new<str>(), stale_lock_entries: Vec.new<str>() }
+        }
+    }
+    assert(unlk_code == "nash::pkg::unlocked_dependency")
+    }
+}
+
+test "vendor-first pkg add supports git monorepo --subdir and exact commit SHA checkout" {
+    provide { std.sys.Host } {
+    let td = std.test.TempDir.new_in("/tmp", "nash_vendor_mono_")?
+    defer { td.close_quiet() }
+    let root = td.path()
+
+    let mono_repo = std.path.join(root, "mono")
+    let sub_pkg = std.path.join(mono_repo, "packages/token")
+    std.sys.Fs.make_dir_all(std.path.join(sub_pkg, "src"))?
+    std.sys.Fs.write(
+        std.path.join(sub_pkg, "nash.json"),
+        std.bytes.of_str("{\n  \"name\": \"@mono/token\",\n  \"version\": \"0.3.0\",\n  \"src\": \"src\"\n}\n"),
+    )?
+    std.sys.Fs.write(
+        std.path.join(sub_pkg, "src/mod.nash"),
+        std.bytes.of_str("pub const DECIMALS: Int = 6\n"),
+    )?
+    test_git_init_and_commit(mono_repo, "monorepo v1", "")?
+
+    // Capture exact commit SHA
+    let sha_cmd = std.sys.command("git")
+    sha_cmd.cwd = mono_repo.clone()
+    sha_cmd.args.push("rev-parse")
+    sha_cmd.args.push("HEAD")
+    let sha_out = std.sys.Process.run_status(sha_cmd)?
+    let sha_raw = sha_out.stdout.clone()
+    let sha = if sha_raw.ends_with("\n") { sha_raw[0..(sha_raw.len() - 1u64)].clone() } else { sha_raw }
+    assert(sha.len() == 40u64)
+
+    // Add a newer commit on main so checking out `sha` proves exact commit SHA checkout!
+    std.sys.Fs.write(
+        std.path.join(sub_pkg, "src/mod.nash"),
+        std.bytes.of_str("pub const DECIMALS: Int = 8\n"),
+    )?
+    test_git_commit_and_tag(mono_repo, "monorepo v2", "")?
+
+    let app_dir = std.path.join(root, "app")
+    std.sys.Fs.make_dir_all(std.path.join(app_dir, "src"))?
+    std.sys.Fs.write(
+        std.path.join(app_dir, "nash.json"),
+        std.bytes.of_str("{\n  \"name\": \"@demo/mono_app\",\n  \"version\": \"0.1.0\",\n  \"src\": \"src\"\n}\n"),
+    )?
+    std.sys.Fs.write(
+        std.path.join(app_dir, "src/main.nash"),
+        std.bytes.of_str("import @mono/token\n\ntest \"pinned sha decimals == 6\":\n    assert token.DECIMALS == 6\n"),
+    )?
+
+    let sum = pkg_add(
+        app_dir,
+        "@mono/token",
+        .Some("file://${mono_repo}"),
+        .Some(sha.clone()),
+        .None,
+        .Some("packages/token"),
+    )?
+    assert(sum.packages.len() == 1u64)
+    assert(sum.packages[0].rev == sha)
+    let lock = NashLock.from_json(std.sys.Fs.read_text(std.path.join(app_dir, "nash.lock"))?)?
+    let lp = lock.packages.get("@mono/token") catch { NotFound => LockPackage { name: "" } }
+    assert(lp.subdir == "packages/token")
+    assert(lp.rev == sha)
+
+    let (_, units) = load_project_dir(app_dir)?
+    let tres = run_sources_tests(units, CodegenOpts.release_balanced())?
+    assert(tres.len() == 1u64 && tres[0].passed)
+
+    // Unsafe `..` subdir is rejected
+    let bad_sub = ""
+    let _ = pkg_add(app_dir, "@mono/bad", .Some("file://${mono_repo}"), .None, .None, .Some("../escape")) catch {
+        CompileError.Error(d) => {
+            match d.code { .Some(c) => { bad_sub = c }, .None => {} }
+            PkgOpSummary { action: "", packages: Vec.new<PkgEntryResult>(), lock_path: "" }
+        }
+    }
+    assert(bad_sub == "nash::pkg::invalid_spec")
+    }
+}
+
+
+
 

@@ -15,6 +15,9 @@ pub service Status {
     fn fmt_file(path: str, check_only: bool);
     fn fmt_summary(file_count: u64, changed_count: u64, check_only: bool);
     fn semantic_hash(name: str, semantic: str, flat_hash: str);
+    fn pkg_op(summary: PkgOpSummary);
+    fn pkg_prune(summary: PkgPruneSummary);
+    fn pkg_verify(summary: PkgVerifySummary);
     fn warn(msg: str);
 }
 
@@ -443,6 +446,79 @@ pub layer Status.Styled(color: bool, verbose: bool): Status needs { std.sys.Stdi
         status_write_out("  ${p.accent.apply("◆")} ${p.bold.apply("hash")}    ${status_pad_right(name, 16u64)} ${p.dim.apply("sem=")}${semantic}${dot_sep(p)}${p.dim.apply("flat_blake2b224=")}${flat_hash}")
     }
 
+    fn pkg_op(summary: PkgOpSummary) {
+        let p = make_palette(color)
+        for i in 0..summary.packages.len() {
+            let e = summary.packages[i]
+            let short_hash = if e.hash.len() >= 12u64 { e.hash[0..12].clone() } else { e.hash.clone() }
+            let files_noun = if e.nash_files == 1u64 { "1 file" } else { "${std.text.show(e.nash_files)} files" }
+            let meta = if e.ref_name != "" {
+                "${e.version} (${e.ref_name})"
+            } else {
+                e.version.clone()
+            }
+            let line = "  ${p.ok.apply("✓")} ${p.bold.apply("pkg")}     ${status_pad_right(e.name, 22u64)} ${meta}${dot_sep(p)}${p.dim.apply(e.path)}${dot_sep(p)}${p.dim.apply("hash=${short_hash}")}${dot_sep(p)}${p.dim.apply(files_noun)}"
+            if e.rev != "" {
+                let short_rev = if e.rev.len() >= 8u64 { e.rev[0..8].clone() } else { e.rev.clone() }
+                line.push(dot_sep(p))
+                line.push(p.dim.apply("rev=${short_rev}"))
+            }
+            if verbose && e.source != "" {
+                line.push(dot_sep(p))
+                line.push(p.dim.apply(e.source))
+            }
+            status_write_out(line)
+        }
+        let n = summary.packages.len()
+        if n > 0u64 {
+            status_write_out(format_rule_line(color))
+        }
+        let noun = if n == 1u64 { "package" } else { "packages" }
+        status_write_out("  ${p.accent.apply("◆")} pkg ${summary.action}${dot_sep(p)}${std.text.show(n)} ${noun}${dot_sep(p)}${p.dim.apply("nash.lock updated")}")
+    }
+
+    fn pkg_prune(summary: PkgPruneSummary) {
+        let p = make_palette(color)
+        for i in 0..summary.removed_dirs.len() {
+            let pkg = summary.removed_dirs[i]
+            status_write_out("  ${p.ok.apply("✓")} ${p.bold.apply("prune")}   ${status_pad_right(pkg, 22u64)} ${p.dim.apply("removed packages/${pkg_subpath(pkg)}")}")
+        }
+        let rd = summary.removed_dirs.len()
+        let rl = summary.removed_lock_entries.len()
+        if rd == 0u64 && rl == 0u64 {
+            status_write_out("  ${p.accent.apply("◆")} ${p.bold.apply("prune")}   nothing to prune${dot_sep(p)}${p.dim.apply("${std.text.show(summary.kept_count)} kept")}")
+        } else {
+            if rd > 0u64 {
+                status_write_out(format_rule_line(color))
+            }
+            let dnoun = if rd == 1u64 { "dir" } else { "dirs" }
+            let lnoun = if rl == 1u64 { "lock entry" } else { "lock entries" }
+            status_write_out("  ${p.accent.apply("◆")} ${p.bold.apply("prune")}   removed ${std.text.show(rd)} ${dnoun}${dot_sep(p)}${std.text.show(rl)} ${lnoun}${dot_sep(p)}${p.dim.apply("${std.text.show(summary.kept_count)} kept")}")
+        }
+    }
+
+    fn pkg_verify(summary: PkgVerifySummary) {
+        let p = make_palette(color)
+        if verbose {
+            for i in 0..summary.verified_packages.len() {
+                let e = summary.verified_packages[i]
+                let short_hash = if e.hash.len() >= 12u64 { e.hash[0..12].clone() } else { e.hash.clone() }
+                status_write_out("  ${p.ok.apply("✓")} ${p.bold.apply("verify")}  ${status_pad_right(e.name, 22u64)} ${p.dim.apply(e.path)}${dot_sep(p)}${p.dim.apply("hash=${short_hash}")}")
+            }
+        }
+        for i in 0..summary.stale_dirs.len() {
+            let pkg = summary.stale_dirs[i]
+            biopsy.emit(biopsy.Report.warning("stale unreferenced vendored package `${pkg}` under `packages/` — run `nash pkg prune`"))
+        }
+        for i in 0..summary.stale_lock_entries.len() {
+            let pkg = summary.stale_lock_entries[i]
+            biopsy.emit(biopsy.Report.warning("stale unreferenced lock entry `${pkg}` in `nash.lock` — run `nash pkg prune`"))
+        }
+        let n = summary.verified_packages.len()
+        let noun = if n == 1u64 { "package" } else { "packages" }
+        status_write_out("  ${p.ok.apply("◆")} ${p.bold.apply("verify")}  ${std.text.show(n)} ${noun} verified${dot_sep(p)}${p.dim.apply("nash.lock ok")}")
+    }
+
     fn warn(msg: str) {
         biopsy.emit(biopsy.Report.warning(msg))
     }
@@ -503,9 +579,38 @@ pub layer Status.Quiet(color: bool): Status needs { std.sys.Stdio, biopsy.Sink }
         status_write_out("${name}\t${semantic}\t${flat_hash}")
     }
 
+    fn pkg_op(summary: PkgOpSummary) {
+        let _ = summary
+    }
+
+    fn pkg_prune(summary: PkgPruneSummary) {
+        let _ = summary
+    }
+
+    fn pkg_verify(summary: PkgVerifySummary) {
+        for i in 0..summary.stale_dirs.len() {
+            let pkg = summary.stale_dirs[i]
+            biopsy.emit(biopsy.Report.warning("stale unreferenced vendored package `${pkg}` under `packages/` — run `nash pkg prune`"))
+        }
+        for i in 0..summary.stale_lock_entries.len() {
+            let pkg = summary.stale_lock_entries[i]
+            biopsy.emit(biopsy.Report.warning("stale unreferenced lock entry `${pkg}` in `nash.lock` — run `nash pkg prune`"))
+        }
+    }
+
     fn warn(msg: str) {
         biopsy.emit(biopsy.Report.warning(msg))
     }
+}
+
+priv fn json_str_array(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_escape(items[i]))
+    }
+    out.push("]")
+    out
 }
 
 /// Machine-readable NDJSON status layer (used automatically when `--format=json` is active).
@@ -572,6 +677,31 @@ pub layer Status.Json: Status needs { std.sys.Stdio, biopsy.Sink } {
 
     fn semantic_hash(name: str, semantic: str, flat_hash: str) {
         status_write_out("{\"event\":\"semantic_hash\",\"name\":${json_escape(name)},\"semantic_hash\":${json_escape(semantic)},\"flat_blake2b224\":${json_escape(flat_hash)}}")
+    }
+
+    fn pkg_op(summary: PkgOpSummary) {
+        for i in 0..summary.packages.len() {
+            let e = summary.packages[i]
+            let dir_s = if e.direct { "true" } else { "false" }
+            status_write_out(
+                "{\"event\":\"pkg_entry\",\"action\":${json_escape(summary.action)},\"name\":${json_escape(e.name)},\"version\":${json_escape(e.version)},\"path\":${json_escape(e.path)},\"source\":${json_escape(e.source)},\"ref\":${json_escape(e.ref_name)},\"rev\":${json_escape(e.rev)},\"hash\":${json_escape(e.hash)},\"nash_files\":${std.text.show(e.nash_files)},\"direct\":${dir_s}}",
+            )
+        }
+        status_write_out(
+            "{\"event\":\"pkg_summary\",\"action\":${json_escape(summary.action)},\"count\":${std.text.show(summary.packages.len())},\"lock_path\":${json_escape(summary.lock_path)}}",
+        )
+    }
+
+    fn pkg_prune(summary: PkgPruneSummary) {
+        status_write_out(
+            "{\"event\":\"pkg_prune\",\"removed_dirs\":${json_str_array(summary.removed_dirs.view_of())},\"removed_lock_entries\":${json_str_array(summary.removed_lock_entries.view_of())},\"kept\":${std.text.show(summary.kept_count)}}",
+        )
+    }
+
+    fn pkg_verify(summary: PkgVerifySummary) {
+        status_write_out(
+            "{\"event\":\"pkg_verify\",\"status\":\"ok\",\"verified\":${std.text.show(summary.verified_packages.len())},\"stale_dirs\":${json_str_array(summary.stale_dirs.view_of())},\"stale_lock_entries\":${json_str_array(summary.stale_lock_entries.view_of())}}",
+        )
     }
 
     fn warn(msg: str) {

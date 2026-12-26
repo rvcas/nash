@@ -78,6 +78,62 @@ pub enum NashCmd {
         /// Check formatting without modifying files (exit 1 if unformatted).
         check: bool,
     },
+    /// Manage vendored external `@author/package` dependencies and `nash.lock`.
+    Pkg {
+        /// Package management subcommand.
+        cmd: PkgCmd,
+    },
+}
+
+/// Package management subcommands (`nash pkg <subcommand>`).
+@derive(cli.Command)
+pub enum PkgCmd {
+    /// Fetch and vendor an external `@author/package[@ref]` into `packages/` and pin in `nash.lock`.
+    Add {
+        /// Package specifier (`@author/package` or `@author/package@ref`).
+        @cli.Command(positional: true)
+        spec: str,
+        /// Target Nash project directory containing `nash.json` (default: `.`).
+        @cli.Command(short: "C")
+        project: Option<str>,
+        /// Explicit Git repository URL (defaults to `https://github.com/<author>/<package>.git`).
+        git: Option<str>,
+        /// Git tag, branch, or commit SHA to check out.
+        rev: Option<str>,
+        /// Local filesystem path to vendor into `packages/<author>/<package>`.
+        path: Option<str>,
+        /// Optional subdirectory inside a Git repository (for monorepos).
+        subdir: Option<str>,
+    },
+    /// Refresh one or all vendored dependencies from upstream and update `nash.lock`.
+    Update {
+        /// Optional `@author/package` to update (updates all dependencies if omitted).
+        @cli.Command(positional: true)
+        package: Option<str>,
+        /// Target Nash project directory containing `nash.json` (default: `.`).
+        @cli.Command(short: "C")
+        project: Option<str>,
+        /// New Git tag, branch, or commit SHA when updating a specific package.
+        rev: Option<str>,
+    },
+    /// Remove unreferenced packages from `packages/` and prune stale entries from `nash.lock`.
+    Prune {
+        /// Target Nash project directory containing `nash.json` (default: `.`).
+        @cli.Command(short: "C")
+        project: Option<str>,
+    },
+    /// Verify offline that all dependencies match `nash.lock` BLAKE2b-256 hashes.
+    Verify {
+        /// Target Nash project directory containing `nash.json` (default: `.`).
+        @cli.Command(short: "C")
+        project: Option<str>,
+    },
+    /// Recompute BLAKE2b-256 hashes offline from disk and rewrite canonical `nash.lock`.
+    Lock {
+        /// Target Nash project directory containing `nash.json` (default: `.`).
+        @cli.Command(short: "C")
+        project: Option<str>,
+    },
 }
 
 priv fn make_opts(release: bool, no_opt: bool, profile_opt: Option<OptimizeProfile>, default_profile: OptimizeProfile) -> CodegenOpts {
@@ -239,7 +295,49 @@ priv fn emit_units_warnings(warns: [Diag], units: [SourceUnit], quiet: bool) nee
     }
 }
 
-priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, biopsy.Sink, Status } {
+priv fn resolve_project_dir(project: Option<str>) -> str {
+    match project {
+        .Some(p) if p != "" => p.clone()
+        _ => "."
+    }
+}
+
+priv fn run_pkg_cmd(cmd: PkgCmd) -> u8 needs { std.sys.Fs, std.sys.Process, biopsy.Sink, Status } {
+    match cmd {
+        .Add { spec, project, git, rev, path, subdir } => {
+            let dir = resolve_project_dir(project)
+            let summary = pkg_add(dir, spec, git, rev, path, subdir) catch { CompileError.Error(d) => return report_err(d) }
+            Status.pkg_op(summary)
+            0u8
+        }
+        .Update { package, project, rev } => {
+            let dir = resolve_project_dir(project)
+            let summary = pkg_update(dir, package, rev) catch { CompileError.Error(d) => return report_err(d) }
+            Status.pkg_op(summary)
+            0u8
+        }
+        .Prune { project } => {
+            let dir = resolve_project_dir(project)
+            let summary = pkg_prune(dir) catch { CompileError.Error(d) => return report_err(d) }
+            Status.pkg_prune(summary)
+            0u8
+        }
+        .Verify { project } => {
+            let dir = resolve_project_dir(project)
+            let summary = pkg_verify(dir) catch { CompileError.Error(d) => return report_err(d) }
+            Status.pkg_verify(summary)
+            0u8
+        }
+        .Lock { project } => {
+            let dir = resolve_project_dir(project)
+            let summary = pkg_lock(dir) catch { CompileError.Error(d) => return report_err(d) }
+            Status.pkg_op(summary)
+            0u8
+        }
+    }
+}
+
+priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Process, biopsy.Sink, Status } {
     match cmd {
         .Check { path, release, semantic_hash, no_opt, optimize } => {
             if path.ends_with(".nash") {
@@ -383,10 +481,12 @@ priv fn run_cmd(cmd: NashCmd, quiet: bool) -> u8 needs { std.sys.Fs, biopsy.Sink
             Status.fmt_summary(files.len(), changed_count, check)
             if check && changed_count > 0u64 { 1u8 } else { 0u8 }
         }
+
+        .Pkg { cmd: pkg_cmd } => run_pkg_cmd(pkg_cmd)
     }
 }
 
-priv fn run_cli(cli_args: NashCli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn run_cli(cli_args: NashCli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let resolved_fmt = cli_args.format.resolve()
     let status_color = resolved_fmt == .Graphical || resolved_fmt == .Rgb
     provide {

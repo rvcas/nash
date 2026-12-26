@@ -1,0 +1,1411 @@
+namespace nash
+
+/// One vendored or locked package result entry reported by `nash pkg` operations.
+pub struct PkgEntryResult {
+    pub name: str,
+    pub version: str,
+    pub path: str,
+    pub source: str,
+    pub ref_name: str,
+    pub rev: str,
+    pub hash: str,
+    pub nash_files: u64,
+    pub direct: bool,
+}
+
+/// Summary returned by `pkg_add`, `pkg_update`, and `pkg_lock`.
+pub struct PkgOpSummary {
+    pub action: str,
+    pub packages: Vec<PkgEntryResult>,
+    pub lock_path: str,
+}
+
+/// Summary returned by `pkg_prune`.
+pub struct PkgPruneSummary {
+    pub removed_dirs: Vec<str>,
+    pub removed_lock_entries: Vec<str>,
+    pub kept_count: u64,
+}
+
+/// Summary returned by `pkg_verify`.
+pub struct PkgVerifySummary {
+    pub verified_packages: Vec<PkgEntryResult>,
+    pub stale_dirs: Vec<str>,
+    pub stale_lock_entries: Vec<str>,
+}
+
+/// Parse a package specifier `@author/package` or `@author/package@ref` into `(pkg_name, ref_name)`.
+pub fn parse_pkg_spec(spec: str) -> (str, str) fails { CompileError } {
+    let bs = std.bytes.of_str(spec)
+    let n = bs.len()
+    if n < 4u64 || bs[0] != 64u8 {
+        fail .Error(
+            Diag.new(Span.empty(), "invalid package specifier `${spec}`")
+                .with_code("nash::pkg::invalid_spec")
+                .with_help("use `@author/package` or `@author/package@ref` (e.g. `@acme/math@v0.2.0`)"),
+        )
+    }
+    let split_at = n
+    for i in 1..n {
+        if bs[i] == 64u8 {
+            split_at = i
+            break
+        }
+    }
+    let pkg_name = spec[0..split_at].clone()
+    let ref_part = if split_at < n {
+        let rest = spec[(split_at + 1u64)..n].clone()
+        if rest == "" {
+            fail .Error(
+                Diag.new(Span.empty(), "empty ref after `@` in package specifier `${spec}`")
+                    .with_code("nash::pkg::invalid_spec")
+                    .with_help("provide a tag, branch, or commit SHA after `@`, or omit the trailing `@`"),
+            )
+        }
+        rest
+    } else {
+        ""
+    }
+    if !is_valid_pkg_name(pkg_name) {
+        fail .Error(
+            Diag.new(Span.empty(), "invalid package name `${pkg_name}`")
+                .with_code("nash::pkg::invalid_spec")
+                .with_help("external package names must have lowercase `@author/package` format (e.g. `@acme/math`)"),
+        )
+    }
+    (pkg_name, ref_part)
+}
+
+/// Default upstream Git URL for `@author/package` (`https://github.com/<author>/<package>.git`).
+pub fn default_git_url(pkg_name: str) -> str {
+    "https://github.com/${pkg_subpath(pkg_name)}.git"
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let start: u64 = 0u64
+    while start < n && (bs[start] == 32u8 || bs[start] == 9u8 || bs[start] == 10u8 || bs[start] == 13u8) {
+        start += 1u64
+    }
+    let end = n
+    while end > start && (bs[end - 1u64] == 32u8 || bs[end - 1u64] == 9u8 || bs[end - 1u64] == 10u8 || bs[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn is_safe_rel_subdir(sub: str) -> bool {
+    if sub == "" {
+        return true
+    }
+    if std.path.is_abs(sub) {
+        return false
+    }
+    let bs = std.bytes.of_str(sub)
+    let n = bs.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = i == n || bs[i] == 47u8 || bs[i] == 92u8
+        if is_sep {
+            let seg = sub[seg_start..i]
+            if seg == ".." {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn read_project_manifest(project_dir: str) -> NashConfig needs { std.sys.Fs } fails { CompileError } {
+    let cfg_path = std.path.join(project_dir, "nash.json")
+    let cfg_text = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => fail .Error(
+            Diag.new(Span.empty(), "failed to read `${cfg_path}`")
+                .with_code("nash::io::read_failed")
+                .with_help("ensure `nash.json` exists in `${project_dir}`"),
+        )
+        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in `${cfg_path}`").with_code("nash::io::invalid_utf8"))
+    }
+    NashConfig.from_json(cfg_text)?
+}
+
+priv fn read_optional_lock(project_dir: str) -> Option<NashLock> needs { std.sys.Fs } fails { CompileError } {
+    let lock_path = std.path.join(project_dir, "nash.lock")
+    let exists = std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let lock_text = std.sys.Fs.read_text(lock_path) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read `${lock_path}`").with_code("nash::io::read_failed"))
+        std.Malformed { .. } => fail .Error(Diag.new(Span.empty(), "invalid UTF-8 in `${lock_path}`").with_code("nash::io::invalid_utf8"))
+    }
+    .Some(NashLock.from_json(lock_text)?)
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { CompileError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content)) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to write `${path}`").with_code("nash::io::write_failed"))
+    }
+}
+
+priv fn copy_file_bytes(src_path: str, dst_path: str) needs { std.sys.Fs } fails { CompileError } {
+    let data = std.sys.Fs.read(src_path) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to read `${src_path}`").with_code("nash::io::read_failed"))
+    }
+    std.sys.Fs.write(dst_path, data) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to write `${dst_path}`").with_code("nash::io::write_failed"))
+    }
+}
+
+priv fn dir_has_any_nash(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if entries[i].kind == .File && name.ends_with(".nash") {
+            return true
+        }
+        if entries[i].kind == .Dir && !name.starts_with(".") {
+            if dir_has_any_nash(std.path.join(dir, name)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn copy_nash_tree_clean(src_dir: str, dst_dir: str) -> u64 needs { std.sys.Fs } fails { CompileError } {
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to create `${dst_dir}`").with_code("nash::io::mkdir_failed"))
+    }
+    let entries = std.sys.Fs.list(src_dir) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list directory `${src_dir}`").with_code("nash::io::list_failed"))
+    }
+    // Sort deterministically by filename
+    let order = Vec.with_capacity<u64>(entries.len())
+    for i in 0..entries.len() { order.push(i) }
+    let si: u64 = 1u64
+    while si < entries.len() {
+        let key = order[si]
+        let j = si
+        while j > 0u64 && cmp_str_asc(entries[order[j - 1u64]].name, entries[key].name) > 0i32 {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+        si += 1u64
+    }
+    let copied: u64 = 0u64
+    for oi in 0..order.len() {
+        let ei = order[oi]
+        let name = entries[ei].name.clone()
+        let src_child = std.path.join(src_dir, name)
+        let dst_child = std.path.join(dst_dir, name)
+        if entries[ei].kind == .Dir {
+            if !name.starts_with(".") && dir_has_any_nash(src_child) {
+                copied += copy_nash_tree_clean(src_child, dst_child)?
+            }
+        } else if entries[ei].kind == .File && name.ends_with(".nash") {
+            copy_file_bytes(src_child, dst_child)?
+            copied += 1u64
+        }
+    }
+    copied
+}
+
+priv fn is_license_filename(name: str) -> bool {
+    name == "LICENSE"
+        || name == "LICENSE.md"
+        || name == "LICENSE.txt"
+        || name == "LICENSE-APACHE"
+        || name == "LICENSE-MIT"
+        || name == "NOTICE"
+}
+
+/// Cleanly vendor a Nash package from `src_root_dir` into `dst_vendor_dir`,
+/// removing any stale files and copying ONLY `nash.json`, optional top-level
+/// license/notice files, and `<src>/**/*.nash`.
+pub fn vendor_clean_tree(src_root_dir: str, dst_vendor_dir: str) -> (NashConfig, u64) needs { std.sys.Fs } fails { CompileError } {
+    let norm_src = normalize_disk_path(src_root_dir)
+    let norm_dst = normalize_disk_path(dst_vendor_dir)
+    if norm_src == norm_dst {
+        fail .Error(
+            Diag.new(Span.empty(), "cannot vendor package into itself (`${norm_dst}`)")
+                .with_code("nash::pkg::invalid_package"),
+        )
+    }
+    let src_manifest = std.path.join(norm_src, "nash.json")
+    let manifest_exists = std.sys.Fs.exists(src_manifest) catch { std.sys.IoError { .. } => false }
+    if !manifest_exists {
+        fail .Error(
+            Diag.new(Span.empty(), "upstream package at `${norm_src}` is missing `nash.json`")
+                .with_code("nash::pkg::invalid_package")
+                .with_help("check the repository URL, `--rev`, or `--subdir` path"),
+        )
+    }
+    let pkg_cfg = read_project_manifest(norm_src)?
+    let pkg_src_dir = std.path.join(norm_src, pkg_cfg.src)
+    let src_stat = std.sys.Fs.stat(pkg_src_dir) catch {
+        std.sys.IoError { .. } => fail .Error(
+            Diag.new(Span.empty(), "upstream package `${pkg_cfg.name}` is missing source directory `${pkg_cfg.src}`")
+                .with_code("nash::pkg::invalid_package"),
+        )
+    }
+    if src_stat.kind != .Dir {
+        fail .Error(
+            Diag.new(Span.empty(), "upstream package `${pkg_cfg.name}` source path `${pkg_cfg.src}` is not a directory")
+                .with_code("nash::pkg::invalid_package"),
+        )
+    }
+
+    // Wipe stale vendor directory so removed upstream files are deleted cleanly.
+    std.sys.Fs.remove_tree(norm_dst) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to clean vendor directory `${norm_dst}`").with_code("nash::io::remove_failed"))
+    }
+    std.sys.Fs.make_dir_all(norm_dst) catch {
+        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to create vendor directory `${norm_dst}`").with_code("nash::io::mkdir_failed"))
+    }
+
+    // Copy `nash.json`
+    copy_file_bytes(src_manifest, std.path.join(norm_dst, "nash.json"))?
+
+    // Copy optional top-level license/notice files
+    let top_entries = std.sys.Fs.list(norm_src) catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>()
+    }
+    for i in 0..top_entries.len() {
+        let name = top_entries[i].name.clone()
+        if top_entries[i].kind == .File && is_license_filename(name) {
+            copy_file_bytes(std.path.join(norm_src, name), std.path.join(norm_dst, name))?
+        }
+    }
+
+    // Copy `<src>/**/*.nash` recursively, stripping all non-`.nash` files and hidden dirs.
+    let dst_src_dir = std.path.join(norm_dst, pkg_cfg.src)
+    let nash_count = copy_nash_tree_clean(pkg_src_dir, dst_src_dir)?
+    (pkg_cfg, nash_count)
+}
+
+priv fn run_git(args: [str], cwd: str) -> str needs { std.sys.Process } fails { CompileError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = cwd.clone()
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail .Error(
+            Diag.new(Span.empty(), "failed to invoke `git` subprocess")
+                .with_code("nash::pkg::git_failed")
+                .with_help("ensure `git` is installed and available on `PATH`"),
+        )
+    }
+    let ok_exit = match out.status {
+        .Code { code: 0u8 } => true
+        _ => false
+    }
+    if !ok_exit {
+        let err_txt = trim_ascii_ws(out.stderr)
+        let msg = if err_txt != "" { err_txt } else { trim_ascii_ws(out.stdout) }
+        fail .Error(
+            Diag.new(Span.empty(), "git command failed: ${msg}")
+                .with_code("nash::pkg::git_failed")
+                .with_help("verify the repository URL, ref/tag/SHA, and network connectivity"),
+        )
+    }
+    trim_ascii_ws(out.stdout)
+}
+
+priv fn create_temp_checkout_parent(root_dir: str) -> str needs { std.sys.Fs } fails { CompileError } {
+    let tmp_ok = std.sys.Fs.exists("/tmp") catch { std.sys.IoError { .. } => false }
+    let base = if tmp_ok { "/tmp" } else { std.path.join(root_dir, ".nash/tmp") }
+    let (pid, nonce) = std.sys.Fs.temp_seed("nash_pkg")
+    let attempt: u64 = 0u64
+    while attempt < 1024u64 {
+        let cand = std.path.join(base, "nash_pkg_${std.text.show(pid)}_${std.text.show(nonce)}_${std.text.show(attempt)}")
+        let exists = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => true }
+        if !exists {
+            std.sys.Fs.make_dir_all(cand) catch {
+                std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to create temporary directory `${cand}`").with_code("nash::io::mkdir_failed"))
+            }
+            return cand
+        }
+        attempt += 1u64
+    }
+    fail .Error(Diag.new(Span.empty(), "failed to allocate unique temporary directory for git fetch").with_code("nash::io::mkdir_failed"))
+}
+
+priv fn fetch_git_checkout(url: str, req_ref: str, repo_dir: str) -> str needs { std.sys.Process } fails { CompileError } {
+    let clone_args = Vec.new<str>()
+    clone_args.push("clone")
+    clone_args.push("--no-checkout")
+    clone_args.push("--quiet")
+    clone_args.push(url.clone())
+    clone_args.push(repo_dir.clone())
+    let _ = run_git(clone_args.view_of(), "")?
+
+    let co_args = Vec.new<str>()
+    co_args.push("-C")
+    co_args.push(repo_dir.clone())
+    co_args.push("checkout")
+    co_args.push("--quiet")
+    if req_ref != "" {
+        co_args.push(req_ref.clone())
+    } else {
+        co_args.push("HEAD")
+    }
+    let _ = run_git(co_args.view_of(), "")?
+
+    let rev_args = Vec.new<str>()
+    rev_args.push("-C")
+    rev_args.push(repo_dir.clone())
+    rev_args.push("rev-parse")
+    rev_args.push("HEAD")
+    run_git(rev_args.view_of(), "")?
+}
+
+priv fn rel_vendor_path(pkg_name: str) -> str {
+    "packages/${pkg_subpath(pkg_name)}"
+}
+
+priv fn check_cycle_stack(active_stack: [str], pkg_name: str) fails { CompileError } {
+    for i in 0..active_stack.len() {
+        if active_stack[i] == pkg_name {
+            fail .Error(
+                Diag.new(Span.empty(), "cyclic package dependency involving `${pkg_name}`")
+                    .with_code("nash::pkg::dependency_cycle")
+                    .with_help("break the circular dependency in `nash.json`"),
+            )
+        }
+    }
+}
+
+priv struct VendorTarget {
+    pub pkg_name: str,
+    pub upstream_dir: str,
+    pub source: str,
+    pub resolved_sha: str,
+    pub req_ref: str,
+    pub subdir: str,
+    pub direct: bool,
+}
+
+priv struct GitFetchSpec {
+    pub pkg_name: str,
+    pub git_url: str,
+    pub req_ref: str,
+    pub subdir: str,
+    pub direct: bool,
+}
+
+priv fn remove_tree_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn vendor_from_resolved_dir(
+    root_dir: str,
+    target: VendorTarget,
+    mut lock: NashLock,
+    mut visited: Map<str, bool>,
+    mut active_stack: Vec<str>,
+    mut results: Vec<PkgEntryResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { CompileError } {
+    let pkg_name = target.pkg_name.clone()
+    check_cycle_stack(active_stack.view_of(), pkg_name)?
+    if visited.contains(pkg_name) {
+        return
+    }
+
+    let rel_dst = rel_vendor_path(pkg_name)
+    let abs_dst = normalize_disk_path(std.path.join(root_dir, rel_dst))
+    let (pkg_cfg, nash_count) = vendor_clean_tree(target.upstream_dir, abs_dst)?
+
+    let pkg_units = Vec.new<SourceUnit>()
+    collect_nash_files(std.path.join(abs_dst, pkg_cfg.src), pkg_name, mut pkg_units)?
+    let actual_hash = compute_package_source_hash(pkg_units)
+
+    let lp = LockPackage {
+        name: pkg_name.clone(),
+        version: pkg_cfg.version.clone(),
+        hash: actual_hash.clone(),
+        source: target.source.clone(),
+        rev: target.resolved_sha.clone(),
+        ref_name: target.req_ref.clone(),
+        subdir: target.subdir.clone(),
+        path: rel_dst.clone(),
+    }
+    lock.packages.insert(pkg_name.clone(), lp)
+    visited.insert(pkg_name.clone(), true)
+    results.push(PkgEntryResult {
+        name: pkg_name.clone(),
+        version: pkg_cfg.version.clone(),
+        path: rel_dst,
+        source: target.source.clone(),
+        ref_name: target.req_ref.clone(),
+        rev: target.resolved_sha.clone(),
+        hash: actual_hash,
+        nash_files: nash_count,
+        direct: target.direct,
+    })
+
+    // Recursively vendor transitive dependencies declared by this package.
+    active_stack.push(pkg_name)
+    for di in 0..pkg_cfg.dep_entries.len() {
+        let tdep = pkg_cfg.dep_entries[di]
+        vendor_transitive_dep(
+            root_dir,
+            target.upstream_dir,
+            tdep,
+            mut lock,
+            mut visited,
+            mut active_stack,
+            mut results,
+        )?
+    }
+    if !active_stack.is_empty() {
+        active_stack.truncate(active_stack.len() - 1u64)
+    }
+}
+
+priv fn vendor_from_git(
+    root_dir: str,
+    spec: GitFetchSpec,
+    mut lock: NashLock,
+    mut visited: Map<str, bool>,
+    mut active_stack: Vec<str>,
+    mut results: Vec<PkgEntryResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { CompileError } {
+    check_cycle_stack(active_stack.view_of(), spec.pkg_name)?
+    if visited.contains(spec.pkg_name) {
+        return
+    }
+    if !is_safe_rel_subdir(spec.subdir) {
+        fail .Error(
+            Diag.new(Span.empty(), "unsafe `--subdir` path `${spec.subdir}` for `${spec.pkg_name}`")
+                .with_code("nash::pkg::invalid_spec")
+                .with_help("`subdir` must be a relative path inside the repository without `..`"),
+        )
+    }
+    let tmp_parent = create_temp_checkout_parent(root_dir)?
+    defer {
+        let _ = remove_tree_best_effort(tmp_parent)
+    }
+    let repo_dir = std.path.join(tmp_parent, "repo")
+    let resolved_sha = fetch_git_checkout(spec.git_url, spec.req_ref, repo_dir)?
+    let upstream_dir = if spec.subdir != "" {
+        normalize_disk_path(std.path.join(repo_dir, spec.subdir))
+    } else {
+        normalize_disk_path(repo_dir)
+    }
+    let vt = VendorTarget {
+        pkg_name: spec.pkg_name.clone(),
+        upstream_dir,
+        source: spec.git_url.clone(),
+        resolved_sha,
+        req_ref: spec.req_ref.clone(),
+        subdir: spec.subdir.clone(),
+        direct: spec.direct,
+    }
+    vendor_from_resolved_dir(root_dir, vt, mut lock, mut visited, mut active_stack, mut results)?
+}
+
+priv fn vendor_transitive_dep(
+    root_dir: str,
+    upstream_owner_dir: str,
+    tdep: DepEntry,
+    mut lock: NashLock,
+    mut visited: Map<str, bool>,
+    mut active_stack: Vec<str>,
+    mut results: Vec<PkgEntryResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { CompileError } {
+    let tname = tdep.name.clone()
+    check_cycle_stack(active_stack.view_of(), tname)?
+    if visited.contains(tname) {
+        return
+    }
+    if tdep.git != "" {
+        let tref = if tdep.rev != "" { tdep.rev.clone() } else { tdep.version.clone() }
+        let gspec = GitFetchSpec {
+            pkg_name: tname,
+            git_url: tdep.git.clone(),
+            req_ref: tref,
+            subdir: tdep.subdir.clone(),
+            direct: false,
+        }
+        vendor_from_git(root_dir, gspec, mut lock, mut visited, mut active_stack, mut results)?
+        return
+    }
+    if tdep.path != "" {
+        let cand = if std.path.is_abs(tdep.path) {
+            tdep.path.clone()
+        } else {
+            std.path.join(upstream_owner_dir, tdep.path)
+        }
+        let norm = normalize_disk_path(cand)
+        if dir_has_manifest(norm) {
+            let vt = VendorTarget {
+                pkg_name: tname,
+                upstream_dir: norm,
+                source: "path:${tdep.path}",
+                resolved_sha: "",
+                req_ref: "",
+                subdir: "",
+                direct: false,
+            }
+            vendor_from_resolved_dir(root_dir, vt, mut lock, mut visited, mut active_stack, mut results)?
+            return
+        }
+        // Fallback: if already locked with an upstream source, use it
+        let prev = lock.packages.get(tname) catch { NotFound => LockPackage { name: "" } }
+        if prev.source != "" && !prev.source.starts_with("path:") {
+            let gspec = GitFetchSpec {
+                pkg_name: tname,
+                git_url: prev.source,
+                req_ref: prev.ref_name,
+                subdir: prev.subdir,
+                direct: false,
+            }
+            vendor_from_git(root_dir, gspec, mut lock, mut visited, mut active_stack, mut results)?
+            return
+        }
+        // Fallback: if already vendored under `packages/<author>/<pkg>`, verify/lock it
+        let rel_dst = rel_vendor_path(tname)
+        let abs_dst = normalize_disk_path(std.path.join(root_dir, rel_dst))
+        if dir_has_manifest(abs_dst) {
+            let tcfg = read_project_manifest(abs_dst)?
+            let tunits = Vec.new<SourceUnit>()
+            collect_nash_files(std.path.join(abs_dst, tcfg.src), tname, mut tunits)?
+            let thash = compute_package_source_hash(tunits)
+            lock.packages.insert(
+                tname.clone(),
+                LockPackage {
+                    name: tname.clone(),
+                    version: tcfg.version.clone(),
+                    hash: thash.clone(),
+                    path: rel_dst.clone(),
+                },
+            )
+            visited.insert(tname.clone(), true)
+            results.push(PkgEntryResult {
+                name: tname.clone(),
+                version: tcfg.version.clone(),
+                path: rel_dst,
+                source: "",
+                ref_name: "",
+                rev: "",
+                hash: thash,
+                nash_files: tunits.len(),
+                direct: false,
+            })
+            return
+        }
+        fail .Error(
+            Diag.new(Span.empty(), "transitive package `${tname}` not found at `${norm}`")
+                .with_code("nash::pkg::missing_dependency")
+                .with_help("ensure `${norm}/nash.json` exists or declare a `git` source for `${tname}`"),
+        )
+    }
+
+    // No explicit path or git URL: check existing lockfile provenance, otherwise default GitHub URL
+    let existing_git: str = ""
+    let existing_sub: str = tdep.subdir.clone()
+    match lock.packages.get_view(tname) {
+        .Some(prev) => {
+            if prev.source != "" && !prev.source.starts_with("path:") {
+                existing_git = prev.source.clone()
+            }
+            if existing_sub == "" && prev.subdir != "" {
+                existing_sub = prev.subdir.clone()
+            }
+        }
+        .None => {}
+    }
+    let url = if existing_git != "" { existing_git } else { default_git_url(tname) }
+    let tref = if tdep.rev != "" { tdep.rev.clone() } else { tdep.version.clone() }
+    let gspec = GitFetchSpec {
+        pkg_name: tname,
+        git_url: url,
+        req_ref: tref,
+        subdir: existing_sub,
+        direct: false,
+    }
+    vendor_from_git(root_dir, gspec, mut lock, mut visited, mut active_stack, mut results)?
+}
+
+priv fn clone_dep_entry(d: DepEntry) -> DepEntry {
+    DepEntry {
+        name: d.name.clone(),
+        path: d.path.clone(),
+        git: d.git.clone(),
+        rev: d.rev.clone(),
+        subdir: d.subdir.clone(),
+        version: d.version.clone(),
+        hash: d.hash.clone(),
+    }
+}
+
+priv fn upsert_dep_entry(mut cfg: NashConfig, move entry: DepEntry) {
+    let summary = if entry.path != "" {
+        entry.path.clone()
+    } else if entry.rev != "" {
+        entry.rev.clone()
+    } else if entry.git != "" {
+        entry.git.clone()
+    } else {
+        entry.version.clone()
+    }
+    cfg.dependencies.insert(entry.name.clone(), summary)
+    for i in 0..cfg.dep_entries.len() {
+        if cfg.dep_entries[i].name == entry.name {
+            cfg.dep_entries[i] = move entry
+            return
+        }
+    }
+    cfg.dep_entries.push(move entry)
+}
+
+/// Fetch and vendor `@author/package[@ref]` (from Git or `--path`) into `packages/<author>/<pkg>/`,
+/// recursively vendoring transitive dependencies, updating `nash.json`, and writing `nash.lock`.
+pub fn pkg_add(
+    project_dir: str,
+    spec: str,
+    git_opt: Option<str>,
+    rev_opt: Option<str>,
+    path_opt: Option<str>,
+    subdir_opt: Option<str>,
+) -> PkgOpSummary needs { std.sys.Fs, std.sys.Process } fails { CompileError } {
+    let root_dir = normalize_disk_path(project_dir)
+    let cfg = read_project_manifest(root_dir)?
+    let lock = match read_optional_lock(root_dir)? {
+        .Some(lk) => lk
+        .None => NashLock.empty()
+    }
+
+    let (pkg_name, spec_ref) = parse_pkg_spec(spec)?
+    let git_str = match git_opt { .Some(g) => g.clone(), .None => "" }
+    let rev_flag = match rev_opt { .Some(r) => r.clone(), .None => "" }
+    let path_str = match path_opt { .Some(p) => p.clone(), .None => "" }
+    let subdir_str = match subdir_opt { .Some(s) => s.clone(), .None => "" }
+
+    if path_str != "" && (git_str != "" || rev_flag != "" || spec_ref != "" || subdir_str != "") {
+        fail .Error(
+            Diag.new(Span.empty(), "`--path` cannot be combined with `--git`, `--rev`, `@ref`, or `--subdir`")
+                .with_code("nash::pkg::invalid_spec")
+                .with_help("either vendor from a local `--path` or fetch from a Git source"),
+        )
+    }
+    if spec_ref != "" && rev_flag != "" && spec_ref != rev_flag {
+        fail .Error(
+            Diag.new(Span.empty(), "conflicting refs for `${pkg_name}`: `@${spec_ref}` vs `--rev ${rev_flag}`")
+                .with_code("nash::pkg::invalid_spec")
+                .with_help("specify the ref once, either as `${pkg_name}@${rev_flag}` or with `--rev ${rev_flag}`"),
+        )
+    }
+    let req_ref = if rev_flag != "" { rev_flag } else { spec_ref }
+
+    let visited = Map.new<str, bool>()
+    let active_stack = Vec.new<str>()
+    if is_valid_pkg_name(cfg.name) {
+        active_stack.push(cfg.name.clone())
+    }
+    let results = Vec.new<PkgEntryResult>()
+
+    if path_str != "" {
+        let src_cand = if std.path.is_abs(path_str) {
+            path_str.clone()
+        } else {
+            std.path.join(root_dir, path_str)
+        }
+        let norm_src = normalize_disk_path(src_cand)
+        let vt = VendorTarget {
+            pkg_name: pkg_name.clone(),
+            upstream_dir: norm_src,
+            source: "path:${path_str}",
+            resolved_sha: "",
+            req_ref: "",
+            subdir: "",
+            direct: true,
+        }
+        vendor_from_resolved_dir(root_dir, vt, mut lock, mut visited, mut active_stack, mut results)?
+        let locked_ver = match lock.packages.get_view(pkg_name) {
+            .Some(lp) => lp.version.clone()
+            .None => "0.1.0"
+        }
+        let entry = DepEntry {
+            name: pkg_name.clone(),
+            path: "",
+            git: "",
+            rev: "",
+            subdir: "",
+            version: if locked_ver != "" { locked_ver } else { "0.1.0" },
+            hash: "",
+        }
+        upsert_dep_entry(mut cfg, move entry)
+    } else {
+        let custom_git = git_str != ""
+        let git_url = if custom_git { git_str.clone() } else { default_git_url(pkg_name) }
+        let gspec = GitFetchSpec {
+            pkg_name: pkg_name.clone(),
+            git_url: git_url.clone(),
+            req_ref: req_ref.clone(),
+            subdir: subdir_str.clone(),
+            direct: true,
+        }
+        vendor_from_git(root_dir, gspec, mut lock, mut visited, mut active_stack, mut results)?
+        let resolved_sha = match lock.packages.get_view(pkg_name) {
+            .Some(lp) => lp.rev.clone()
+            .None => ""
+        }
+        let entry = if custom_git || subdir_str != "" {
+            DepEntry {
+                name: pkg_name.clone(),
+                path: "",
+                git: git_url,
+                rev: req_ref.clone(),
+                subdir: subdir_str,
+                version: "",
+                hash: "",
+            }
+        } else {
+            let pin = if req_ref != "" { req_ref.clone() } else { resolved_sha }
+            DepEntry {
+                name: pkg_name.clone(),
+                path: "",
+                git: "",
+                rev: pin.clone(),
+                subdir: "",
+                version: pin,
+                hash: "",
+            }
+        }
+        upsert_dep_entry(mut cfg, move entry)
+    }
+
+    let cfg_path = std.path.join(root_dir, "nash.json")
+    write_text_file(cfg_path, NashConfig.to_json(cfg))?
+    let lock_path = std.path.join(root_dir, "nash.lock")
+    write_text_file(lock_path, NashLock.to_json(lock))?
+
+    PkgOpSummary {
+        action: "add",
+        packages: results,
+        lock_path,
+    }
+}
+
+priv fn find_dep_index(cfg: NashConfig, pkg_name: str) -> Option<u64> {
+    for i in 0..cfg.dep_entries.len() {
+        if cfg.dep_entries[i].name == pkg_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn update_one_dep(
+    root_dir: str,
+    pkg_name: str,
+    dep_opt: Option<DepEntry>,
+    rev_override: str,
+    direct: bool,
+    mut lock: NashLock,
+    mut visited: Map<str, bool>,
+    mut active_stack: Vec<str>,
+    mut results: Vec<PkgEntryResult>,
+) needs { std.sys.Fs, std.sys.Process } fails { CompileError } {
+    let lock_prev = lock.packages.get(pkg_name) catch { NotFound => LockPackage { name: pkg_name.clone() } }
+    let dep = match dep_opt {
+        .Some(d) => clone_dep_entry(d)
+        .None => DepEntry { name: pkg_name.clone() }
+    }
+
+    // Case 1: Vendored from a local `--path` recorded in `nash.lock` (`source: "path:..."`)
+    if lock_prev.source.starts_with("path:") && rev_override == "" && dep.git == "" {
+        let orig_path = lock_prev.source[5..lock_prev.source.len()].clone()
+        let abs_src = if std.path.is_abs(orig_path) {
+            orig_path.clone()
+        } else {
+            std.path.join(root_dir, orig_path)
+        }
+        let norm_src = normalize_disk_path(abs_src)
+        let vt = VendorTarget {
+            pkg_name: pkg_name.clone(),
+            upstream_dir: norm_src,
+            source: "path:${orig_path}",
+            resolved_sha: "",
+            req_ref: "",
+            subdir: "",
+            direct,
+        }
+        vendor_from_resolved_dir(root_dir, vt, mut lock, mut visited, mut active_stack, mut results)?
+        return
+    }
+
+    // Case 2: Unvendored direct local path dependency in `nash.json` (`dep.path != ""`)
+    if dep.path != "" && dep.git == "" && rev_override == "" {
+        let cand = if std.path.is_abs(dep.path) {
+            dep.path.clone()
+        } else {
+            std.path.join(root_dir, dep.path)
+        }
+        let norm_dir = normalize_disk_path(cand)
+        if !dir_has_manifest(norm_dir) {
+            fail .Error(
+                Diag.new(Span.empty(), "external package `${pkg_name}` not found at `${norm_dir}`")
+                    .with_code("nash::pkg::missing_dependency"),
+            )
+        }
+        let dcfg = read_project_manifest(norm_dir)?
+        let dunits = Vec.new<SourceUnit>()
+        collect_nash_files(std.path.join(norm_dir, dcfg.src), pkg_name, mut dunits)?
+        let dhash = compute_package_source_hash(dunits)
+        lock.packages.insert(
+            pkg_name.clone(),
+            LockPackage {
+                name: pkg_name.clone(),
+                version: dcfg.version.clone(),
+                hash: dhash.clone(),
+                source: "path:${dep.path}",
+                path: dep.path.clone(),
+            },
+        )
+        visited.insert(pkg_name.clone(), true)
+        results.push(PkgEntryResult {
+            name: pkg_name.clone(),
+            version: dcfg.version.clone(),
+            path: dep.path.clone(),
+            source: "path:${dep.path}",
+            ref_name: "",
+            rev: "",
+            hash: dhash,
+            nash_files: dunits.len(),
+            direct,
+        })
+        return
+    }
+
+    // Case 3: Git-sourced vendored dependency
+    let git_url = if dep.git != "" {
+        dep.git.clone()
+    } else if lock_prev.source != "" && !lock_prev.source.starts_with("path:") {
+        lock_prev.source.clone()
+    } else {
+        default_git_url(pkg_name)
+    }
+    let subdir = if dep.subdir != "" { dep.subdir.clone() } else { lock_prev.subdir.clone() }
+    let req_ref = if rev_override != "" {
+        rev_override.clone()
+    } else if dep.rev != "" {
+        dep.rev.clone()
+    } else {
+        lock_prev.ref_name.clone()
+    }
+
+    let gspec = GitFetchSpec {
+        pkg_name: pkg_name.clone(),
+        git_url,
+        req_ref,
+        subdir,
+        direct,
+    }
+    vendor_from_git(root_dir, gspec, mut lock, mut visited, mut active_stack, mut results)?
+}
+
+/// Refresh one `@author/package` (or all dependencies when `target_pkg_opt` is `.None`)
+/// from upstream, cleanly replacing `packages/<author>/<pkg>/`, updating transitive deps,
+/// and rewriting `nash.lock` (and `nash.json` when `--rev` is explicitly passed).
+pub fn pkg_update(
+    project_dir: str,
+    target_pkg_opt: Option<str>,
+    rev_opt: Option<str>,
+) -> PkgOpSummary needs { std.sys.Fs, std.sys.Process } fails { CompileError } {
+    let root_dir = normalize_disk_path(project_dir)
+    let cfg = read_project_manifest(root_dir)?
+    let lock = match read_optional_lock(root_dir)? {
+        .Some(lk) => lk
+        .None => NashLock.empty()
+    }
+    let rev_override = match rev_opt { .Some(r) => r.clone(), .None => "" }
+
+    let visited = Map.new<str, bool>()
+    let active_stack = Vec.new<str>()
+    if is_valid_pkg_name(cfg.name) {
+        active_stack.push(cfg.name.clone())
+    }
+    let results = Vec.new<PkgEntryResult>()
+    let cfg_dirty = false
+
+    match target_pkg_opt {
+        .Some(raw_target) => {
+            let (target_name, spec_ref) = parse_pkg_spec(raw_target)?
+            if spec_ref != "" && rev_override != "" && spec_ref != rev_override {
+                fail .Error(
+                    Diag.new(Span.empty(), "conflicting refs for `${target_name}`: `@${spec_ref}` vs `--rev ${rev_override}`")
+                        .with_code("nash::pkg::invalid_spec"),
+                )
+            }
+            let eff_rev = if rev_override != "" { rev_override } else { spec_ref }
+            let idx_opt = find_dep_index(cfg, target_name)
+            let has_lock = lock.packages.contains(target_name)
+            if idx_opt == .None && !has_lock {
+                fail .Error(
+                    Diag.new(Span.empty(), "package `${target_name}` is not declared in `nash.json` or `nash.lock`")
+                        .with_code("nash::pkg::missing_dependency")
+                        .with_help("use `nash pkg add ${target_name}` to add a new dependency"),
+                )
+            }
+            let dep_opt: Option<DepEntry> = match idx_opt {
+                .Some(idx) => .Some(clone_dep_entry(cfg.dep_entries[idx]))
+                .None => .None
+            }
+            update_one_dep(
+                root_dir,
+                target_name,
+                dep_opt,
+                eff_rev,
+                idx_opt != .None,
+                mut lock,
+                mut visited,
+                mut active_stack,
+                mut results,
+            )?
+            if eff_rev != "" {
+                match idx_opt {
+                    .Some(idx) => {
+                        cfg.dep_entries[idx].rev = eff_rev.clone()
+                        if cfg.dep_entries[idx].git == "" && cfg.dep_entries[idx].path == "" {
+                            cfg.dep_entries[idx].version = eff_rev.clone()
+                        }
+                        cfg.dependencies.insert(target_name.clone(), eff_rev)
+                        cfg_dirty = true
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {
+            if rev_override != "" {
+                fail .Error(
+                    Diag.new(Span.empty(), "`--rev` requires specifying a target `@author/package`")
+                        .with_code("nash::pkg::invalid_spec")
+                        .with_help("run `nash pkg update @author/package --rev <ref>`"),
+                )
+            }
+            let names = Vec.with_capacity<str>(cfg.dep_entries.len())
+            for i in 0..cfg.dep_entries.len() {
+                names.push(cfg.dep_entries[i].name.clone())
+            }
+            sort_str_vec(mut names)
+            for ni in 0..names.len() {
+                let pname = names[ni]
+                let idx_opt = find_dep_index(cfg, pname)
+                let dep_opt: Option<DepEntry> = match idx_opt {
+                    .Some(idx) => .Some(clone_dep_entry(cfg.dep_entries[idx]))
+                    .None => .None
+                }
+                update_one_dep(
+                    root_dir,
+                    pname,
+                    dep_opt,
+                    "",
+                    true,
+                    mut lock,
+                    mut visited,
+                    mut active_stack,
+                    mut results,
+                )?
+            }
+        }
+    }
+
+    if cfg_dirty {
+        write_text_file(std.path.join(root_dir, "nash.json"), NashConfig.to_json(cfg))?
+    }
+    let lock_path = std.path.join(root_dir, "nash.lock")
+    write_text_file(lock_path, NashLock.to_json(lock))?
+
+    PkgOpSummary {
+        action: "update",
+        packages: results,
+        lock_path,
+    }
+}
+
+priv struct DiskDepInfo {
+    pub name: str,
+    pub dir: str,
+    pub dep: DepEntry,
+    pub version: str,
+    pub hash: str,
+    pub nash_files: u64,
+    pub direct: bool,
+}
+
+priv fn walk_disk_deps_recursive(
+    root_dir: str,
+    owner_dir: str,
+    deps: [DepEntry],
+    lock_opt: Option<NashLock>,
+    direct: bool,
+    mut seen_dirs: Map<str, str>,
+    mut active_stack: Vec<str>,
+    mut out: Vec<DiskDepInfo>,
+) needs { std.sys.Fs } fails { CompileError } {
+    for di in 0..deps.len() {
+        let dep = deps[di]
+        let pkg_name = dep.name.clone()
+        check_cycle_stack(active_stack.view_of(), pkg_name)?
+
+        let dep_dir = resolve_dep_dir(root_dir, owner_dir, dep, lock_opt)?
+        match seen_dirs.get_view(pkg_name) {
+            .Some(prev_dir) => {
+                if prev_dir != dep_dir {
+                    fail .Error(
+                        Diag.new(Span.empty(), "conflicting paths for external package `${pkg_name}`: `${prev_dir}` vs `${dep_dir}`")
+                            .with_code("nash::pkg::conflicting_dependency")
+                            .with_help("point all references to `${pkg_name}` to the same package directory"),
+                    )
+                }
+                continue
+            }
+            .None => {}
+        }
+
+        let dep_cfg = read_project_manifest(dep_dir)?
+        let pkg_units = Vec.new<SourceUnit>()
+        collect_nash_files(std.path.join(dep_dir, dep_cfg.src), pkg_name, mut pkg_units)?
+        let actual_hash = compute_package_source_hash(pkg_units)
+
+        seen_dirs.insert(pkg_name.clone(), dep_dir.clone())
+        out.push(DiskDepInfo {
+            name: pkg_name.clone(),
+            dir: dep_dir.clone(),
+            dep: clone_dep_entry(dep),
+            version: dep_cfg.version.clone(),
+            hash: actual_hash,
+            nash_files: pkg_units.len(),
+            direct,
+        })
+
+        active_stack.push(pkg_name)
+        walk_disk_deps_recursive(
+            root_dir,
+            dep_dir,
+            dep_cfg.dep_entries.view_of(),
+            lock_opt,
+            false,
+            mut seen_dirs,
+            mut active_stack,
+            mut out,
+        )?
+        if !active_stack.is_empty() {
+            active_stack.truncate(active_stack.len() - 1u64)
+        }
+    }
+}
+
+priv fn collect_disk_deps(
+    root_dir: str,
+    cfg: NashConfig,
+    lock_opt: Option<NashLock>,
+) -> (Vec<DiskDepInfo>, Map<str, str>) needs { std.sys.Fs } fails { CompileError } {
+    let seen_dirs = Map.new<str, str>()
+    let active_stack = Vec.new<str>()
+    if is_valid_pkg_name(cfg.name) {
+        active_stack.push(cfg.name.clone())
+    }
+    let out = Vec.new<DiskDepInfo>()
+    walk_disk_deps_recursive(
+        root_dir,
+        root_dir,
+        cfg.dep_entries.view_of(),
+        lock_opt,
+        true,
+        mut seen_dirs,
+        mut active_stack,
+        mut out,
+    )?
+    (out, seen_dirs)
+}
+
+priv fn scan_vendored_package_names(root_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found = Vec.new<str>()
+    let pkgs_root = std.path.join(root_dir, "packages")
+    let exists = std.sys.Fs.exists(pkgs_root) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return found
+    }
+    let authors = std.sys.Fs.list(pkgs_root) catch { std.sys.IoError { .. } => return found }
+    for ai in 0..authors.len() {
+        if authors[ai].kind != .Dir || authors[ai].name.starts_with(".") {
+            continue
+        }
+        let author = authors[ai].name.clone()
+        let author_dir = std.path.join(pkgs_root, author)
+        let pkgs = std.sys.Fs.list(author_dir) catch { std.sys.IoError { .. } => continue }
+        for pi in 0..pkgs.len() {
+            if pkgs[pi].kind != .Dir || pkgs[pi].name.starts_with(".") {
+                continue
+            }
+            found.push("@${author}/${pkgs[pi].name}")
+        }
+    }
+    sort_str_vec(mut found)
+    found
+}
+
+/// Offline: remove unreferenced packages from `packages/<author>/<pkg>/` (plus empty parent dirs)
+/// and prune unreachable entries from `nash.lock`.
+pub fn pkg_prune(project_dir: str) -> PkgPruneSummary needs { std.sys.Fs } fails { CompileError } {
+    let root_dir = normalize_disk_path(project_dir)
+    let cfg = read_project_manifest(root_dir)?
+    let lock_opt = read_optional_lock(root_dir)?
+    let (_, reachable) = collect_disk_deps(root_dir, cfg, lock_opt)?
+
+    let removed_dirs = Vec.new<str>()
+    let pkgs_root = std.path.join(root_dir, "packages")
+    let pkgs_exists = std.sys.Fs.exists(pkgs_root) catch { std.sys.IoError { .. } => false }
+    if pkgs_exists {
+        let authors = std.sys.Fs.list(pkgs_root) catch {
+            std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to list `${pkgs_root}`").with_code("nash::io::list_failed"))
+        }
+        for ai in 0..authors.len() {
+            if authors[ai].kind != .Dir || authors[ai].name.starts_with(".") {
+                continue
+            }
+            let author = authors[ai].name.clone()
+            let author_dir = std.path.join(pkgs_root, author)
+            let pkgs = std.sys.Fs.list(author_dir) catch {
+                std.sys.IoError { .. } => continue
+            }
+            for pi in 0..pkgs.len() {
+                if pkgs[pi].kind != .Dir || pkgs[pi].name.starts_with(".") {
+                    continue
+                }
+                let pkg = pkgs[pi].name.clone()
+                let pkg_name = "@${author}/${pkg}"
+                if !reachable.contains(pkg_name) {
+                    let target_dir = std.path.join(author_dir, pkg)
+                    std.sys.Fs.remove_tree(target_dir) catch {
+                        std.sys.IoError { .. } => fail .Error(Diag.new(Span.empty(), "failed to remove `${target_dir}`").with_code("nash::io::remove_failed"))
+                    }
+                    removed_dirs.push(pkg_name)
+                }
+            }
+            // Remove empty `packages/<author>` directory
+            let rem_pkgs = std.sys.Fs.list(author_dir) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+            if rem_pkgs.is_empty() {
+                let _ = remove_tree_best_effort(author_dir)
+            }
+        }
+        // Remove empty `packages/` directory
+        let rem_authors = std.sys.Fs.list(pkgs_root) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        if rem_authors.is_empty() {
+            let _ = remove_tree_best_effort(pkgs_root)
+        }
+    }
+    sort_str_vec(mut removed_dirs)
+
+    let removed_lock_entries = Vec.new<str>()
+    match lock_opt {
+        .Some(lk) => {
+            let new_lock = NashLock.empty()
+            let keys = lk.packages.keys()
+            sort_str_vec(mut keys)
+            for ki in 0..keys.len() {
+                let k = keys[ki]
+                if reachable.contains(k) {
+                    let lp = lk.packages.get(k) catch { NotFound => LockPackage { name: k.clone() } }
+                    new_lock.packages.insert(k.clone(), lp)
+                } else {
+                    removed_lock_entries.push(k.clone())
+                }
+            }
+            write_text_file(std.path.join(root_dir, "nash.lock"), NashLock.to_json(new_lock))?
+        }
+        .None => {}
+    }
+
+    PkgPruneSummary {
+        removed_dirs,
+        removed_lock_entries,
+        kept_count: reachable.len(),
+    }
+}
+
+/// Offline: verify all direct and transitive dependencies declared by `nash.json` exist on disk,
+/// are pinned in `nash.lock`, and match their deterministic BLAKE2b-256 content hashes.
+pub fn pkg_verify(project_dir: str) -> PkgVerifySummary needs { std.sys.Fs } fails { CompileError } {
+    let root_dir = normalize_disk_path(project_dir)
+    let cfg = read_project_manifest(root_dir)?
+    let lock_opt = read_optional_lock(root_dir)?
+
+    let has_lockfile = match lock_opt {
+        .Some(_) => true
+        .None => false
+    }
+    if !cfg.dep_entries.is_empty() && !has_lockfile {
+        fail .Error(
+            Diag.new(Span.empty(), "`nash.lock` is missing while `nash.json` declares external dependencies")
+                .with_code("nash::pkg::missing_lockfile")
+                .with_help("run `nash pkg lock` to generate `nash.lock` from vendored dependencies"),
+        )
+    }
+
+    let (disk_deps, reachable) = collect_disk_deps(root_dir, cfg, lock_opt)?
+    let lock = match lock_opt {
+        .Some(lk) => lk
+        .None => NashLock.empty()
+    }
+
+    let verified = Vec.with_capacity<PkgEntryResult>(disk_deps.len())
+    for i in 0..disk_deps.len() {
+        let info = disk_deps[i]
+        if info.dep.hash != "" && info.dep.hash != info.hash {
+            fail .Error(
+                Diag.new(Span.empty(), "content hash mismatch for `${info.name}`: `nash.json` pins `${info.dep.hash}`, found `${info.hash}`")
+                    .with_code("nash::pkg::lock_hash_mismatch")
+                    .with_help("restore the expected vendored sources or update the pinned hash"),
+            )
+        }
+        let lp = lock.packages.get(info.name) catch {
+            NotFound => fail .Error(
+                Diag.new(Span.empty(), "dependency `${info.name}` is not pinned in `nash.lock`")
+                    .with_code("nash::pkg::unlocked_dependency")
+                    .with_help("run `nash pkg lock` to pin `${info.name}` in `nash.lock`"),
+            )
+        }
+        if lp.hash == "" {
+            fail .Error(
+                Diag.new(Span.empty(), "dependency `${info.name}` in `nash.lock` has an empty `hash`")
+                    .with_code("nash::pkg::unlocked_dependency")
+                    .with_help("run `nash pkg lock` to recompute BLAKE2b-256 hashes in `nash.lock`"),
+            )
+        }
+        if lp.hash != info.hash {
+            fail .Error(
+                Diag.new(Span.empty(), "content hash mismatch for `${info.name}`: `nash.lock` pins `${lp.hash}`, found `${info.hash}`")
+                    .with_code("nash::pkg::lock_hash_mismatch")
+                    .with_help("restore `packages/${pkg_subpath(info.name)}` or run `nash pkg lock` if the local edit was intentional"),
+            )
+        }
+        verified.push(PkgEntryResult {
+            name: info.name.clone(),
+            version: info.version.clone(),
+            path: if lp.path != "" { lp.path.clone() } else { info.dir.clone() },
+            source: lp.source.clone(),
+            ref_name: lp.ref_name.clone(),
+            rev: lp.rev.clone(),
+            hash: info.hash.clone(),
+            nash_files: info.nash_files,
+            direct: info.direct,
+        })
+    }
+
+    // Detect stale unreferenced vendored directories and lock entries
+    let stale_dirs = Vec.new<str>()
+    let vendored = scan_vendored_package_names(root_dir)
+    for vi in 0..vendored.len() {
+        if !reachable.contains(vendored[vi]) {
+            stale_dirs.push(vendored[vi].clone())
+        }
+    }
+    let stale_lock_entries = Vec.new<str>()
+    let lock_keys = lock.packages.keys()
+    sort_str_vec(mut lock_keys)
+    for ki in 0..lock_keys.len() {
+        if !reachable.contains(lock_keys[ki]) {
+            stale_lock_entries.push(lock_keys[ki].clone())
+        }
+    }
+
+    PkgVerifySummary {
+        verified_packages: verified,
+        stale_dirs,
+        stale_lock_entries,
+    }
+}
+
+/// Offline: recompute deterministic BLAKE2b-256 hashes for all direct and transitive dependencies
+/// currently on disk (preserving upstream provenance metadata) and write canonical `nash.lock`.
+pub fn pkg_lock(project_dir: str) -> PkgOpSummary needs { std.sys.Fs } fails { CompileError } {
+    let root_dir = normalize_disk_path(project_dir)
+    let cfg = read_project_manifest(root_dir)?
+    let prev_lock_opt = read_optional_lock(root_dir)?
+    let (disk_deps, _) = collect_disk_deps(root_dir, cfg, prev_lock_opt)?
+    let prev_lock = match prev_lock_opt {
+        .Some(lk) => lk
+        .None => NashLock.empty()
+    }
+
+    let new_lock = NashLock.empty()
+    let results = Vec.with_capacity<PkgEntryResult>(disk_deps.len())
+    for i in 0..disk_deps.len() {
+        let info = disk_deps[i]
+        let prev = prev_lock.packages.get(info.name) catch { NotFound => LockPackage { name: info.name.clone() } }
+        let rel_v = rel_vendor_path(info.name)
+        let abs_v = normalize_disk_path(std.path.join(root_dir, rel_v))
+        let recorded_path = if info.dir == abs_v {
+            rel_v
+        } else if prev.path != "" {
+            prev.path.clone()
+        } else if info.dep.path != "" {
+            info.dep.path.clone()
+        } else {
+            info.dir.clone()
+        }
+        let recorded_source = if prev.source != "" {
+            prev.source.clone()
+        } else if info.dep.git != "" {
+            info.dep.git.clone()
+        } else if info.dep.path != "" {
+            "path:${info.dep.path}"
+        } else {
+            ""
+        }
+        let recorded_ref = if prev.ref_name != "" {
+            prev.ref_name.clone()
+        } else {
+            info.dep.rev.clone()
+        }
+        let recorded_subdir = if prev.subdir != "" {
+            prev.subdir.clone()
+        } else {
+            info.dep.subdir.clone()
+        }
+        let lp = LockPackage {
+            name: info.name.clone(),
+            version: info.version.clone(),
+            hash: info.hash.clone(),
+            source: recorded_source.clone(),
+            rev: prev.rev.clone(),
+            ref_name: recorded_ref.clone(),
+            subdir: recorded_subdir,
+            path: recorded_path.clone(),
+        }
+        new_lock.packages.insert(info.name.clone(), lp)
+        results.push(PkgEntryResult {
+            name: info.name.clone(),
+            version: info.version.clone(),
+            path: recorded_path,
+            source: recorded_source,
+            ref_name: recorded_ref,
+            rev: prev.rev.clone(),
+            hash: info.hash.clone(),
+            nash_files: info.nash_files,
+            direct: info.direct,
+        })
+    }
+
+    let lock_path = std.path.join(root_dir, "nash.lock")
+    write_text_file(lock_path, NashLock.to_json(new_lock))?
+
+    PkgOpSummary {
+        action: "lock",
+        packages: results,
+        lock_path,
+    }
+}

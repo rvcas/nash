@@ -691,19 +691,8 @@ pub fn run_sources_fuzzes(
 // Project & External `@author/package` Disk Loader + `nash.lock` Verification
 // ---------------------------------------------------------------------------
 
-priv fn normalize_disk_path(p: str) -> str {
+pub fn normalize_disk_path(p: str) -> str {
     std.path.OsPath.from_str(p).normalize().to_str_lossy()
-}
-
-priv fn cmp_str_asc(a: str, b: str) -> i32 {
-    let ab = std.bytes.of_str(a)
-    let bb = std.bytes.of_str(b)
-    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
-    for i in 0..n {
-        if ab[i] < bb[i] { return -1i32 }
-        if ab[i] > bb[i] { return 1i32 }
-    }
-    if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
 }
 
 /// Compute a deterministic BLAKE2b-256 content hash over all source modules in a package
@@ -782,25 +771,53 @@ pub fn collect_nash_files(dir: str, mod_prefix: str, mut units: Vec<SourceUnit>)
     }
 }
 
-priv fn pkg_subpath(pkg_name: str) -> str {
-    // Strip leading `@` from `@author/pkg` -> `author/pkg`
+/// Convert `@author/pkg` to `author/pkg`.
+pub fn pkg_subpath(pkg_name: str) -> str {
     if pkg_name.starts_with("@") {
         return pkg_name[1..pkg_name.len()].clone()
     }
     pkg_name.clone()
 }
 
-priv fn dir_has_manifest(dir: str) -> bool needs { std.sys.Fs } {
+/// Return true if `<dir>/nash.json` exists on disk.
+pub fn dir_has_manifest(dir: str) -> bool needs { std.sys.Fs } {
     let mp = std.path.join(dir, "nash.json")
     std.sys.Fs.exists(mp) catch { std.sys.IoError { .. } => false }
 }
 
-priv fn resolve_dep_dir(
+priv fn resolve_lock_dep_dir(root_dir: str, pkg_name: str, lock_opt: Option<NashLock>) -> Option<str> needs { std.sys.Fs } {
+    match lock_opt {
+        .Some(lk) => {
+            let lp_path = {
+                let lp = lk.packages.get(pkg_name) catch { NotFound => LockPackage { name: "" } }
+                lp.path.clone()
+            }
+            if lp_path != "" {
+                let candidate = if std.path.is_abs(lp_path) {
+                    lp_path
+                } else {
+                    std.path.join(root_dir, lp_path)
+                }
+                let norm = normalize_disk_path(candidate)
+                if dir_has_manifest(norm) {
+                    return .Some(norm)
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Offline dependency directory resolver (vendor-first: explicit `path`, `nash.lock` `path`,
+/// committed `packages/<author>/<pkg>`, then `.nash/packages/<author>/<pkg>`).
+pub fn resolve_dep_dir(
     root_dir: str,
     owner_dir: str,
     dep: DepEntry,
     lock_opt: Option<NashLock>,
 ) -> str needs { std.sys.Fs } fails { CompileError } {
+    let sub = pkg_subpath(dep.name)
     // 1. Explicit `path` in `nash.json`
     if dep.path != "" {
         let candidate = if std.path.is_abs(dep.path) {
@@ -812,47 +829,34 @@ priv fn resolve_dep_dir(
         if dir_has_manifest(norm) {
             return norm
         }
-        // Also allow version-only string specs (e.g. `"@acme/math": "0.1.0"`) to probe local package dirs
-        let sub = pkg_subpath(dep.name)
-        let p1 = normalize_disk_path(std.path.join(std.path.join(root_dir, ".nash/packages"), sub))
-        if dir_has_manifest(p1) { return p1 }
-        let p2 = normalize_disk_path(std.path.join(std.path.join(root_dir, "packages"), sub))
-        if dir_has_manifest(p2) { return p2 }
+        match resolve_lock_dep_dir(root_dir, dep.name, lock_opt) {
+            .Some(lpath) => return lpath
+            .None => {}
+        }
+        let p_vendor = normalize_disk_path(std.path.join(std.path.join(root_dir, "packages"), sub))
+        if dir_has_manifest(p_vendor) { return p_vendor }
+        let p_cache = normalize_disk_path(std.path.join(std.path.join(root_dir, ".nash/packages"), sub))
+        if dir_has_manifest(p_cache) { return p_cache }
         fail .Error(
             Diag.new(Span.empty(), "external package `${dep.name}` not found at `${norm}`")
                 .with_code("nash::pkg::missing_dependency")
-                .with_help("ensure `${norm}/nash.json` exists or place the package under `.nash/packages/${sub}`"),
+                .with_help("ensure `${norm}/nash.json` exists or vendor it under `packages/${sub}`"),
         )
     }
     // 2. Lockfile `path` if present
-    match lock_opt {
-        .Some(lk) => {
-            let lp_path = {
-                let lp = lk.packages.get(dep.name) catch { NotFound => LockPackage { name: "", version: "", hash: "", path: "" } }
-                lp.path.clone()
-            }
-            if lp_path != "" {
-                let candidate = if std.path.is_abs(lp_path) {
-                    lp_path
-                } else {
-                    std.path.join(root_dir, lp_path)
-                }
-                let norm = normalize_disk_path(candidate)
-                if dir_has_manifest(norm) { return norm }
-            }
-        }
+    match resolve_lock_dep_dir(root_dir, dep.name, lock_opt) {
+        .Some(lpath) => return lpath
         .None => {}
     }
-    // 3. Local package cache directories `.nash/packages/<author>/<pkg>` and `packages/<author>/<pkg>`
-    let sub = pkg_subpath(dep.name)
-    let p1 = normalize_disk_path(std.path.join(std.path.join(root_dir, ".nash/packages"), sub))
-    if dir_has_manifest(p1) { return p1 }
-    let p2 = normalize_disk_path(std.path.join(std.path.join(root_dir, "packages"), sub))
-    if dir_has_manifest(p2) { return p2 }
+    // 3. Committed vendor directory `packages/<author>/<pkg>`, then `.nash/packages/<author>/<pkg>`
+    let p_vendor = normalize_disk_path(std.path.join(std.path.join(root_dir, "packages"), sub))
+    if dir_has_manifest(p_vendor) { return p_vendor }
+    let p_cache = normalize_disk_path(std.path.join(std.path.join(root_dir, ".nash/packages"), sub))
+    if dir_has_manifest(p_cache) { return p_cache }
     fail .Error(
         Diag.new(Span.empty(), "cannot locate external package `${dep.name}` on disk")
             .with_code("nash::pkg::missing_dependency")
-            .with_help("specify a `\"path\"` for `${dep.name}` in `nash.json` or vendor it under `.nash/packages/${sub}` or `packages/${sub}`"),
+            .with_help("run `nash pkg add ${dep.name}` or vendor it under `packages/${sub}`"),
     )
 }
 
